@@ -103,7 +103,6 @@ export default function App() {
     setupStatus,
     saveSetup,
     uploadFile,
-    fixUpload,
     confirmUpload,
     switchDataSource,
     connectDatabase,

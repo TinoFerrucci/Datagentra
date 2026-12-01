@@ -38,7 +38,7 @@ def test_engine():
     return _make_test_engine()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def client(test_engine):
     from app.main import app
     with TestClient(app) as c:
@@ -259,7 +259,7 @@ def test_suggest_returns_500_on_generic_failure(test_engine):
     mock_llm = MagicMock()
     mock_llm.provider_name = "ollama"
     mock_llm.model = "qwen2.5"
-    mock_llm.invoke.side_effect = RuntimeError("connection refused")
+    mock_llm.invoke.side_effect = RuntimeError("unexpected failure")
 
     from app.main import app
     with patch("app.main.readonly_engine", test_engine), \
@@ -269,3 +269,75 @@ def test_suggest_returns_500_on_generic_failure(test_engine):
             resp = c.get("/api/suggest")
 
     assert resp.status_code == 500
+
+
+def test_suggest_reuses_result_until_key_changes(monkeypatch, test_engine):
+    from app import main
+
+    llm = _make_mock_llm(["First?", "Second?"])
+    monkeypatch.setattr(main, "_suggest_cache", {})
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    monkeypatch.setattr(main, "_active_source", {"type": "sqlite", "id": "one"})
+    monkeypatch.setattr(main, "readonly_engine", test_engine)
+    monkeypatch.setattr(main, "get_llm", lambda: llm)
+    monkeypatch.setenv("SUGGEST_CACHE_TTL_SECONDS", "60")
+    with TestClient(main.app) as client:
+        assert client.get("/api/suggest").json() == {"questions": ["First?"]}
+        assert client.get("/api/suggest").json() == {"questions": ["First?"]}
+        assert llm.invoke.call_count == 1
+        main._active_source["id"] = "two"
+        assert client.get("/api/suggest").json() == {"questions": ["Second?"]}
+        assert llm.invoke.call_count == 2
+
+
+def test_endpoint_history_is_isolated(client, tmp_path):
+    from pathlib import Path
+
+    from app import conversations
+
+    real = Path(__file__).resolve().parents[2] / "db" / "conversations.db"
+    before = real.stat().st_mtime_ns if real.exists() else None
+    assert Path(conversations._CONV_DB_PATH).parent == tmp_path
+    response = client.post("/api/conversations")
+    assert response.status_code == 200
+    assert conversations.get_conversation(response.json()["id"]) is not None
+    assert (real.stat().st_mtime_ns if real.exists() else None) == before
+
+
+@pytest.mark.parametrize(("exc", "category"), [
+    (_FakeAuthError(), "auth"),
+    (RuntimeError("Error code: 429 - {'code': 'billing_not_active'}"), "billing"),
+    (RuntimeError("insufficient_quota"), "billing"),
+    (RuntimeError("Error code: 429"), "rate"),
+    (RuntimeError("Connection refused"), "connection"),
+    (RuntimeError("invalid SQL near 429"), None),
+])
+def test_friendly_llm_error(exc, category):
+    from app import main
+
+    messages = {
+        "auth": main.INVALID_API_KEY_MESSAGE,
+        "billing": "Your OpenAI account has no active billing or remaining quota. "
+                   "Check https://platform.openai.com/account/billing and try again.",
+        "rate": "The LLM provider is rate limiting requests. Wait a few seconds and try again.",
+        "connection": "Could not reach the LLM provider. If you use Ollama, "
+                      "make sure it is running and OLLAMA_BASE_URL is correct.",
+    }
+    assert main._friendly_llm_error(exc) == messages.get(category)
+
+
+def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
+    import json
+
+    from app import main
+
+    llm = _make_mock_llm([""])
+    llm.invoke.side_effect = RuntimeError("Error code: 429 - {'code': 'billing_not_active'}")
+    monkeypatch.setattr(main, "readonly_engine", test_engine)
+    monkeypatch.setattr("app.agent.get_llm", lambda: llm)
+    response = client.post("/api/ask/stream", json={"question": "List products"})
+    assert [json.loads(line) for line in response.text.splitlines()] == [{
+        "event": "error",
+        "detail": "Your OpenAI account has no active billing or remaining quota. "
+                  "Check https://platform.openai.com/account/billing and try again.",
+    }]

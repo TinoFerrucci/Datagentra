@@ -2,21 +2,27 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import threading
 import time
-from typing import Any, Optional
+from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+import httpx
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from openai import APIConnectionError, RateLimitError
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+from sqlalchemy.exc import SQLAlchemyError
 
+from app import conversations as conv
+from app import data_loader as dl
 from app.agent import (
     MAX_RETRIES,
     _build_summary_prompt,
@@ -29,17 +35,17 @@ from app.agent import (
     _suggest_chart,
     run_pipeline,
 )
-from app.database import get_schema_ddl, get_schema_info, readonly_engine
 from app.database import (
-    register_external_connection,
     get_external_engine,
+    get_schema_ddl,
+    get_schema_info,
     list_external_connections,
+    readonly_engine,
+    register_external_connection,
     remove_external_connection,
 )
-from app.logger import attach_to_uvicorn, get_frontend_logger, get_logger
 from app.llm_provider import get_llm
-from app import data_loader as dl
-from app import conversations as conv
+from app.logger import attach_to_uvicorn, get_frontend_logger, get_logger
 
 logger = get_logger("api")
 frontend_logger = get_frontend_logger()
@@ -86,6 +92,7 @@ async def log_requests(request: Request, call_next):
 
 @app.on_event("startup")
 async def on_startup():
+    conv.init_db()
     attach_to_uvicorn()
     logger.info("Datagentra API started")
 
@@ -94,9 +101,6 @@ async def on_startup():
 async def on_shutdown():
     logger.info("Datagentra API shutting down")
 
-
-# Initialize conversation database on startup
-conv.init_db()
 
 # ---------------------------------------------------------------------------
 # Active data source state (in-memory, per-server)
@@ -143,6 +147,39 @@ def _is_llm_auth_error(exc: BaseException) -> bool:
     return False
 
 
+_BILLING_MESSAGE = (
+    "Your OpenAI account has no active billing or remaining quota. "
+    "Check https://platform.openai.com/account/billing and try again."
+)
+_RATE_MESSAGE = "The LLM provider is rate limiting requests. Wait a few seconds and try again."
+_CONNECTION_MESSAGE = (
+    "Could not reach the LLM provider. If you use Ollama, "
+    "make sure it is running and OLLAMA_BASE_URL is correct."
+)
+_LLM_STATUS = {INVALID_API_KEY_MESSAGE: 401, _BILLING_MESSAGE: 402, _RATE_MESSAGE: 429, _CONNECTION_MESSAGE: 503}
+
+
+def _friendly_llm_error(exc: Exception) -> str | None:
+    if isinstance(exc, (SQLAlchemyError, HTTPException)):
+        return None
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    message = str(exc).lower()
+    if _is_llm_auth_error(exc):
+        detail = INVALID_API_KEY_MESSAGE
+    elif any(code in (getattr(exc, "code", None), getattr(exc, "type", None)) or code in message
+             for code in ("billing_not_active", "insufficient_quota")):
+        detail = _BILLING_MESSAGE
+    elif isinstance(exc, RateLimitError) or status == 429 or re.search(r"(?:error code:|http)\s*429\b", message):
+        detail = _RATE_MESSAGE
+    elif (isinstance(exc, (httpx.ConnectError, APIConnectionError)) or message == "connection refused"
+          or ("ollama" in message and ("connection refused" in message or "failed to connect" in message))):
+        detail = _CONNECTION_MESSAGE
+    else:
+        return None
+    logger.warning("LLM provider error | %s", exc)
+    return detail
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -154,9 +191,9 @@ class ChartConfig(BaseModel):
 
 class QueryPlan(BaseModel):
     intent: str = "exploration"
-    row_limit: Optional[int] = None
+    row_limit: int | None = None
     needs_chart: bool = True
-    chart_hint: Optional[str] = None
+    chart_hint: str | None = None
     user_wants_extensive: bool = False
     reasoning: str = ""
 
@@ -179,8 +216,8 @@ class AskResponse(BaseModel):
 
 class AskRequest(BaseModel):
     question: str
-    session_id: Optional[str] = None
-    conversation_id: Optional[str] = None
+    session_id: str | None = None
+    conversation_id: str | None = None
 
 
 class FixRequest(BaseModel):
@@ -199,7 +236,7 @@ class ConversationRename(BaseModel):
 class SetupRequest(BaseModel):
     provider: str   # "openai" | "ollama"
     model: str
-    api_key: Optional[str] = None
+    api_key: str | None = None
 
 
 class DatabaseConnectRequest(BaseModel):
@@ -209,7 +246,7 @@ class DatabaseConnectRequest(BaseModel):
     database: str
     user: str
     password: str
-    name: Optional[str] = None
+    name: str | None = None
 
 
 class RenameColumnRequest(BaseModel):
@@ -238,7 +275,7 @@ async def connect_database(req: DatabaseConnectRequest):
             req.database, req.user, req.password, req.name or "",
         )
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Connection failed: {exc}")
+        raise HTTPException(status_code=422, detail=f"Connection failed: {exc}") from exc
     return {"status": "ok", "connection": result}
 
 
@@ -297,12 +334,13 @@ async def ask(request: Request, req: AskRequest):
             result = await asyncio.to_thread(
                 run_pipeline, question=req.question, session_id=session_id, history=history
             )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        if detail := _friendly_llm_error(exc):
+            raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
+        status = 403 if isinstance(exc, PermissionError) else 422 if isinstance(exc, RuntimeError) else 500
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
 
     # Persist to conversation history
     conv_id = req.conversation_id
@@ -392,7 +430,7 @@ async def ask_stream(request: Request, req: AskRequest):
             summary_prompt = _build_summary_prompt(req.question, columns, rows)
             summary = ""
 
-            chunk_queue: asyncio.Queue[str | None] = asyncio.Queue()
+            chunk_queue: asyncio.Queue[str | Exception | None] = asyncio.Queue()
             loop = asyncio.get_running_loop()
 
             def _produce_summary() -> None:
@@ -408,7 +446,7 @@ async def ask_stream(request: Request, req: AskRequest):
                         text = llm.invoke(summary_prompt)
                         loop.call_soon_threadsafe(chunk_queue.put_nowait, text)
                 except Exception as exc:
-                    loop.call_soon_threadsafe(chunk_queue.put_nowait, f"\n[Error: {exc}]")
+                    loop.call_soon_threadsafe(chunk_queue.put_nowait, exc)
                 finally:
                     loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
 
@@ -419,6 +457,8 @@ async def ask_stream(request: Request, req: AskRequest):
                 chunk = await chunk_queue.get()
                 if chunk is None:
                     break
+                if isinstance(chunk, Exception):
+                    raise chunk
                 summary += chunk
                 yield json.dumps({"event": "summary_chunk", "chunk": chunk}) + "\n"
 
@@ -456,15 +496,16 @@ async def ask_stream(request: Request, req: AskRequest):
 
             yield json.dumps({"event": "done", **full_result, "conversation_id": conv_id}) + "\n"
 
-        except PermissionError as exc:
-            yield json.dumps({"event": "error", "detail": str(exc)}) + "\n"
         except Exception as exc:
-            yield json.dumps({"event": "error", "detail": str(exc)}) + "\n"
+            yield json.dumps({"event": "error", "detail": _friendly_llm_error(exc) or str(exc)}) + "\n"
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
 
 
 # ------ Schema question suggestions ------
+
+_suggest_cache: dict[tuple[str, str, str, str], tuple[float, list[str]]] = {}
+
 
 @app.get("/api/suggest")
 @limiter.limit("5/minute")
@@ -486,6 +527,17 @@ async def suggest_questions(request: Request):
     try:
         ddl = await asyncio.to_thread(get_schema_ddl, engine)
         llm = get_llm()
+
+        key = (source_id, hashlib.sha256(ddl.encode()).hexdigest(), llm.provider_name, llm.model)
+        try:
+            ttl = int(os.getenv("SUGGEST_CACHE_TTL_SECONDS", "600"))
+        except ValueError:
+            ttl = 600
+        now = time.monotonic()
+        for expired in [k for k, (deadline, _) in _suggest_cache.items() if deadline <= now]:
+            del _suggest_cache[expired]
+        if ttl > 0 and key in _suggest_cache:
+            return {"questions": _suggest_cache[key][1]}
 
         prompt = f"""You are a data analyst helping users explore a new database. Based on this schema, suggest 8 specific and interesting analytical questions a business user might ask.
 
@@ -509,14 +561,15 @@ Questions:"""
             if line.strip() and not line.strip().startswith("#")
         ][:8]
 
+        if ttl > 0:
+            _suggest_cache[key] = (time.monotonic() + ttl, questions)
         return {"questions": questions}
     except HTTPException:
         raise
     except Exception as exc:
-        if _is_llm_auth_error(exc):
-            logger.warning("LLM auth error on /api/suggest | %s", str(exc)[:200])
-            raise HTTPException(status_code=401, detail=INVALID_API_KEY_MESSAGE)
-        raise HTTPException(status_code=500, detail=str(exc))
+        if detail := _friendly_llm_error(exc):
+            raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 # ------ Conversation endpoints ------
@@ -556,7 +609,7 @@ async def rename_conversation(conv_id: str, req: ConversationRename):
 # ------ Upload endpoints ------
 
 @app.post("/api/upload")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(file: UploadFile):
     """Upload a CSV, Excel or SQLite .db file."""
     filename = file.filename or "upload"
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -577,7 +630,7 @@ async def upload_file(file: UploadFile = File(...)):
         else:
             result = dl.load_sqlite(content, filename)
     except dl.ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return result
 
@@ -589,7 +642,7 @@ async def fix_upload(req: FixRequest):
         result = dl.apply_correction(req.session_id, req.prompt)
         return result
     except dl.ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/api/upload/rename-column")
@@ -598,7 +651,7 @@ async def rename_column(req: RenameColumnRequest):
         result = dl.rename_column(req.session_id, req.old_name, req.new_name)
         return result
     except dl.ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/api/upload/drop-column")
@@ -607,7 +660,7 @@ async def drop_column(req: DropColumnRequest):
         result = dl.drop_column(req.session_id, req.column_name)
         return result
     except dl.ValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/api/upload/confirm")
@@ -654,7 +707,7 @@ async def get_schema():
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 # ------ Data source management ------
@@ -777,7 +830,9 @@ async def get_setup_status():
 async def save_setup(req: SetupRequest):
     """Persist LLM configuration to .env and reload the singleton."""
     from pathlib import Path
+
     from dotenv import set_key
+
     from app.llm_provider import reset_llm
 
     env_path = str(Path(__file__).parent.parent / ".env")
@@ -836,7 +891,7 @@ async def get_openai_models_current():
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Could not reach OpenAI: {exc}")
+        raise HTTPException(status_code=502, detail=f"Could not reach OpenAI: {exc}") from exc
 
     models = [
         {"id": m["id"], "name": m["id"]}
@@ -852,8 +907,8 @@ async def get_openai_models_current():
 class FrontendLogEntry(BaseModel):
     level: str           # "debug" | "info" | "warn" | "error"
     message: str
-    context: Optional[dict] = None
-    timestamp: Optional[str] = None
+    context: dict | None = None
+    timestamp: str | None = None
 
 
 _FRONTEND_LOG_LEVELS = {
@@ -868,7 +923,6 @@ _FRONTEND_LOG_LEVELS = {
 @app.post("/api/logs")
 async def ingest_frontend_log(entry: FrontendLogEntry):
     """Receive a log entry from the browser and write it to logs/frontend/client.log."""
-    import logging as _logging
     level = _FRONTEND_LOG_LEVELS.get(entry.level.lower(), 20)
     ctx = f" | ctx={entry.context}" if entry.context else ""
     ts = f" | ts={entry.timestamp}" if entry.timestamp else ""
@@ -902,7 +956,7 @@ async def get_openai_models_with_key(req: OpenAIValidateRequest):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Could not reach OpenAI: {exc}")
+        raise HTTPException(status_code=502, detail=f"Could not reach OpenAI: {exc}") from exc
 
     # Filter to GPT chat/completion models only
     models = [

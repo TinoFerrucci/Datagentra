@@ -145,7 +145,6 @@ export function SchemaExplorer({ schema, onColumnClick }: SchemaExplorerProps) {
       <div className="flex-1 overflow-y-auto space-y-0.5 py-2">
         {tables.map(([tableName, tableInfo]) => {
           const isOpen = !!expanded[tableName]
-          const pkCount = tableInfo.columns.filter(c => c.is_pk).length
           const fkCount = tableInfo.columns.filter(c => c.fk).length
           return (
             <div key={tableName}>

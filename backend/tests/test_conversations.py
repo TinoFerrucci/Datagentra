@@ -1,7 +1,6 @@
 """Tests for conversation persistence (conversations.py)."""
 from __future__ import annotations
 
-import os
 from unittest.mock import patch
 
 import pytest
@@ -109,7 +108,9 @@ def test_add_message_updates_conversation_updated_at(conv_db):
     conv = conv_db.create_conversation()
     conv_id = conv["id"]
     before = conv_db.get_conversation(conv_id)["updated_at"]
-    import time; time.sleep(0.01)
+    import time
+
+    time.sleep(0.01)
     conv_db.add_message(conv_id, "user", "New question")
     after = conv_db.get_conversation(conv_id)["updated_at"]
     assert after >= before

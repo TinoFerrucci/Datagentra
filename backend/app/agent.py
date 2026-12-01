@@ -10,6 +10,7 @@ Steps:
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from typing import Any
@@ -18,13 +19,21 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from app.database import get_schema_ddl, readonly_engine
-from app.logger import get_logger
 from app.llm_provider import get_llm
+from app.logger import get_logger
 
 MAX_RETRIES = 2
 
-DEFAULT_ROW_LIMIT = 10
-EXTENSIVE_ROW_LIMIT = 500
+def _max_rows() -> int:
+    try:
+        value = int(os.getenv("MAX_ROWS", "500"))
+    except ValueError:
+        return 500
+    return value if value > 0 else 500
+
+
+EXTENSIVE_ROW_LIMIT = _max_rows()
+DEFAULT_ROW_LIMIT = min(10, EXTENSIVE_ROW_LIMIT)
 
 VALID_INTENTS = {
     "ranking", "distribution", "trend", "metric",
@@ -188,7 +197,7 @@ User question: "{question}"
 Respond with ONLY a single JSON object (no prose, no markdown fences) using this exact shape:
 {{
   "intent": "ranking" | "distribution" | "trend" | "metric" | "listing" | "comparison" | "exploration",
-  "row_limit": <integer between 1 and 500, OR null if the user explicitly asked for the complete dataset>,
+  "row_limit": <integer between 1 and {EXTENSIVE_ROW_LIMIT}, OR null if the user explicitly asked for the complete dataset>,
   "needs_chart": true | false,
   "chart_hint": "bar" | "line" | "area" | "pie" | "metric" | "scatter" | "table",
   "user_wants_extensive": true | false,

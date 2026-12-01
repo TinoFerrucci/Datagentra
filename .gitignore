@@ -223,6 +223,13 @@ backend/.env
 db/conversations.db
 db/conversations.db-shm
 db/conversations.db-wal
+# SQLite runtime journals and stray test databases
+*.db-shm
+*.db-wal
+backend/*.db
+# Local agent tooling
+opencode.json
+.fleet/
 
 # Logs — keep folder structure (.gitkeep), ignore actual log files
 logs/**/*.log

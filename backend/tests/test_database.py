@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import create_engine, text
 
-from app.database import _make_engine, _make_readonly_engine, get_schema_ddl, get_schema_info
+from app.database import _make_readonly_engine, get_schema_ddl, get_schema_info
 
 
 @pytest.fixture
@@ -21,7 +21,7 @@ def mem_engine():
 
 def _make_preloaded_readonly() -> tuple:
     """Return (rw_engine, ro_engine) sharing same in-memory file via URI."""
-    import tempfile, os
+    import tempfile
     # Use file-based SQLite so both engines share the same data
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tmp.close()

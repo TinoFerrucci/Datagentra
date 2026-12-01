@@ -155,7 +155,7 @@ def test_plan_falls_back_to_defaults_on_garbage_response():
 
 
 def test_plan_clamps_oversized_limit_when_not_extensive():
-    from app.agent import _plan_query, EXTENSIVE_ROW_LIMIT
+    from app.agent import EXTENSIVE_ROW_LIMIT, _plan_query
     plan_json = (
         '{"intent": "ranking", "row_limit": 9999, "needs_chart": true, '
         '"chart_hint": "bar", "user_wants_extensive": false}'
@@ -294,3 +294,16 @@ def test_clean_sql_strips_think_tags():
     result = _clean_sql(raw)
     assert "SELECT" in result
     assert "<think>" not in result
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("3", 3), ("0", 500), ("invalid", 500)])
+def test_max_rows_configures_plan_and_prompt(monkeypatch, raw, expected):
+    from app import agent
+
+    monkeypatch.setenv("MAX_ROWS", raw)
+    monkeypatch.setattr(agent, "EXTENSIVE_ROW_LIMIT", agent._max_rows())
+    llm = _make_mock_llm('{"row_limit": 1000}')
+    with patch.object(agent, "get_llm", return_value=llm):
+        plan = agent._plan_query("List products", "CREATE TABLE products (id INTEGER)")
+    assert plan["row_limit"] == expected
+    assert f"between 1 and {expected}," in llm.invoke.call_args.args[0]
