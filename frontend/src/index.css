@@ -4,48 +4,54 @@
 
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 206 83% 23%;
+    /* Datagentra — calm utilitarian minimalist palette (logo navy + teal-emerald) */
+    --background: 210 25% 98%;
+    --foreground: 215 24% 13%;
     --card: 0 0% 100%;
-    --card-foreground: 206 83% 23%;
+    --card-foreground: 215 24% 13%;
     --popover: 0 0% 100%;
-    --popover-foreground: 206 83% 23%;
-    --primary: 189 100% 27%;
+    --popover-foreground: 215 24% 13%;
+    --primary: 208 75% 24%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 210 33% 96%;
-    --secondary-foreground: 206 83% 23%;
-    --muted: 210 33% 96%;
-    --muted-foreground: 206 25% 50%;
-    --accent: 153 100% 50%;
-    --accent-foreground: 206 85% 13%;
-    --destructive: 0 84.2% 60.2%;
+    --secondary: 210 22% 95%;
+    --secondary-foreground: 215 24% 18%;
+    --muted: 210 20% 95%;
+    --muted-foreground: 215 13% 46%;
+    --accent: 173 74% 29%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 65% 48%;
     --destructive-foreground: 0 0% 98%;
-    --border: 210 25% 88%;
-    --input: 210 25% 88%;
-    --ring: 189 100% 27%;
+    --border: 214 20% 90%;
+    --input: 214 20% 88%;
+    --ring: 173 74% 29%;
     --radius: 0.5rem;
+
+    /* Soft active-pill / tinted surface helper */
+    --brand-tint: 173 60% 95%;
   }
 
   .dark {
-    --background: 206 85% 13%;
-    --foreground: 210 33% 96%;
-    --card: 209 72% 18%;
-    --card-foreground: 210 33% 96%;
-    --popover: 209 72% 18%;
-    --popover-foreground: 210 33% 96%;
-    --primary: 189 100% 35%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 208 74% 19%;
-    --secondary-foreground: 210 33% 96%;
-    --muted: 208 74% 19%;
-    --muted-foreground: 210 25% 65%;
-    --accent: 153 100% 50%;
-    --accent-foreground: 206 85% 13%;
-    --destructive: 0 62.8% 30.6%;
+    --background: 216 28% 7%;
+    --foreground: 210 20% 93%;
+    --card: 216 24% 10%;
+    --card-foreground: 210 20% 93%;
+    --popover: 216 24% 10%;
+    --popover-foreground: 210 20% 93%;
+    --primary: 172 60% 42%;
+    --primary-foreground: 216 32% 8%;
+    --secondary: 216 20% 15%;
+    --secondary-foreground: 210 20% 90%;
+    --muted: 216 20% 15%;
+    --muted-foreground: 215 14% 58%;
+    --accent: 172 60% 42%;
+    --accent-foreground: 216 32% 8%;
+    --destructive: 0 62% 52%;
     --destructive-foreground: 0 0% 98%;
-    --border: 208 40% 22%;
-    --input: 208 40% 22%;
-    --ring: 153 100% 50%;
+    --border: 216 18% 18%;
+    --input: 216 18% 20%;
+    --ring: 172 60% 42%;
+
+    --brand-tint: 172 40% 16%;
   }
 }
 
@@ -53,8 +59,24 @@
   * {
     @apply border-border;
   }
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
   body {
     @apply bg-background text-foreground font-sans;
+  }
+  /* Numbers should align in columns wherever they appear */
+  table,
+  [data-numeric] {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer utilities {
+  .bg-brand-tint {
+    background-color: hsl(var(--brand-tint));
   }
 }
 
@@ -69,8 +91,6 @@
 ::-webkit-scrollbar-thumb {
   @apply bg-border rounded-full;
 }
-
-/* Smooth transitions for theme switch */
-* {
-  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.1s ease;
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-muted-foreground/40;
 }

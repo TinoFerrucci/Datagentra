@@ -164,14 +164,16 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
       : ollamaRunning === true && !!selectedOllamaModel
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-      <div className="w-full max-w-md bg-card border rounded-2xl shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/20 dark:bg-black/55 backdrop-blur-[2px]">
+      <div className="w-full max-w-md bg-card border border-border rounded-xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b">
-          <h2 className="font-semibold text-base">LLM Settings</h2>
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+          <h2 className="font-semibold text-base tracking-tight">LLM settings</h2>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground"
+            title="Close"
+            aria-label="Close settings"
+            className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
           >
             <X className="w-4 h-4" />
           </button>
@@ -185,9 +187,9 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               <button
                 onClick={() => setProvider('openai')}
                 className={cn(
-                  'flex items-center gap-2.5 px-3 py-2.5 rounded-xl border text-sm font-medium transition-colors',
+                  'flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-sm font-medium transition-colors',
                   provider === 'openai'
-                    ? 'border-teal-400 bg-teal-50 dark:bg-teal-950/30 text-teal-700 dark:text-teal-300'
+                    ? 'border-accent bg-accent/10 text-accent'
                     : 'border-border hover:bg-muted text-muted-foreground'
                 )}
               >
@@ -197,9 +199,9 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               <button
                 onClick={() => setProvider('ollama')}
                 className={cn(
-                  'flex items-center gap-2.5 px-3 py-2.5 rounded-xl border text-sm font-medium transition-colors',
+                  'flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-sm font-medium transition-colors',
                   provider === 'ollama'
-                    ? 'border-teal-400 bg-teal-50 dark:bg-teal-950/30 text-teal-700 dark:text-teal-300'
+                    ? 'border-accent bg-accent/10 text-accent'
                     : 'border-border hover:bg-muted text-muted-foreground'
                 )}
               >
@@ -216,12 +218,12 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               <div className="space-y-2">
                 <label className="text-sm font-medium">
                   {current?.provider === 'openai'
-                    ? 'New API Key (optional — enter to change)'
-                    : 'API Key'}
+                    ? 'New API key (optional — enter to change)'
+                    : 'API key'}
                 </label>
                 <div className={cn(
-                  'flex gap-2 items-center rounded-xl border bg-background px-3 py-2.5 focus-within:ring-2 ring-ring',
-                  keyError && 'border-red-400'
+                  'flex gap-2 items-center rounded-lg border border-border bg-background px-3 py-2.5 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 transition-colors',
+                  keyError && 'border-destructive'
                 )}>
                   <input
                     type={showKey ? 'text' : 'password'}
@@ -231,11 +233,16 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                     placeholder={current?.provider === 'openai' ? '••••••••  leave blank to keep current' : 'sk-...'}
                     className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground font-mono"
                   />
-                  <button onClick={() => setShowKey((s) => !s)} className="text-muted-foreground hover:text-foreground">
+                  <button
+                    onClick={() => setShowKey((s) => !s)}
+                    title={showKey ? 'Hide key' : 'Show key'}
+                    aria-label={showKey ? 'Hide API key' : 'Show API key'}
+                    className="text-muted-foreground hover:text-foreground transition-colors"
+                  >
                     {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-                {keyError && <p className="text-xs text-red-600 dark:text-red-400">{keyError}</p>}
+                {keyError && <p className="text-xs text-destructive">{keyError}</p>}
               </div>
 
               {/* Validate button — only when a new key is being entered */}
@@ -244,9 +251,9 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                   disabled={!looksLikeKey || validating}
                   onClick={validateKey}
                   className={cn(
-                    'w-full py-2.5 rounded-xl font-semibold text-sm transition-colors flex items-center justify-center gap-2',
+                    'w-full py-2.5 rounded-lg font-medium text-sm transition-colors flex items-center justify-center gap-2 active:scale-[0.98]',
                     looksLikeKey && !validating
-                      ? 'bg-teal-600 hover:bg-teal-700 text-white'
+                      ? 'bg-primary hover:bg-primary/90 text-primary-foreground'
                       : 'bg-muted text-muted-foreground cursor-not-allowed'
                   )}
                 >
@@ -269,7 +276,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                   <div className="flex items-center justify-between">
                     <label className="text-sm font-medium">Model</label>
                     {apiKey.trim() && (
-                      <span className="text-xs text-green-600 dark:text-green-400 font-medium flex items-center gap-1">
+                      <span className="text-xs text-accent font-medium flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" /> Key validated
                       </span>
                     )}
@@ -280,14 +287,14 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                         key={m.id}
                         onClick={() => setSelectedOpenaiModel(m.id)}
                         className={cn(
-                          'w-full flex items-center justify-between rounded-xl border px-4 py-2.5 text-sm transition-colors text-left',
+                          'w-full flex items-center justify-between rounded-lg border px-4 py-2.5 text-sm transition-colors text-left',
                           selectedOpenaiModel === m.id
-                            ? 'border-teal-400 bg-teal-50 dark:bg-teal-950/30'
+                            ? 'border-accent bg-accent/10'
                             : 'border-border hover:bg-muted'
                         )}
                       >
                         <span className="font-mono font-medium">{m.id}</span>
-                        {selectedOpenaiModel === m.id && <CheckCircle2 className="w-4 h-4 text-teal-600 flex-shrink-0" />}
+                        {selectedOpenaiModel === m.id && <CheckCircle2 className="w-4 h-4 text-accent flex-shrink-0" />}
                       </button>
                     ))}
                   </div>
@@ -300,10 +307,10 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
           {provider === 'ollama' && (
             <div className="space-y-4">
               <div className={cn(
-                'flex items-center gap-3 rounded-xl px-4 py-3 text-sm font-medium',
-                ollamaRunning === null ? 'bg-muted text-muted-foreground' :
-                ollamaRunning ? 'bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border border-green-200 dark:border-green-800' :
-                'bg-yellow-50 dark:bg-yellow-950/30 text-yellow-700 dark:text-yellow-400 border border-yellow-200 dark:border-yellow-800'
+                'flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-sm font-medium border',
+                ollamaRunning === null ? 'bg-muted text-muted-foreground border-border' :
+                ollamaRunning ? 'bg-accent/10 text-accent border-accent/20' :
+                'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20'
               )}>
                 {checkingOllama ? <Loader2 className="w-4 h-4 animate-spin" /> :
                  ollamaRunning ? <Wifi className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
@@ -312,7 +319,13 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                    ollamaRunning ? `${ollamaModels.length} model${ollamaModels.length !== 1 ? 's' : ''} available` :
                    'Ollama not reachable'}
                 </span>
-                <button onClick={checkOllama} disabled={checkingOllama} className="p-1 rounded-md hover:bg-black/10 dark:hover:bg-white/10">
+                <button
+                  onClick={checkOllama}
+                  disabled={checkingOllama}
+                  title="Refresh"
+                  aria-label="Refresh Ollama status"
+                  className="p-1 rounded-md hover:bg-foreground/5 transition-colors"
+                >
                   <RefreshCw className={cn('w-3.5 h-3.5', checkingOllama && 'animate-spin')} />
                 </button>
               </div>
@@ -324,9 +337,9 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                       key={m.name}
                       onClick={() => setSelectedOllamaModel(m.name)}
                       className={cn(
-                        'w-full flex items-center justify-between rounded-xl border px-4 py-2.5 text-sm transition-colors text-left',
+                        'w-full flex items-center justify-between rounded-lg border px-4 py-2.5 text-sm transition-colors text-left',
                         selectedOllamaModel === m.name
-                          ? 'border-teal-400 bg-teal-50 dark:bg-teal-950/30'
+                          ? 'border-accent bg-accent/10'
                           : 'border-border hover:bg-muted'
                       )}
                     >
@@ -338,7 +351,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               )}
 
               {ollamaRunning === false && (
-                <div className="flex gap-2 rounded-xl border border-yellow-200 dark:border-yellow-800 bg-yellow-50 dark:bg-yellow-950/20 px-3 py-2.5 text-xs text-yellow-700 dark:text-yellow-400">
+                <div className="flex gap-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-600 dark:text-amber-400">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
                   <span>Ollama is not running. Start it and click Refresh.</span>
                 </div>
@@ -347,17 +360,17 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
           )}
 
           {error && (
-            <div className="rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/20 px-4 py-3 text-sm text-red-700 dark:text-red-400">
+            <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
               {error}
             </div>
           )}
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 px-5 py-4 border-t">
+        <div className="flex items-center justify-end gap-2 px-5 py-4 border-t border-border">
           <button
             onClick={onClose}
-            className="px-4 py-2 rounded-xl border text-sm font-medium hover:bg-muted transition-colors"
+            className="px-4 py-2 rounded-lg border border-border text-sm font-medium hover:bg-muted transition-colors"
           >
             Cancel
           </button>
@@ -365,16 +378,16 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
             onClick={handleSave}
             disabled={!canSave || saving}
             className={cn(
-              'px-5 py-2 rounded-xl text-sm font-semibold transition-colors flex items-center gap-2',
+              'px-5 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-2 active:scale-[0.98]',
               canSave && !saving
-                ? 'bg-teal-600 hover:bg-teal-700 text-white'
+                ? 'bg-primary hover:bg-primary/90 text-primary-foreground'
                 : 'bg-muted text-muted-foreground cursor-not-allowed'
             )}
           >
             {saving ? (
               <><Loader2 className="w-4 h-4 animate-spin" /> Saving...</>
             ) : saved ? (
-              <><CheckCircle2 className="w-4 h-4" /> Saved!</>
+              <><CheckCircle2 className="w-4 h-4" /> Saved</>
             ) : (
               'Save'
             )}

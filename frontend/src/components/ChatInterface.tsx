@@ -1,9 +1,10 @@
 import { useRef, useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import {
-  Send, Loader2, Bot, User, ChevronDown, ChevronUp,
+  Send, Loader2, ChevronDown, ChevronUp, AlertTriangle,
   Database, Cpu, Plus, Copy, Check, Download, Sparkles, ImageDown, FileText,
 } from 'lucide-react'
+import logoUrl from '../../statics/logo.png'
 import { SyntaxHighlighter } from './SyntaxHighlighter'
 import { DynamicChart } from './charts/DynamicChart'
 import type { AgentResponse, ChatMessage, LLMInfo } from '@/hooks/useDatagentra'
@@ -108,9 +109,10 @@ function CopyButton({ text }: { text: string }) {
     <button
       onClick={handle}
       title="Copy SQL"
-      className="p-1 rounded hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
+      aria-label="Copy SQL"
+      className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
     >
-      {copied ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
+      {copied ? <Check className="w-3.5 h-3.5 text-accent" /> : <Copy className="w-3.5 h-3.5" />}
     </button>
   )
 }
@@ -150,10 +152,10 @@ function AgentMessage({ message }: { message: ChatMessage }) {
   if (message.type === 'error') {
     return (
       <div className="flex gap-3">
-        <div className="w-8 h-8 rounded-full bg-red-100 dark:bg-red-900/30 flex items-center justify-center flex-shrink-0">
-          <Bot className="w-4 h-4 text-red-500" />
+        <div className="w-7 h-7 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 mt-0.5">
+          <AlertTriangle className="w-3.5 h-3.5 text-destructive" />
         </div>
-        <div className="flex-1 rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/20 p-4 text-red-700 dark:text-red-400 text-sm">
+        <div className="flex-1 rounded-xl border border-destructive/25 bg-destructive/5 px-4 py-3 text-destructive text-sm leading-relaxed">
           {message.content}
         </div>
       </div>
@@ -162,19 +164,19 @@ function AgentMessage({ message }: { message: ChatMessage }) {
 
   return (
     <div className="flex gap-3">
-      <div className="w-8 h-8 rounded-full bg-teal-100 dark:bg-teal-900/30 flex items-center justify-center flex-shrink-0 mt-1">
-        <Bot className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+      <div className="w-7 h-7 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 mt-0.5">
+        <img src={logoUrl} alt="" className="w-4 h-4 object-contain" />
       </div>
       <div className="flex-1 min-w-0 space-y-4">
-        {/* Badges */}
+        {/* Metadata chips */}
         {r?.source && (
-          <div className="flex flex-wrap gap-2">
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-secondary text-secondary-foreground border">
+          <div className="flex flex-wrap gap-1.5">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-muted text-muted-foreground">
               <Database className="w-3 h-3" />
               {r.source === 'sqlite_default' ? 'E-commerce' : r.source === 'postgres_default' ? 'PostgreSQL' : r.source}
             </span>
             {r.llm_provider && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-muted text-muted-foreground">
                 <Cpu className="w-3 h-3" />
                 {r.llm_provider === 'ollama' ? 'Local' : 'OpenAI'} · {r.llm_model}
               </span>
@@ -202,13 +204,14 @@ function AgentMessage({ message }: { message: ChatMessage }) {
 
         {/* Chart */}
         {r?.rows && r.rows.length > 0 && r.chart_type && r.chart_config && (
-          <div className="rounded-xl border bg-card overflow-hidden">
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
             <div className="flex items-center justify-end px-3 pt-2">
               <button
                 onClick={handleDownloadChart}
                 disabled={downloadingChart}
                 title="Download chart as PNG"
-                className="p-1 rounded hover:bg-muted transition-colors text-muted-foreground hover:text-foreground disabled:opacity-50"
+                aria-label="Download chart as PNG"
+                className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
               >
                 {downloadingChart
                   ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -223,14 +226,14 @@ function AgentMessage({ message }: { message: ChatMessage }) {
 
         {/* SQL accordion */}
         {r?.sql && (
-          <div className="rounded-lg border overflow-hidden">
-            <div className="flex items-center bg-muted">
+          <div className="rounded-lg border border-border overflow-hidden">
+            <div className="flex items-center bg-muted/60">
               <button
                 onClick={() => setShowSql(!showSql)}
-                className="flex-1 flex items-center justify-between px-4 py-2.5 text-sm font-medium hover:bg-muted/70 transition-colors"
+                className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
               >
-                <span className="font-mono text-xs text-muted-foreground">SQL used</span>
-                {showSql ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                <span className="font-mono text-[11px] text-muted-foreground">SQL used</span>
+                {showSql ? <ChevronUp className="w-3.5 h-3.5 text-muted-foreground" /> : <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />}
               </button>
               <div className="px-2">
                 <CopyButton text={r.sql} />
@@ -246,28 +249,29 @@ function AgentMessage({ message }: { message: ChatMessage }) {
 
         {/* Data table */}
         {r?.rows && r.rows.length > 0 && r.columns && (
-          <div className="rounded-lg border overflow-hidden">
-            <div className="flex items-center bg-muted">
+          <div className="rounded-lg border border-border overflow-hidden">
+            <div className="flex items-center bg-muted/60">
               <button
                 onClick={() => setShowTable(!showTable)}
-                className="flex-1 flex items-center justify-between px-4 py-2.5 text-sm font-medium hover:bg-muted/70 transition-colors"
+                className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
               >
-                <span className="text-xs text-muted-foreground">
-                  Raw data ({r.rows.length} rows)
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  Raw data · {r.rows.length} rows
                 </span>
-                {showTable ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                {showTable ? <ChevronUp className="w-3.5 h-3.5 text-muted-foreground" /> : <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />}
               </button>
               <button
                 onClick={() => exportCsv(r.columns!, r.rows)}
                 title="Export CSV"
-                className="px-2 py-2 hover:bg-muted/70 transition-colors text-muted-foreground hover:text-foreground"
+                aria-label="Export CSV"
+                className="px-2 py-2 hover:bg-muted/80 transition-colors text-muted-foreground hover:text-foreground"
               >
                 <Download className="w-3.5 h-3.5" />
               </button>
             </div>
             {showTable && (
               <div className="overflow-auto max-h-64">
-                <table className="w-full text-xs">
+                <table className="w-full text-xs font-mono tabular-nums">
                   <thead className="bg-muted sticky top-0">
                     <tr>
                       {r.columns.map((col) => (
@@ -279,7 +283,7 @@ function AgentMessage({ message }: { message: ChatMessage }) {
                   </thead>
                   <tbody>
                     {r.rows.slice(0, 100).map((row, ri) => (
-                      <tr key={ri} className="border-t hover:bg-muted/30">
+                      <tr key={ri} className="border-t border-border hover:bg-muted/30">
                         {row.map((cell, ci) => (
                           <td key={ci} className="px-3 py-2 text-muted-foreground whitespace-nowrap">
                             {cell === null ? <span className="italic opacity-50">null</span> : String(cell)}
@@ -351,22 +355,32 @@ export function ChatInterface({
     }
   }
 
+  const providerLabel = llmInfo ? (llmInfo.provider === 'ollama' ? 'Local' : 'OpenAI') : null
+
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <div className="flex items-center justify-between px-6 py-4 border-b">
-        <div>
-          <h1 className="text-lg font-semibold">Datagentra</h1>
-          <p className="text-xs text-muted-foreground">
-            {activeSourceName} {llmInfo && `· ${llmInfo.provider === 'ollama' ? 'Local' : 'OpenAI'} / ${llmInfo.model}`}
+      <div className="flex items-center justify-between h-14 px-6 border-b border-border flex-shrink-0 gap-4">
+        <div className="min-w-0">
+          <h1 className="text-sm font-semibold tracking-tight truncate">
+            {conversationTitle || 'New conversation'}
+          </h1>
+          <p className="text-[11px] text-muted-foreground truncate flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5">
+              <Database className="w-2.5 h-2.5" />
+              {activeSourceName}
+            </span>
+            {llmInfo && (
+              <span className="truncate">{providerLabel} / {llmInfo.model}</span>
+            )}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-shrink-0">
           {messages.length > 0 && (
             <button
               onClick={() => exportConversationMd(messages, conversationTitle || 'Conversation')}
               title="Export conversation as Markdown"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg hover:bg-muted transition-colors text-xs text-muted-foreground hover:text-foreground border"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-medium transition-colors"
             >
               <FileText className="w-3.5 h-3.5" />
               Export
@@ -374,8 +388,8 @@ export function ChatInterface({
           )}
           <button
             onClick={onNew}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg hover:bg-muted transition-colors text-xs text-muted-foreground hover:text-foreground border"
             title="New conversation"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-medium transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
             New
@@ -384,108 +398,130 @@ export function ChatInterface({
       </div>
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-6 py-4 space-y-6">
-        {messages.length === 0 && (
-          <div className="flex flex-col items-center justify-center h-full gap-6 text-center">
-            <div className="w-16 h-16 rounded-2xl bg-teal-100 dark:bg-teal-900/30 flex items-center justify-center">
-              <Bot className="w-8 h-8 text-teal-600 dark:text-teal-400" />
-            </div>
-            <div>
-              <h2 className="text-xl font-semibold mb-1">Ask anything about your data</h2>
-              <p className="text-sm text-muted-foreground">Write a question in natural language and get SQL, charts, and insights.</p>
-            </div>
-            <div className="grid grid-cols-2 gap-2 w-full max-w-lg">
-              {suggestions.map((s) => (
+      <div className="flex-1 overflow-y-auto">
+        {messages.length === 0 ? (
+          <div className="flex flex-col items-center justify-center h-full px-6">
+            <div className="max-w-xl mx-auto w-full text-center space-y-6">
+              <img
+                src={logoUrl}
+                alt="Datagentra"
+                className="w-10 h-10 object-contain opacity-90 mx-auto"
+              />
+              <div className="space-y-2">
+                <h2 className="text-2xl font-semibold tracking-[-0.025em] text-foreground">
+                  Ask anything about your data
+                </h2>
+                <p className="text-sm text-muted-foreground leading-relaxed">
+                  Write a question in plain English and get SQL, charts, and insights.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 w-full text-left">
+                {suggestions.map((s) => (
+                  <button
+                    key={s}
+                    onClick={() => { setInput(s); inputRef.current?.focus() }}
+                    className="rounded-xl border border-border bg-card hover:border-accent/50 hover:bg-card p-3.5 text-left text-xs leading-relaxed text-muted-foreground transition-all"
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-col items-center gap-2">
                 <button
-                  key={s}
-                  onClick={() => { setInput(s); inputRef.current?.focus() }}
-                  className="text-left px-4 py-3 rounded-xl border bg-card hover:bg-muted text-sm transition-colors"
+                  onClick={handleFetchSuggestions}
+                  disabled={fetchingSuggestions}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
                 >
-                  {s}
+                  {fetchingSuggestions
+                    ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    : <Sparkles className="w-3.5 h-3.5" />}
+                  {fetchingSuggestions ? 'Generating...' : 'Generate from schema'}
                 </button>
-              ))}
+                {suggestionsError && (
+                  <div className="text-xs text-destructive max-w-md text-center">
+                    {suggestionsError}
+                  </div>
+                )}
+              </div>
             </div>
-            <button
-              onClick={handleFetchSuggestions}
-              disabled={fetchingSuggestions}
-              className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
-            >
-              {fetchingSuggestions
-                ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                : <Sparkles className="w-3.5 h-3.5" />}
-              {fetchingSuggestions ? 'Generating...' : 'Generate from schema'}
-            </button>
-            {suggestionsError && (
-              <div className="text-xs text-red-600 dark:text-red-400 max-w-md text-center">
-                {suggestionsError}
+          </div>
+        ) : (
+          <div className="max-w-3xl mx-auto w-full px-6 py-6 space-y-6">
+            {messages.map((msg) =>
+              msg.type === 'user' ? (
+                <div key={msg.id} className="flex justify-end">
+                  <div className="max-w-[75%] rounded-xl bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed">
+                    {msg.content}
+                  </div>
+                </div>
+              ) : (
+                <AgentMessage key={msg.id} message={msg} />
+              )
+            )}
+
+            {isLoading && (
+              <div className="flex gap-3">
+                <div className="w-7 h-7 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 mt-0.5">
+                  <img src={logoUrl} alt="" className="w-4 h-4 object-contain opacity-70" />
+                </div>
+                <div className="flex-1 min-w-0 space-y-2 pt-0.5">
+                  <div className="h-3 w-3/4 rounded bg-muted animate-pulse" />
+                  <div className="h-3 w-1/2 rounded bg-muted animate-pulse" />
+                  <p className="text-[11px] text-muted-foreground pt-1">Analyzing query...</p>
+                </div>
               </div>
             )}
+            <div ref={bottomRef} />
           </div>
         )}
-
-        {messages.map((msg) =>
-          msg.type === 'user' ? (
-            <div key={msg.id} className="flex gap-3 justify-end">
-              <div className="max-w-[70%] rounded-xl bg-primary text-primary-foreground px-4 py-3 text-sm">
-                {msg.content}
-              </div>
-              <div className="w-8 h-8 rounded-full bg-secondary flex items-center justify-center flex-shrink-0">
-                <User className="w-4 h-4" />
-              </div>
-            </div>
-          ) : (
-            <AgentMessage key={msg.id} message={msg} />
-          )
-        )}
-
-        {isLoading && (
-          <div className="flex gap-3">
-            <div className="w-8 h-8 rounded-full bg-teal-100 dark:bg-teal-900/30 flex items-center justify-center flex-shrink-0">
-              <Bot className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-            </div>
-            <div className="flex items-center gap-2 text-muted-foreground text-sm">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              Thinking...
-            </div>
-          </div>
-        )}
-        <div ref={bottomRef} />
       </div>
 
-      {/* Input */}
-      <div className="px-6 py-4 border-t">
-        <div className="flex gap-2 items-end rounded-xl border bg-card focus-within:ring-2 ring-ring px-4 py-3">
-          <textarea
-            ref={inputRef}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Ask a question about your data..."
-            rows={1}
-            className="flex-1 bg-transparent text-sm resize-none outline-none placeholder:text-muted-foreground min-h-[24px] max-h-40"
-            style={{ height: 'auto' }}
-            onInput={(e) => {
-              const el = e.currentTarget
-              el.style.height = 'auto'
-              el.style.height = `${el.scrollHeight}px`
-            }}
-          />
-          <button
-            onClick={handleSubmit}
-            disabled={!input.trim() || isLoading}
-            className={cn(
-              'w-8 h-8 rounded-lg flex items-center justify-center transition-colors flex-shrink-0',
-              input.trim() && !isLoading
-                ? 'bg-primary text-primary-foreground hover:opacity-90'
-                : 'bg-muted text-muted-foreground cursor-not-allowed'
-            )}
-          >
-            {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-          </button>
+      {/* Composer */}
+      <div className="px-6 pb-5 pt-3 border-t border-border/70 bg-background">
+        <div className="max-w-3xl mx-auto">
+          <div className="flex gap-2 items-end rounded-xl border border-border bg-card focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 px-3.5 py-2.5 transition-all">
+            <textarea
+              ref={inputRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask a question about your data..."
+              rows={1}
+              className="flex-1 bg-transparent text-sm resize-none outline-none placeholder:text-muted-foreground min-h-[24px] max-h-40"
+              style={{ height: 'auto' }}
+              onInput={(e) => {
+                const el = e.currentTarget
+                el.style.height = 'auto'
+                el.style.height = `${el.scrollHeight}px`
+              }}
+            />
+            <button
+              onClick={handleSubmit}
+              disabled={!input.trim() || isLoading}
+              title="Send"
+              aria-label="Send message"
+              className={cn(
+                'w-8 h-8 rounded-lg flex items-center justify-center transition-all flex-shrink-0 active:scale-[0.98]',
+                input.trim() && !isLoading
+                  ? 'bg-primary text-primary-foreground hover:bg-primary/90'
+                  : 'bg-muted text-muted-foreground cursor-not-allowed'
+              )}
+            >
+              {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+            </button>
+          </div>
+          <p className="text-[11px] text-muted-foreground mt-2 text-center flex items-center justify-center gap-1">
+            <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">Enter</kbd>
+            to send
+            <span className="mx-0.5">·</span>
+            <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">Shift</kbd>
+            <span>+</span>
+            <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">Enter</kbd>
+            for newline
+          </p>
         </div>
-        <p className="text-xs text-muted-foreground mt-2 text-center">
-          Press Enter to send · Shift+Enter for new line
-        </p>
       </div>
     </div>
   )

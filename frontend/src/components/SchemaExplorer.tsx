@@ -1,32 +1,13 @@
 import { useState } from 'react'
 import { ChevronDown, ChevronRight, Table2, Rows3, Key, Link, GitFork } from 'lucide-react'
 import type { SchemaTable, SchemaColumn } from '@/hooks/useDatagentra'
-import { cn } from '@/lib/utils'
 
 interface SchemaExplorerProps {
   schema: Record<string, SchemaTable>
   onColumnClick?: (text: string) => void
 }
 
-// ── Type color helpers ────────────────────────────────────────────────────────
-
-const TYPE_COLORS: Record<string, string> = {
-  INT:       'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
-  FLOAT:     'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300',
-  TEXT:      'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300',
-  VARCHAR:   'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300',
-  DATE:      'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300',
-  TIMESTAMP: 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300',
-  BOOLEAN:   'bg-pink-100 text-pink-700 dark:bg-pink-900/40 dark:text-pink-300',
-}
-
-function getTypeColor(type: string): string {
-  const u = type.toUpperCase()
-  for (const key of Object.keys(TYPE_COLORS)) {
-    if (u.includes(key)) return TYPE_COLORS[key]
-  }
-  return 'bg-secondary text-secondary-foreground'
-}
+// ── Type helpers ──────────────────────────────────────────────────────────────
 
 function normalizeType(type: string): string {
   const u = type.toUpperCase()
@@ -52,7 +33,7 @@ function ColumnRow({ col, onColumnClick }: { col: SchemaColumn; onColumnClick?: 
       {col.is_pk ? (
         <Key className="w-3 h-3 text-amber-500 flex-shrink-0" />
       ) : col.fk ? (
-        <Link className="w-3 h-3 text-teal-400 flex-shrink-0" />
+        <Link className="w-3 h-3 text-accent flex-shrink-0" />
       ) : (
         <span className="w-3 flex-shrink-0" />
       )}
@@ -63,16 +44,13 @@ function ColumnRow({ col, onColumnClick }: { col: SchemaColumn; onColumnClick?: 
 
       {/* FK badge */}
       {col.fk && (
-        <span className="text-[9px] text-teal-500 dark:text-teal-400 font-medium flex-shrink-0 truncate max-w-[60px]">
+        <span className="text-[10px] text-accent font-mono flex-shrink-0 truncate max-w-[60px]">
           →{col.fk.ref_table}
         </span>
       )}
 
       {/* Type badge */}
-      <span className={cn(
-        'px-1.5 py-0.5 rounded text-[10px] font-medium flex-shrink-0',
-        getTypeColor(col.type)
-      )}>
+      <span className="px-1.5 py-0.5 rounded bg-muted text-muted-foreground border border-border/60 font-mono text-[10px] flex-shrink-0">
         {normalizeType(col.type)}
       </span>
     </button>
@@ -92,7 +70,7 @@ function RelationsPanel({ relations }: { relations: Relation[] }) {
   const [open, setOpen] = useState(false)
   if (relations.length === 0) return null
   return (
-    <div className="border-t mt-1">
+    <div className="border-t border-border mt-1">
       <button
         onClick={() => setOpen(o => !o)}
         className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
@@ -107,7 +85,7 @@ function RelationsPanel({ relations }: { relations: Relation[] }) {
             <div key={i} className="flex items-center gap-1 text-[10px] text-muted-foreground font-mono">
               <span className="text-foreground font-medium">{r.from_table}</span>
               <span>.{r.from_col}</span>
-              <span className="text-teal-500 mx-0.5">→</span>
+              <span className="text-accent mx-0.5">→</span>
               <span className="text-foreground font-medium">{r.to_table}</span>
               <span>.{r.to_col}</span>
             </div>
@@ -155,16 +133,16 @@ export function SchemaExplorer({ schema, onColumnClick }: SchemaExplorerProps) {
                 {isOpen
                   ? <ChevronDown className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />
                   : <ChevronRight className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />}
-                <Table2 className="w-3.5 h-3.5 text-teal-500 flex-shrink-0" />
+                <Table2 className="w-3.5 h-3.5 text-muted-foreground group-hover:text-accent transition-colors flex-shrink-0" />
                 <span className="font-medium flex-1 text-left truncate text-sm">{tableName}</span>
                 {/* FK/PK indicators on hover */}
                 <span className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                   {fkCount > 0 && (
-                    <span className="text-[9px] text-teal-400 flex items-center gap-0.5">
+                    <span className="text-[10px] text-accent flex items-center gap-0.5">
                       <Link className="w-2.5 h-2.5" />{fkCount}
                     </span>
                   )}
-                  <span className="text-[10px] text-muted-foreground flex items-center gap-0.5">
+                  <span className="text-[10px] text-muted-foreground flex items-center gap-0.5 tabular-nums font-mono">
                     <Rows3 className="w-3 h-3" />
                     {tableInfo.row_count?.toLocaleString() ?? '?'}
                   </span>

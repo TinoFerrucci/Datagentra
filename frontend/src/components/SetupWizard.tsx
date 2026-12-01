@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Bot, Cpu, Wifi, WifiOff, RefreshCw, AlertTriangle, CheckCircle2, Eye, EyeOff, ChevronRight, ChevronLeft, Loader2 } from 'lucide-react'
+import logoUrl from '../../statics/logo.png'
 import { cn } from '@/lib/utils'
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
@@ -75,10 +76,10 @@ function OllamaStep({
     <div className="space-y-5">
       {/* Status banner */}
       <div className={cn(
-        'flex items-center gap-3 rounded-xl px-4 py-3 text-sm font-medium',
-        ollamaRunning === null ? 'bg-muted text-muted-foreground' :
-        ollamaRunning ? 'bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 border border-green-200 dark:border-green-800' :
-        'bg-yellow-50 dark:bg-yellow-950/30 text-yellow-700 dark:text-yellow-400 border border-yellow-200 dark:border-yellow-800'
+        'flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-sm font-medium border',
+        ollamaRunning === null ? 'bg-muted text-muted-foreground border-border' :
+        ollamaRunning ? 'bg-accent/10 text-accent border-accent/20' :
+        'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20'
       )}>
         {checking ? (
           <Loader2 className="w-4 h-4 animate-spin" />
@@ -95,8 +96,9 @@ function OllamaStep({
         <button
           onClick={checkOllama}
           disabled={checking}
-          className="p-1 rounded-md hover:bg-black/10 dark:hover:bg-white/10 transition-colors"
+          className="p-1 rounded-md hover:bg-foreground/5 transition-colors"
           title="Refresh"
+          aria-label="Refresh Ollama status"
         >
           <RefreshCw className={cn('w-3.5 h-3.5', checking && 'animate-spin')} />
         </button>
@@ -104,7 +106,7 @@ function OllamaStep({
 
       {/* Not running guide */}
       {ollamaRunning === false && (
-        <div className="rounded-xl border bg-muted/50 p-4 text-sm space-y-3">
+        <div className="rounded-lg border border-border bg-muted/40 p-4 text-sm space-y-3">
           <p className="font-semibold text-foreground">How to start Ollama</p>
           <ol className="space-y-2 text-muted-foreground list-decimal list-inside">
             <li>
@@ -115,7 +117,7 @@ function OllamaStep({
             </li>
             <li>
               Pull a model (recommended for SQL):
-              <pre className="mt-1 bg-muted rounded-lg px-3 py-2 text-xs font-mono overflow-x-auto">
+              <pre className="mt-1 bg-muted rounded-md px-3 py-2 text-xs font-mono overflow-x-auto">
                 ollama pull qwen2.5:7b
               </pre>
             </li>
@@ -136,9 +138,9 @@ function OllamaStep({
                 key={m.name}
                 onClick={() => setSelected(m.name)}
                 className={cn(
-                  'w-full flex items-center justify-between rounded-xl border px-4 py-3 text-sm transition-colors text-left',
+                  'w-full flex items-center justify-between rounded-lg border px-4 py-3 text-sm transition-colors text-left',
                   selected === m.name
-                    ? 'border-teal-400 bg-teal-50 dark:bg-teal-950/30'
+                    ? 'border-accent bg-accent/5'
                     : 'border-border hover:bg-muted'
                 )}
               >
@@ -154,9 +156,9 @@ function OllamaStep({
       )}
 
       {ollamaRunning && models.length === 0 && (
-        <div className="rounded-xl border bg-muted/50 p-4 text-sm text-muted-foreground">
+        <div className="rounded-lg border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
           No models found. Pull one first:
-          <pre className="mt-2 bg-muted rounded-lg px-3 py-2 text-xs font-mono overflow-x-auto">
+          <pre className="mt-2 bg-muted rounded-md px-3 py-2 text-xs font-mono overflow-x-auto">
             ollama pull qwen2.5:7b
           </pre>
           Then click Refresh.
@@ -164,7 +166,7 @@ function OllamaStep({
       )}
 
       {/* Hardware disclaimer */}
-      <div className="flex gap-2.5 rounded-xl border border-yellow-200 dark:border-yellow-800 bg-yellow-50 dark:bg-yellow-950/20 px-4 py-3 text-xs text-yellow-700 dark:text-yellow-400">
+      <div className="flex gap-2.5 rounded-lg border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-xs text-amber-600 dark:text-amber-400">
         <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
         <div className="space-y-1">
           <p className="font-semibold">Hardware requirements</p>
@@ -176,9 +178,9 @@ function OllamaStep({
         disabled={!selected}
         onClick={() => selected && onSelect(selected)}
         className={cn(
-          'w-full py-3 rounded-xl font-semibold text-sm transition-colors',
+          'w-full py-2.5 rounded-lg font-medium text-sm transition-colors active:scale-[0.98]',
           selected
-            ? 'bg-teal-600 hover:bg-teal-700 text-white'
+            ? 'bg-primary hover:bg-primary/90 text-primary-foreground'
             : 'bg-muted text-muted-foreground cursor-not-allowed'
         )}
       >
@@ -240,10 +242,10 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
     <div className="space-y-5">
       {/* API Key input */}
       <div className="space-y-2">
-        <label className="text-sm font-medium">OpenAI API Key</label>
+        <label className="text-sm font-medium">OpenAI API key</label>
         <div className={cn(
-          'flex gap-2 items-center rounded-xl border bg-card px-3 py-2.5 focus-within:ring-2 ring-ring',
-          keyError && 'border-red-400'
+          'flex gap-2 items-center rounded-lg border border-border bg-card px-3 py-2.5 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 transition-colors',
+          keyError && 'border-destructive'
         )}>
           <input
             type={showKey ? 'text' : 'password'}
@@ -256,17 +258,19 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
           />
           <button
             onClick={() => setShowKey((s) => !s)}
+            title={showKey ? 'Hide key' : 'Show key'}
+            aria-label={showKey ? 'Hide API key' : 'Show API key'}
             className="text-muted-foreground hover:text-foreground transition-colors"
           >
             {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
           </button>
         </div>
         {keyError ? (
-          <p className="text-xs text-red-600 dark:text-red-400">{keyError}</p>
+          <p className="text-xs text-destructive">{keyError}</p>
         ) : (
           <p className="text-xs text-muted-foreground">
             Get your key at{' '}
-            <span className="font-mono text-teal-600 dark:text-teal-400">platform.openai.com/api-keys</span>
+            <span className="font-mono text-accent">platform.openai.com/api-keys</span>
           </p>
         )}
       </div>
@@ -277,9 +281,9 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
           disabled={!looksLikeKey || validating}
           onClick={validate}
           className={cn(
-            'w-full py-3 rounded-xl font-semibold text-sm transition-colors flex items-center justify-center gap-2',
+            'w-full py-2.5 rounded-lg font-medium text-sm transition-colors flex items-center justify-center gap-2 active:scale-[0.98]',
             looksLikeKey && !validating
-              ? 'bg-teal-600 hover:bg-teal-700 text-white'
+              ? 'bg-primary hover:bg-primary/90 text-primary-foreground'
               : 'bg-muted text-muted-foreground cursor-not-allowed'
           )}
         >
@@ -294,7 +298,7 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
       {/* Model list — shown after successful validation */}
       {models !== null && (
         <div className="space-y-3">
-          <div className="flex items-center gap-2 text-sm text-green-600 dark:text-green-400 font-medium">
+          <div className="flex items-center gap-2 text-sm text-accent font-medium">
             <CheckCircle2 className="w-4 h-4" />
             Key valid — {models.length} models available
           </div>
@@ -305,14 +309,14 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
                 key={m.id}
                 onClick={() => setSelected(m.id)}
                 className={cn(
-                  'w-full flex items-center justify-between rounded-xl border px-4 py-2.5 text-sm transition-colors text-left',
+                  'w-full flex items-center justify-between rounded-lg border px-4 py-2.5 text-sm transition-colors text-left',
                   selected === m.id
-                    ? 'border-teal-400 bg-teal-50 dark:bg-teal-950/30'
+                    ? 'border-accent bg-accent/5'
                     : 'border-border hover:bg-muted'
                 )}
               >
                 <span className="font-mono font-medium">{m.id}</span>
-                {selected === m.id && <CheckCircle2 className="w-4 h-4 text-teal-600 flex-shrink-0" />}
+                {selected === m.id && <CheckCircle2 className="w-4 h-4 text-accent flex-shrink-0" />}
               </button>
             ))}
           </div>
@@ -320,7 +324,7 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
           <button
             disabled={!selected}
             onClick={() => selected && onSelect(selected, apiKey.trim())}
-            className="w-full py-3 rounded-xl font-semibold text-sm bg-teal-600 hover:bg-teal-700 text-white transition-colors"
+            className="w-full py-2.5 rounded-lg font-medium text-sm bg-primary hover:bg-primary/90 text-primary-foreground transition-colors active:scale-[0.98]"
           >
             Use {selected}
           </button>
@@ -358,31 +362,29 @@ export function SetupWizard({ onSave }: SetupWizardProps) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-background/95 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-lg bg-card border rounded-2xl shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-foreground/20 dark:bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
+      <div className="w-full max-w-lg rounded-xl border border-border bg-card shadow-sm overflow-hidden">
         {/* Header */}
-        <div className="bg-gradient-to-br from-teal-600 to-teal-700 px-6 py-6 text-white">
+        <div className="px-6 pt-6 pb-5 border-b border-border">
           <div className="flex items-center gap-3 mb-2">
-            <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center">
-              <Bot className="w-5 h-5" />
-            </div>
-            <h1 className="text-xl font-bold">Welcome to Datagentra</h1>
+            <img src={logoUrl} alt="Datagentra" className="w-8 h-8 object-contain" />
+            <h1 className="text-lg font-semibold tracking-tight">Welcome to Datagentra</h1>
           </div>
-          <p className="text-teal-200 text-sm">
+          <p className="text-muted-foreground text-sm">
             {step === 'provider'
               ? 'Choose how you want to power the AI agent.'
               : provider === 'openai'
               ? 'Connect your OpenAI account.'
               : 'Configure your local Ollama instance.'}
           </p>
-          {/* Step dots */}
+          {/* Step progress */}
           <div className="flex gap-1.5 mt-4">
-            {['provider', 'configure'].map((s, i) => (
+            {(['provider', 'configure'] as const).map((s, i) => (
               <div
                 key={s}
                 className={cn(
-                  'h-1 rounded-full transition-all',
-                  s === step ? 'w-6 bg-white' : i < ['provider', 'configure'].indexOf(step) ? 'w-3 bg-white/60' : 'w-3 bg-white/30'
+                  'h-1 flex-1 rounded-full transition-colors',
+                  i <= (['provider', 'configure'] as const).indexOf(step) ? 'bg-accent' : 'bg-muted'
                 )}
               />
             ))}
@@ -393,7 +395,7 @@ export function SetupWizard({ onSave }: SetupWizardProps) {
         <div className="px-6 py-6">
           {saving ? (
             <div className="flex flex-col items-center justify-center py-12 gap-4 text-muted-foreground">
-              <Loader2 className="w-8 h-8 animate-spin text-teal-600" />
+              <Loader2 className="w-8 h-8 animate-spin text-accent" />
               <p className="text-sm font-medium">Saving configuration...</p>
             </div>
           ) : step === 'provider' ? (
@@ -405,31 +407,31 @@ export function SetupWizard({ onSave }: SetupWizardProps) {
                 {/* OpenAI */}
                 <button
                   onClick={() => handleProviderSelect('openai')}
-                  className="flex flex-col items-start gap-3 rounded-2xl border-2 border-border hover:border-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/20 p-5 transition-all text-left group"
+                  className="flex flex-col items-start gap-3 rounded-xl border border-border hover:border-accent hover:bg-accent/5 p-5 transition-colors text-left group"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
-                    <Cpu className="w-5 h-5 text-green-600 dark:text-green-400" />
+                  <div className="w-10 h-10 rounded-lg bg-muted text-foreground flex items-center justify-center transition-colors group-hover:bg-accent/10 group-hover:text-accent">
+                    <Cpu className="w-5 h-5" />
                   </div>
                   <div>
                     <p className="font-semibold text-sm mb-1">OpenAI</p>
                     <p className="text-xs text-muted-foreground">Cloud API. Best quality, requires API key.</p>
                   </div>
-                  <ChevronRight className="w-4 h-4 text-muted-foreground group-hover:text-teal-600 mt-auto self-end" />
+                  <ChevronRight className="w-4 h-4 text-muted-foreground group-hover:text-accent mt-auto self-end transition-colors" />
                 </button>
 
                 {/* Ollama */}
                 <button
                   onClick={() => handleProviderSelect('ollama')}
-                  className="flex flex-col items-start gap-3 rounded-2xl border-2 border-border hover:border-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/20 p-5 transition-all text-left group"
+                  className="flex flex-col items-start gap-3 rounded-xl border border-border hover:border-accent hover:bg-accent/5 p-5 transition-colors text-left group"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-purple-100 dark:bg-purple-900/30 flex items-center justify-center">
-                    <Bot className="w-5 h-5 text-purple-600 dark:text-purple-400" />
+                  <div className="w-10 h-10 rounded-lg bg-muted text-foreground flex items-center justify-center transition-colors group-hover:bg-accent/10 group-hover:text-accent">
+                    <Bot className="w-5 h-5" />
                   </div>
                   <div>
                     <p className="font-semibold text-sm mb-1">Ollama</p>
                     <p className="text-xs text-muted-foreground">Runs locally. Free, private, no internet needed.</p>
                   </div>
-                  <ChevronRight className="w-4 h-4 text-muted-foreground group-hover:text-teal-600 mt-auto self-end" />
+                  <ChevronRight className="w-4 h-4 text-muted-foreground group-hover:text-accent mt-auto self-end transition-colors" />
                 </button>
               </div>
             </div>
@@ -440,7 +442,7 @@ export function SetupWizard({ onSave }: SetupWizardProps) {
           )}
 
           {error && (
-            <div className="mt-4 rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/20 px-4 py-3 text-sm text-red-700 dark:text-red-400">
+            <div className="mt-4 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
               {error}
             </div>
           )}
