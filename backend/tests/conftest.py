@@ -16,6 +16,14 @@ from sqlalchemy import create_engine, text
 TEST_DB_URL = "sqlite:///:memory:"
 
 
+@pytest.fixture(autouse=True)
+def isolated_conversation_history(tmp_path, monkeypatch):
+    from app import conversations
+
+    monkeypatch.setattr(conversations, "_CONV_DB_PATH", tmp_path / "conversations.db")
+    conversations.init_db()
+
+
 @pytest.fixture(scope="session")
 def test_engine():
     from sqlalchemy.pool import StaticPool

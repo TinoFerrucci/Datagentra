@@ -10,13 +10,16 @@ import threading
 import time
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from openai import APIConnectionError, RateLimitError
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import conversations as conv
 from app import data_loader as dl
@@ -89,6 +92,7 @@ async def log_requests(request: Request, call_next):
 
 @app.on_event("startup")
 async def on_startup():
+    conv.init_db()
     attach_to_uvicorn()
     logger.info("Datagentra API started")
 
@@ -97,9 +101,6 @@ async def on_startup():
 async def on_shutdown():
     logger.info("Datagentra API shutting down")
 
-
-# Initialize conversation database on startup
-conv.init_db()
 
 # ---------------------------------------------------------------------------
 # Active data source state (in-memory, per-server)
@@ -144,6 +145,39 @@ def _is_llm_auth_error(exc: BaseException) -> bool:
         return True
 
     return False
+
+
+_BILLING_MESSAGE = (
+    "Your OpenAI account has no active billing or remaining quota. "
+    "Check https://platform.openai.com/account/billing and try again."
+)
+_RATE_MESSAGE = "The LLM provider is rate limiting requests. Wait a few seconds and try again."
+_CONNECTION_MESSAGE = (
+    "Could not reach the LLM provider. If you use Ollama, "
+    "make sure it is running and OLLAMA_BASE_URL is correct."
+)
+_LLM_STATUS = {INVALID_API_KEY_MESSAGE: 401, _BILLING_MESSAGE: 402, _RATE_MESSAGE: 429, _CONNECTION_MESSAGE: 503}
+
+
+def _friendly_llm_error(exc: Exception) -> str | None:
+    if isinstance(exc, (SQLAlchemyError, HTTPException)):
+        return None
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    message = str(exc).lower()
+    if _is_llm_auth_error(exc):
+        detail = INVALID_API_KEY_MESSAGE
+    elif any(code in (getattr(exc, "code", None), getattr(exc, "type", None)) or code in message
+             for code in ("billing_not_active", "insufficient_quota")):
+        detail = _BILLING_MESSAGE
+    elif isinstance(exc, RateLimitError) or status == 429 or re.search(r"(?:error code:|http)\s*429\b", message):
+        detail = _RATE_MESSAGE
+    elif (isinstance(exc, (httpx.ConnectError, APIConnectionError)) or message == "connection refused"
+          or ("ollama" in message and ("connection refused" in message or "failed to connect" in message))):
+        detail = _CONNECTION_MESSAGE
+    else:
+        return None
+    logger.warning("LLM provider error | %s", exc)
+    return detail
 
 
 # ---------------------------------------------------------------------------
@@ -300,12 +334,13 @@ async def ask(request: Request, req: AskRequest):
             result = await asyncio.to_thread(
                 run_pipeline, question=req.question, session_id=session_id, history=history
             )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if detail := _friendly_llm_error(exc):
+            raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
+        status = 403 if isinstance(exc, PermissionError) else 422 if isinstance(exc, RuntimeError) else 500
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
 
     # Persist to conversation history
     conv_id = req.conversation_id
@@ -395,7 +430,7 @@ async def ask_stream(request: Request, req: AskRequest):
             summary_prompt = _build_summary_prompt(req.question, columns, rows)
             summary = ""
 
-            chunk_queue: asyncio.Queue[str | None] = asyncio.Queue()
+            chunk_queue: asyncio.Queue[str | Exception | None] = asyncio.Queue()
             loop = asyncio.get_running_loop()
 
             def _produce_summary() -> None:
@@ -411,7 +446,7 @@ async def ask_stream(request: Request, req: AskRequest):
                         text = llm.invoke(summary_prompt)
                         loop.call_soon_threadsafe(chunk_queue.put_nowait, text)
                 except Exception as exc:
-                    loop.call_soon_threadsafe(chunk_queue.put_nowait, f"\n[Error: {exc}]")
+                    loop.call_soon_threadsafe(chunk_queue.put_nowait, exc)
                 finally:
                     loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
 
@@ -422,6 +457,8 @@ async def ask_stream(request: Request, req: AskRequest):
                 chunk = await chunk_queue.get()
                 if chunk is None:
                     break
+                if isinstance(chunk, Exception):
+                    raise chunk
                 summary += chunk
                 yield json.dumps({"event": "summary_chunk", "chunk": chunk}) + "\n"
 
@@ -459,10 +496,8 @@ async def ask_stream(request: Request, req: AskRequest):
 
             yield json.dumps({"event": "done", **full_result, "conversation_id": conv_id}) + "\n"
 
-        except PermissionError as exc:
-            yield json.dumps({"event": "error", "detail": str(exc)}) + "\n"
         except Exception as exc:
-            yield json.dumps({"event": "error", "detail": str(exc)}) + "\n"
+            yield json.dumps({"event": "error", "detail": _friendly_llm_error(exc) or str(exc)}) + "\n"
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
 
@@ -532,9 +567,8 @@ Questions:"""
     except HTTPException:
         raise
     except Exception as exc:
-        if _is_llm_auth_error(exc):
-            logger.warning("LLM auth error on /api/suggest | %s", str(exc)[:200])
-            raise HTTPException(status_code=401, detail=INVALID_API_KEY_MESSAGE) from exc
+        if detail := _friendly_llm_error(exc):
+            raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
