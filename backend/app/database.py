@@ -7,7 +7,7 @@ Two engines are exposed:
 from __future__ import annotations
 
 import os
-from typing import Generator
+from collections.abc import Generator
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
@@ -108,7 +108,7 @@ def get_schema_ddl(engine: Engine | None = None, schema: str | None = None) -> s
             col_defs.append(f"  {col['name']} {col_type}{nullable}{pk_marker}")
 
         for fk in fks:
-            for local_col, ref_col in zip(fk["constrained_columns"], fk["referred_columns"]):
+            for local_col, ref_col in zip(fk["constrained_columns"], fk["referred_columns"], strict=False):
                 col_defs.append(
                     f"  -- FK: {local_col} -> {fk['referred_table']}.{ref_col}"
                 )
@@ -152,7 +152,7 @@ def get_schema_info(engine: Engine | None = None) -> dict:
             fk_meta = inspector.get_foreign_keys(table)
             fk_map: dict[str, dict] = {}
             for fk in fk_meta:
-                for local_col, ref_col in zip(fk["constrained_columns"], fk["referred_columns"]):
+                for local_col, ref_col in zip(fk["constrained_columns"], fk["referred_columns"], strict=False):
                     fk_map[local_col] = {"ref_table": fk["referred_table"], "ref_column": ref_col}
 
             # Mark PK columns

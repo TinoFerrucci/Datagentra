@@ -5,11 +5,14 @@ import io
 import os
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
+from tempfile import gettempdir
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import create_engine, inspect as sa_inspect, text
+from sqlalchemy import create_engine
+from sqlalchemy import inspect as sa_inspect
 
 from app.logger import get_logger
 
@@ -210,15 +213,14 @@ def load_sqlite(content: bytes, filename: str) -> dict:
 
     # Write to temp file
     session_id = str(uuid.uuid4())
-    tmp_path = Path(f"/tmp/datagentra_{session_id}.db")
+    tmp_path = Path(gettempdir()) / f"datagentra_{session_id}.db"
     tmp_path.write_bytes(content)
 
     try:
-        conn = sqlite3.connect(str(tmp_path))
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = [row[0] for row in cursor.fetchall()]
-        conn.close()
+        with closing(sqlite3.connect(str(tmp_path))) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            tables = [row[0] for row in cursor.fetchall()]
     except Exception as exc:
         tmp_path.unlink(missing_ok=True)
         raise ValidationError(f"Could not open SQLite file: {exc}") from exc
@@ -230,28 +232,34 @@ def load_sqlite(content: bytes, filename: str) -> dict:
         )
 
     # Validate columns per table
-    engine = create_engine(f"sqlite:///{tmp_path}")
-    inspector = sa_inspect(engine)
-
-    all_columns_info: dict[str, Any] = {}
-    preview_rows: list[dict] = []
-
-    for table in tables:
-        cols = inspector.get_columns(table)
-        if len(cols) > MAX_COLUMNS:
-            tmp_path.unlink(missing_ok=True)
-            raise ValidationError(
-                f"Table '{table}' has {len(cols)} columns but maximum allowed is {MAX_COLUMNS}."
-            )
-
+    try:
+        engine = create_engine(f"sqlite:///{tmp_path}")
         try:
-            df_table = pd.read_sql_table(table, engine)
-            table_cols_info = _analyze_dataframe(df_table)
-            all_columns_info[table] = table_cols_info
-            if not preview_rows:
-                preview_rows = df_table.head(10).fillna("").to_dict(orient="records")
-        except Exception:
-            all_columns_info[table] = {}
+            inspector = sa_inspect(engine)
+
+            all_columns_info: dict[str, Any] = {}
+            preview_rows: list[dict] = []
+
+            for table in tables:
+                cols = inspector.get_columns(table)
+                if len(cols) > MAX_COLUMNS:
+                    raise ValidationError(
+                        f"Table '{table}' has {len(cols)} columns but maximum allowed is {MAX_COLUMNS}."
+                    )
+
+                try:
+                    df_table = pd.read_sql_table(table, engine)
+                    table_cols_info = _analyze_dataframe(df_table)
+                    all_columns_info[table] = table_cols_info
+                    if not preview_rows:
+                        preview_rows = df_table.head(10).fillna("").to_dict(orient="records")
+                except Exception:
+                    all_columns_info[table] = {}
+        finally:
+            engine.dispose()
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     session_data = {
         "session_id": session_id,
@@ -324,12 +332,12 @@ JSON:"""
 
     match = re.search(r"\{.*\}", raw, re.DOTALL)
     if not match:
-        raise ValidationError("Could not interpret the instruction. Please rephrase and try again.")
+        raise ValidationError("Could not interpret the instruction. Please rephrase and try again.") from None
 
     try:
         action = json.loads(match.group())
     except json.JSONDecodeError:
-        raise ValidationError("Could not interpret the instruction. Please rephrase and try again.")
+        raise ValidationError("Could not interpret the instruction. Please rephrase and try again.") from None
 
     action_type = action.get("action")
 
@@ -433,9 +441,12 @@ def persist_csv_session(session_id: str) -> str:
     df: pd.DataFrame = session["df"]
     table_name: str = session["table_name"]
 
-    tmp_path = f"/tmp/datagentra_{session_id}.db"
+    tmp_path = str(Path(gettempdir()) / f"datagentra_{session_id}.db")
     engine = create_engine(f"sqlite:///{tmp_path}")
-    df.to_sql(table_name, engine, if_exists="replace", index=False)
+    try:
+        df.to_sql(table_name, engine, if_exists="replace", index=False)
+    finally:
+        engine.dispose()
 
     session["db_path"] = tmp_path
     session["tables"] = [table_name]

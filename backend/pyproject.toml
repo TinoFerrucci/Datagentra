@@ -38,8 +38,17 @@ markers = [
     "integration: marks tests as integration tests (require real API keys)",
 ]
 
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
 [tool.uv]
 dev-dependencies = [
+    "ruff>=0.16.9",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "pytest-cov>=5.0.0",

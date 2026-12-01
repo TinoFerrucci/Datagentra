@@ -269,3 +269,22 @@ def test_suggest_returns_500_on_generic_failure(test_engine):
             resp = c.get("/api/suggest")
 
     assert resp.status_code == 500
+
+
+def test_suggest_reuses_result_until_key_changes(monkeypatch, test_engine):
+    from app import main
+
+    llm = _make_mock_llm(["First?", "Second?"])
+    monkeypatch.setattr(main, "_suggest_cache", {})
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    monkeypatch.setattr(main, "_active_source", {"type": "sqlite", "id": "one"})
+    monkeypatch.setattr(main, "readonly_engine", test_engine)
+    monkeypatch.setattr(main, "get_llm", lambda: llm)
+    monkeypatch.setenv("SUGGEST_CACHE_TTL_SECONDS", "60")
+    with TestClient(main.app) as client:
+        assert client.get("/api/suggest").json() == {"questions": ["First?"]}
+        assert client.get("/api/suggest").json() == {"questions": ["First?"]}
+        assert llm.invoke.call_count == 1
+        main._active_source["id"] = "two"
+        assert client.get("/api/suggest").json() == {"questions": ["Second?"]}
+        assert llm.invoke.call_count == 2

@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import io
-import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
 
 # ---------------------------------------------------------------------------
 # SQLite in-memory test database
