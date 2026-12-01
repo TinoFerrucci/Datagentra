@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect } from 'react'
 import { logger } from '@/lib/logger'
+import { parseNdjsonChunk } from '@/lib/ndjson'
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
@@ -115,6 +116,27 @@ export interface SetupStatus {
 export interface OllamaModel {
   name: string
   size: number
+}
+
+// Event shape of the /api/ask/stream NDJSON protocol. Each event carries only
+// the fields its `event` discriminator needs.
+interface StreamEvent {
+  event: 'plan' | 'sql' | 'data' | 'summary_chunk' | 'chart' | 'done' | 'error'
+  plan: QueryPlan
+  sql: string
+  columns: string[]
+  rows: (string | number | null)[][]
+  chunk: string
+  chart_type: AgentResponse['chart_type']
+  chart_config: ChartConfig
+  chart_title: string
+  question: string
+  summary: string
+  source: string
+  llm_provider: string
+  llm_model: string
+  conversation_id: string
+  detail: string
 }
 
 // ---------------------------------------------------------------------------
@@ -372,16 +394,10 @@ export function useDatagentra() {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
+        const chunk = parseNdjsonChunk<StreamEvent>(buffer + decoder.decode(value, { stream: true }))
+        buffer = chunk.remainder
 
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed) continue
-
-          const event = JSON.parse(trimmed)
-
+        for (const event of chunk.events) {
           if (event.event === 'plan') {
             logger.debug('Stream: plan received', { plan: event.plan })
             partialResponse = { ...partialResponse, plan: event.plan }

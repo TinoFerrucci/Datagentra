@@ -8,8 +8,6 @@ import {
 import { cn } from '@/lib/utils'
 import type { ExternalConnection, UploadResult } from '@/hooks/useDatagentra'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
-
 interface AddDataSourceModalProps {
   onClose: () => void
   onConnect: (params: {
@@ -89,7 +87,7 @@ export function AddDataSourceModal({
         </div>
 
         <div className="max-h-[70vh] overflow-y-auto">
-          {tab === 'local' && <LocalTab onUpload={onUpload} onConfirm={onConfirm} onSwitchSource={onSwitchSource} onRenameColumn={onRenameColumn} onDropColumn={onDropColumn} />}
+          {tab === 'local' && <LocalTab onUpload={onUpload} onConfirm={onConfirm} onRenameColumn={onRenameColumn} onDropColumn={onDropColumn} />}
           {(tab === 'postgres' || tab === 'mysql') && <RemoteTab dbType={tab} onConnect={onConnect} onSwitchSource={onSwitchSource} />}
         </div>
       </div>
@@ -106,13 +104,11 @@ type LocalStep = 'drop' | 'uploading' | 'editing' | 'confirming' | 'done'
 function LocalTab({
   onUpload,
   onConfirm,
-  onSwitchSource,
   onRenameColumn,
   onDropColumn,
 }: {
   onUpload: (file: File) => Promise<UploadResult>
   onConfirm: (sessionId: string) => Promise<void>
-  onSwitchSource: (sourceId: string) => Promise<void>
   onRenameColumn: (sessionId: string, oldName: string, newName: string) => Promise<UploadResult>
   onDropColumn: (sessionId: string, columnName: string) => Promise<UploadResult>
 }) {
@@ -275,7 +271,6 @@ function LocalTab({
                 key={colName}
                 name={colName}
                 info={info}
-                sessionId={result!.session_id}
                 onRename={async (oldName, newName) => {
                   const updated = await onRenameColumn(result!.session_id, oldName, newName)
                   setResult(updated)
@@ -324,14 +319,12 @@ function LocalTab({
 function ColumnRow({
   name,
   info,
-  sessionId,
   onRename,
   onDrop,
   onError,
 }: {
   name: string
   info: ColInfo
-  sessionId: string
   onRename: (oldName: string, newName: string) => Promise<void>
   onDrop: (col: string) => Promise<void>
   onError: (msg: string) => void
