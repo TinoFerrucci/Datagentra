@@ -1,0 +1,15 @@
+# Secrets and local config never belong in an image layer.
+.env
+.env.*
+!.env.example
+
+# Host-installed dependencies and build output
+node_modules
+dist
+
+# Repository metadata and logs
+.git
+.github
+.fleet
+.atl
+*.log

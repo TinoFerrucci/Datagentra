@@ -1,0 +1,19 @@
+# Secrets and local config never belong in an image layer.
+.env
+.env.*
+!.env.example
+
+# Local virtualenv and caches
+.venv
+__pycache__/
+*.pyc
+.pytest_cache
+.ruff_cache
+
+# Repository metadata and local data
+.git
+.github
+.fleet
+.atl
+*.db
+logs
