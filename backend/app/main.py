@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError, StatementError
 
 from app import conversations as conv
 from app import data_loader as dl
@@ -371,6 +371,7 @@ async def ask_stream(request: Request, req: AskRequest):
       {"event": "chart",        "chart_type": "...", "chart_config": {...}, "chart_title": "..."}
       {"event": "done",         ...full result + "conversation_id"}
       {"event": "error",        "detail": "..."}
+      {"event": "error",        "detail": "...", "db_error": "...", "sql": "..."} (execution retries exhausted)
     """
     async def generate():
         try:
@@ -419,7 +420,13 @@ async def ask_stream(request: Request, req: AskRequest):
                         sql = await asyncio.to_thread(_fix_sql, sql, last_error, req.question, ddl, db_type)
                         yield json.dumps({"event": "sql", "sql": sql}) + "\n"
                     else:
-                        yield json.dumps({"event": "error", "detail": f"Failed after {MAX_RETRIES} retries: {last_error}"}) + "\n"
+                        original = exc.orig if isinstance(exc, StatementError) else None
+                        yield json.dumps({
+                            "event": "error",
+                            "detail": f"Query failed after {MAX_RETRIES} retries.",
+                            "db_error": str(original) if original is not None else last_error,
+                            "sql": sql,
+                        }) + "\n"
                         return
 
             serialized_rows = _serialize_rows(rows)

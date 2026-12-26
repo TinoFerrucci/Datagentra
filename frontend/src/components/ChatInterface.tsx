@@ -85,6 +85,16 @@ function exportConversationMd(messages: ChatMessage[], title: string) {
     } else if (msg.type === 'error') {
       lines.push(`> **Error:** ${msg.content}`)
       lines.push('')
+      if (msg.dbError) {
+        lines.push('> **Database error:**')
+        for (const line of msg.dbError.split(/\r?\n/)) {
+          lines.push(`> ${line}`)
+        }
+        lines.push('')
+      }
+      if (msg.failedSql) {
+        lines.push('**Failed SQL**', '', '```sql', msg.failedSql, '```', '')
+      }
     }
   }
 
@@ -155,8 +165,25 @@ function AgentMessage({ message }: { message: ChatMessage }) {
         <div className="w-7 h-7 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 mt-0.5">
           <AlertTriangle className="w-3.5 h-3.5 text-destructive" />
         </div>
-        <div className="flex-1 rounded-xl border border-destructive/25 bg-destructive/5 px-4 py-3 text-destructive text-sm leading-relaxed">
-          {message.content}
+        <div className="min-w-0 flex-1 rounded-xl border border-destructive/25 bg-destructive/5 px-4 py-3 text-destructive text-sm leading-relaxed [overflow-wrap:anywhere]">
+          <p>{message.content}</p>
+          {message.dbError && (
+            <div className="mt-3">
+              <p className="font-medium">Database error</p>
+              <p className="whitespace-pre-wrap">{message.dbError}</p>
+            </div>
+          )}
+          {message.failedSql && (
+            <div className="mt-3 overflow-hidden rounded-lg border border-border">
+              <div className="flex items-center justify-between gap-2 bg-muted px-3 py-1">
+                <span className="font-medium text-foreground">Failed SQL</span>
+                <CopyButton text={message.failedSql} />
+              </div>
+              <div className="overflow-x-auto">
+                <SyntaxHighlighter code={message.failedSql} language="sql" />
+              </div>
+            </div>
+          )}
         </div>
       </div>
     )

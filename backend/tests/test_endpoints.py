@@ -341,3 +341,33 @@ def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
         "detail": "Your OpenAI account has no active billing or remaining quota. "
                   "Check https://platform.openai.com/account/billing and try again.",
     }]
+
+
+def test_stream_reports_driver_error_and_last_attempted_sql(client, monkeypatch, test_engine):
+    import json
+
+    from app import main
+
+    queries = [
+        "SELECT missing_initial FROM products",
+        "SELECT missing_retry FROM products",
+        "SELECT missing_final FROM products",
+    ]
+    llm = _make_mock_llm([_PLAN_DEFAULT, *queries])
+    execute_sql = MagicMock(wraps=main._execute_sql)
+    monkeypatch.setattr(main, "readonly_engine", test_engine)
+    monkeypatch.setattr(main, "_execute_sql", execute_sql)
+    monkeypatch.setattr("app.agent.get_llm", lambda: llm)
+
+    response = client.post("/api/ask/stream", json={"question": "List products"})
+
+    assert response.status_code == 200
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert [event["event"] for event in events] == ["plan", "sql", "sql", "sql", "error"]
+    assert [call.args[0] for call in execute_sql.call_args_list] == queries
+    assert events[-1] == {
+        "event": "error",
+        "detail": "Query failed after 2 retries.",
+        "db_error": "no such column: missing_final",
+        "sql": queries[-1],
+    }
