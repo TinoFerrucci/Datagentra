@@ -1,10 +1,21 @@
 """Tests for database engines and DDL helpers."""
 from __future__ import annotations
 
+import logging
+from unittest.mock import patch
+
 import pytest
 from sqlalchemy import create_engine, text
 
-from app.database import _make_readonly_engine, get_schema_ddl, get_schema_info
+from app.database import (
+    _make_readonly_engine,
+    build_db_url,
+    get_external_engine,
+    get_schema_ddl,
+    get_schema_info,
+    register_external_connection,
+    remove_external_connection,
+)
 
 
 @pytest.fixture
@@ -94,3 +105,78 @@ def test_get_schema_info_returns_row_count(mem_engine):
     assert "users" in info
     assert info["users"]["row_count"] == 2
     assert len(info["users"]["columns"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("db_type", "driver", "port", "database_key"),
+    [("postgres", "psycopg2", 15432, "dbname"), ("mysql", "pymysql", 13306, "database")],
+)
+@pytest.mark.parametrize(
+    ("user", "password"),
+    [
+        pytest.param("analyst", "plain-password", id="plain"),
+        pytest.param("analyst", "literal%40password", id="literal-percent-escape"),
+        pytest.param("analyst", "p@ss/word", id="password-delimiters"),
+        pytest.param("josé @/:?#%+", "contraseña :?#%+", id="special-credentials"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("host", "driver_host"),
+    [
+        pytest.param("db.example.test", "db.example.test", id="hostname"),
+        pytest.param("[::1]", "::1", id="bracketed-ipv6"),
+    ],
+)
+def test_external_connection_passes_credentials_to_driver(
+    db_type, driver, port, database_key, user, password, host, driver_host
+):
+    conn_id = "test-external-db"
+    database = "analytics"
+    try:
+        # Only schema inspection needs a live connection.
+        with patch("sqlalchemy.inspect") as inspect:
+            inspect.return_value.get_table_names.return_value = []
+            connection = register_external_connection(conn_id, db_type, host, port, database, user, password, "Analytics")
+
+        assert connection["host"] == host
+
+        engine = get_external_engine(conn_id)
+        assert engine is not None
+        assert engine.dialect.driver == driver
+        args, kwargs = engine.dialect.create_connect_args(engine.url)
+        assert not args
+        assert kwargs["host"] == driver_host
+        assert kwargs["port"] == port
+        assert kwargs[database_key] == database
+        assert kwargs["user"] == user
+        assert kwargs["password"] == password
+    finally:
+        remove_external_connection(conn_id)
+
+
+def test_build_db_url_rejects_unsupported_db_type():
+    with pytest.raises(ValueError, match="Unsupported db_type: oracle"):
+        build_db_url("oracle", "db.example.test", 1521, "analytics", "analyst", "password")
+
+
+@pytest.mark.parametrize("url_kind", ["built", "string"])
+def test_readonly_engine_redacts_password_in_logs(caplog, monkeypatch, url_kind):
+    password = "private-test-password"
+    if url_kind == "built":
+        url = build_db_url("postgres", "db.example.test", 5432, "analytics", "analyst", password)
+    else:
+        url = f"postgresql+psycopg2://analyst:{password}@db.example.test:5432/analytics"
+
+    monkeypatch.setattr(logging.getLogger("datagentra"), "propagate", True)
+    with caplog.at_level(logging.DEBUG, logger="datagentra.database"):
+        engine = _make_readonly_engine(url)
+        try:
+            with pytest.raises(PermissionError, match="DELETE"):
+                engine.dispatch.before_cursor_execute(None, None, "DELETE FROM users", (), None, False)
+        finally:
+            engine.dispose()
+
+    redacted_url = "postgresql+psycopg2://analyst:***@db.example.test:5432/analytics"
+    assert f"Read-only engine created | url={redacted_url}" in caplog.messages
+    assert f"Write blocked on read-only engine | op=DELETE | url={redacted_url}" in caplog.messages
+    assert password not in caplog.text
