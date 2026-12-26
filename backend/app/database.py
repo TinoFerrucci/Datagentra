@@ -10,7 +10,7 @@ import os
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import URL, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.logger import get_logger
@@ -24,14 +24,15 @@ _DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{_SQLITE_DB_PATH}"
 # Engine factory helpers
 # ---------------------------------------------------------------------------
 
-def _make_engine(url: str, **kwargs) -> Engine:
+def _make_engine(url: str | URL, **kwargs) -> Engine:
     connect_args = {}
-    if url.startswith("sqlite"):
+    is_sqlite = url.startswith("sqlite") if isinstance(url, str) else url.get_backend_name() == "sqlite"
+    if is_sqlite:
         connect_args["check_same_thread"] = False
     return create_engine(url, connect_args=connect_args, **kwargs)
 
 
-def _make_readonly_engine(url: str) -> Engine:
+def _make_readonly_engine(url: str | URL) -> Engine:
     """Create an engine that rejects any write statement at the application layer."""
     engine = _make_engine(url)
 
@@ -43,12 +44,12 @@ def _make_readonly_engine(url: str) -> Engine:
     def _block_writes(conn, cursor, statement, parameters, context, executemany):
         first_token = statement.strip().split()[0].lower() if statement.strip() else ""
         if first_token in FORBIDDEN:
-            logger.error("Write blocked on read-only engine | op=%s | url=%s", first_token.upper(), url)
+            logger.error("Write blocked on read-only engine | op=%s | url=%s", first_token.upper(), engine.url)
             raise PermissionError(
                 f"Write operation '{first_token.upper()}' is not allowed on the read-only engine."
             )
 
-    logger.debug("Read-only engine created | url=%s", url)
+    logger.debug("Read-only engine created | url=%s", engine.url)
     return engine
 
 
@@ -186,12 +187,17 @@ def reinitialize_engines(database_url: str) -> None:
 _external_connections: dict[str, dict] = {}
 
 
-def build_db_url(db_type: str, host: str, port: int, database: str, user: str, password: str) -> str:
+def build_db_url(db_type: str, host: str, port: int, database: str, user: str, password: str) -> URL:
     if db_type == "postgres":
-        return f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{database}"
-    if db_type == "mysql":
-        return f"mysql+pymysql://{user}:{password}@{host}:{port}/{database}"
-    raise ValueError(f"Unsupported db_type: {db_type}")
+        drivername = "postgresql+psycopg2"
+    elif db_type == "mysql":
+        drivername = "mysql+pymysql"
+    else:
+        raise ValueError(f"Unsupported db_type: {db_type}")
+    # Brackets delimit IPv6 hosts in URL strings, not in driver arguments.
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return URL.create(drivername, username=user, password=password, host=host, port=port, database=database)
 
 
 def register_external_connection(conn_id: str, db_type: str, host: str, port: int,
