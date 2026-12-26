@@ -49,6 +49,8 @@ export interface ChatMessage {
   type: 'user' | 'agent' | 'error'
   content: string
   response?: AgentResponse
+  dbError?: string
+  failedSql?: string
   timestamp: Date
   isStreaming?: boolean
   streamingStep?: string
@@ -120,8 +122,8 @@ export interface OllamaModel {
 
 // Event shape of the /api/ask/stream NDJSON protocol. Each event carries only
 // the fields its `event` discriminator needs.
-interface StreamEvent {
-  event: 'plan' | 'sql' | 'data' | 'summary_chunk' | 'chart' | 'done' | 'error'
+type StreamEvent = {
+  event: 'plan' | 'sql' | 'data' | 'summary_chunk' | 'chart' | 'done'
   plan: QueryPlan
   sql: string
   columns: string[]
@@ -136,7 +138,17 @@ interface StreamEvent {
   llm_provider: string
   llm_model: string
   conversation_id: string
+} | {
+  event: 'error'
   detail: string
+  db_error?: string
+  sql?: string
+}
+
+class AskStreamError extends Error {
+  constructor(detail: string, readonly dbError?: string, readonly failedSql?: string) {
+    super(detail)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -464,24 +476,28 @@ export function useDatagentra() {
             if (convId !== activeConversationId) setActiveConversationId(convId)
             fetchConversations()
           } else if (event.event === 'error') {
-            throw new Error(event.detail)
+            throw new AskStreamError(event.detail, event.db_error, event.sql)
           }
         }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Something went wrong'
+      const errorDetails = err instanceof AskStreamError
+        ? { dbError: err.dbError, failedSql: err.failedSql }
+        : {}
       logger.error('Ask failed', { question, error: msg, durationMs: performance.now() - t0 })
       setMessages((prev) => {
         const hasPlaceholder = prev.some((m) => m.id === agentId)
         if (hasPlaceholder) {
           return prev.map((m) => m.id === agentId
-            ? { ...m, type: 'error' as const, content: msg, isStreaming: false, streamingStep: undefined }
+            ? { ...m, ...errorDetails, type: 'error' as const, content: msg, isStreaming: false, streamingStep: undefined }
             : m)
         }
         return [...prev, {
           id: crypto.randomUUID(),
           type: 'error' as const,
           content: msg,
+          ...errorDetails,
           timestamp: new Date(),
         }]
       })
