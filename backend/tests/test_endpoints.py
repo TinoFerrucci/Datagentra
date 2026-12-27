@@ -84,15 +84,21 @@ def test_ask_returns_required_fields(test_engine):
     assert data["plan"]["row_limit"] == 10
 
 
-def test_ask_returns_error_on_pipeline_failure(test_engine):
-    mock_llm = _make_mock_llm([_PLAN_DEFAULT, "NOT VALID SQL $$$$$$$$$"])
+@pytest.mark.parametrize(("sql", "status", "retries"), [
+    ("NOT VALID SQL $$$$$$$$$", 403, 0),
+    ("SELECT FROM products", 422, 2),
+])
+def test_ask_returns_error_on_pipeline_failure(test_engine, sql, status, retries):
+    mock_llm = _make_mock_llm([_PLAN_DEFAULT, sql])
     from app.main import app
     with patch("app.agent.readonly_engine", test_engine), \
          patch("app.agent.get_llm", return_value=mock_llm), \
          patch("app.agent.get_schema_ddl", return_value="TABLE products (id INT)"):
         with TestClient(app) as c:
             resp = c.post("/api/ask", json={"question": "break things"})
-    assert resp.status_code in (422, 500)
+    assert resp.status_code == status, resp.text
+    # One planning call and one SQL generation precede any repairs.
+    assert mock_llm.invoke.call_count == 2 + retries
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +347,69 @@ def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
         "detail": "Your OpenAI account has no active billing or remaining quota. "
                   "Check https://platform.openai.com/account/billing and try again.",
     }]
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize(("sql", "database_denial"), [
+    ("WITH x AS (SELECT 1) DELETE FROM products", False),
+    ("DELETE FROM products", False),
+    ("SELECT 1; DELETE FROM products", False),
+    ("```sql\nSELECT 1;\nDELETE FROM products\n```", False),
+    ("WITH x AS (SELECT 1) DELETE FROM products", True),
+])
+def test_write_denial_never_retries(client, monkeypatch, test_engine, path, sql, database_denial):
+    import json
+
+    from app import agent, main
+
+    if database_denial:
+        # Let SQLite's authorizer, rather than the lexical check, reject the write.
+        monkeypatch.setattr(agent, "validate_read_query", lambda *_: None)
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    llm = _make_mock_llm([_PLAN_DEFAULT, sql])
+    monkeypatch.setattr(main, "readonly_engine", test_engine)
+    monkeypatch.setattr(agent, "readonly_engine", test_engine)
+    monkeypatch.setattr(agent, "get_llm", lambda: llm)
+    fix = MagicMock()
+    monkeypatch.setattr(agent, "_fix_sql", fix)
+    monkeypatch.setattr(main, "_fix_sql", fix)
+    response = client.post(path, json={"question": "List products"})
+    if path.endswith("/stream"):
+        assert response.status_code == 200
+        assert [json.loads(line)["event"] for line in response.text.splitlines()] == ["plan", "sql", "error"]
+    else:
+        assert response.status_code == 403
+    fix.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize("response_text", [
+    "DELETE FROM products;\nSELECT COUNT(*) AS n FROM products;",
+    "SELECT COUNT(*) AS n FROM products;\nDELETE FROM products",
+    "SELECT COUNT(*) AS n FROM products;\n\nExplanation: select all rows and count them.",
+    "```postgres\nSELECT COUNT(*) AS n FROM products;\n```\nExample output:\n```\n| n |\n```",
+])
+def test_only_the_extracted_query_is_executed(client, monkeypatch, test_engine, path, response_text):
+    import json
+
+    from app import agent, main
+
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    with test_engine.connect() as conn:
+        count = conn.exec_driver_sql("SELECT COUNT(*) FROM products").scalar()
+    assert count
+    llm = _make_mock_llm([_PLAN_DEFAULT, response_text, "Summary.", "table"])
+    llm.stream.return_value = ["Summary."]
+    for module in (agent, main):
+        monkeypatch.setattr(module, "readonly_engine", test_engine)
+        monkeypatch.setattr(module, "get_llm", lambda: llm)
+    response = client.post(path, json={"question": "Count products"})
+    assert response.status_code == 200, response.text
+    data = json.loads(response.text.splitlines()[-1])
+    assert data["sql"] == "SELECT COUNT(*) AS n FROM products;"
+    assert data["rows"] == [[count]]
+    with test_engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM products").scalar() == count
 
 
 def test_stream_reports_driver_error_and_last_attempted_sql(client, monkeypatch, test_engine):

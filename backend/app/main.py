@@ -400,7 +400,9 @@ async def ask_stream(request: Request, req: AskRequest):
             yield json.dumps({"event": "plan", "plan": plan}) + "\n"
 
             # Step 2: Generate SQL (using the plan)
-            sql = await asyncio.to_thread(_generate_sql, req.question, ddl, db_type, history, plan)
+            sql = await asyncio.to_thread(
+                _generate_sql, req.question, ddl, db_type, history, plan, engine.dialect.name
+            )
             yield json.dumps({"event": "sql", "sql": sql}) + "\n"
 
             # Step 2: Execute with retries
@@ -417,7 +419,9 @@ async def ask_stream(request: Request, req: AskRequest):
                 except Exception as exc:
                     last_error = str(exc)
                     if attempt < MAX_RETRIES:
-                        sql = await asyncio.to_thread(_fix_sql, sql, last_error, req.question, ddl, db_type)
+                        sql = await asyncio.to_thread(
+                            _fix_sql, sql, last_error, req.question, ddl, db_type, engine.dialect.name
+                        )
                         yield json.dumps({"event": "sql", "sql": sql}) + "\n"
                     else:
                         original = exc.orig if isinstance(exc, StatementError) else None

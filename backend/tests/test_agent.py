@@ -94,6 +94,125 @@ def test_retry_on_bad_sql(mem_engine_with_data):
 # Dangerous SQL detection
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("response", [
+    "SELECT 1; DELETE FROM products", "```sql\nSELECT 1;\nDELETE FROM products\n```",
+    "```sql\nDELETE FROM products\nWHERE id IN (\nSELECT id FROM products\n)\n```", "```sql\nINSERT INTO t\nSELECT 'x', 2\n```",
+    "```postgres\nDELETE FROM products\n```\nLuego:\n```sql\nSELECT 2\n```", "```\nDELETE FROM products\n```\nLuego:\n```sql\nSELECT 2\n```",
+    "DELETE FROM products WHERE id IN (\nSELECT id FROM products)", '{"sql": "INSERT INTO t\\nSELECT 1"}',
+])
+def test_pipeline_does_not_retry_a_write(mem_engine_with_data, response):
+    from app.agent import run_pipeline
+
+    llm = _make_mock_llm(_PLAN_DEFAULT, response)
+    with patch("app.agent.get_llm", return_value=llm), pytest.raises(PermissionError):
+        run_pipeline("List products", engine=mem_engine_with_data)
+    assert llm.invoke.call_count == 2
+
+
+def test_pipeline_asks_for_json_and_repairs_a_broken_answer(mem_engine_with_data):
+    from app.agent import run_pipeline
+
+    llm = _make_mock_llm(
+        _PLAN_DEFAULT, '{"sql": "SELECT "name" FROM products"}', r'{"sql": "SELECT 1 AS \"a b\",\n2 AS n"}', "One.", "table",
+    )
+    with patch("app.agent.get_llm", return_value=llm):
+        result = run_pipeline("List products", engine=mem_engine_with_data)
+    assert result["sql"] == 'SELECT 1 AS "a b",\n2 AS n'
+    assert result["rows"] == [[1, 2]]
+    prompts = [call.args[0] for call in llm.invoke.call_args_list[1:3]]
+    for prompt in prompts:
+        assert '{"sql": "<query>"}' in prompt
+        assert r'write \" for a double quote, \\ for a backslash and \n for a line break' in prompt
+    assert "not a valid JSON object" in prompts[1]
+
+
+def test_pipeline_ignores_the_explanation_after_a_repaired_query(mem_engine_with_data):
+    from app.agent import run_pipeline
+
+    llm = _make_mock_llm(
+        _PLAN_DEFAULT, "SELECT missing FROM products", "SELECT 1 AS n;\n\nUpdate: I've removed the filter.", "One.", "table",
+    )
+    with patch("app.agent.get_llm", return_value=llm):
+        result = run_pipeline("List products", engine=mem_engine_with_data)
+    assert result["sql"] == "SELECT 1 AS n;"
+    assert result["rows"] == [[1]]
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+def test_postgres_backtick_names_are_repaired(monkeypatch, path):
+    """PostgreSQL reports MySQL-style names as a syntax error, which must still be retried."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from app import agent, main
+
+    engine = MagicMock()
+    engine.dialect.name = "postgresql"
+    conn = engine.connect.return_value.__enter__.return_value
+    result = MagicMock()
+    result.keys.return_value = ["name"]
+    result.fetchall.return_value = [("Desk",)]
+    conn.exec_driver_sql.side_effect = [None, RuntimeError('syntax error at or near "`"'), None, result]
+    first, fixed = "SELECT `name` FROM products", "SELECT name FROM products"
+    llm = _make_mock_llm(_PLAN_DEFAULT, f"```sql\n{first}\n```", f"```sql\n{fixed}\n```", "One row.", "table")
+    llm.stream.return_value = ["One row."]
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    for module in (agent, main):
+        monkeypatch.setattr(module, "readonly_engine", engine)
+        monkeypatch.setattr(module, "get_llm", lambda: llm)
+        monkeypatch.setattr(module, "get_schema_ddl", lambda *_: "TABLE products (name TEXT)")
+
+    with TestClient(main.app) as client:
+        response = client.post(path, json={"question": "List products"})
+
+    assert response.status_code == 200, response.text
+    data = json.loads(response.text.splitlines()[-1])
+    assert data["sql"] == fixed
+    assert data["rows"] == [["Desk"]]
+    executed = [call.args[0] for call in conn.exec_driver_sql.call_args_list]
+    assert executed == ["SET TRANSACTION READ ONLY", first, "SET TRANSACTION READ ONLY", fixed]
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+def test_mysql_dialect_reaches_sql_cleanup(monkeypatch, path):
+    """Generated and repaired queries are trimmed with the engine's own quoting rules."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from app import agent, main
+
+    engine = MagicMock()
+    engine.dialect.name = "mysql"
+    conn = engine.connect.return_value.__enter__.return_value
+    result = MagicMock()
+    result.keys.return_value = ["n"]
+    result.fetchall.return_value = [("O'Brien",)]
+    # Each execution starts a read-only transaction and then runs the query.
+    conn.exec_driver_sql.side_effect = [None, RuntimeError("Unknown column"), None, result]
+
+    first = r"SELECT * FROM t WHERE m = 'O\'Brien';"
+    fixed = r"SELECT * FROM t WHERE n = 'O\'Brien';"
+    explanation = "\n\nThis query returns one row."
+    llm = _make_mock_llm(_PLAN_DEFAULT, first + explanation, fixed + explanation, "One row.", "table")
+    llm.stream.return_value = ["One row."]
+    for module in (agent, main):
+        monkeypatch.setattr(module, "readonly_engine", engine)
+        monkeypatch.setattr(module, "get_llm", lambda: llm)
+        monkeypatch.setattr(module, "get_schema_ddl", lambda *_: "TABLE t (n TEXT)")
+
+    with TestClient(main.app) as client:
+        response = client.post(path, json={"question": "Find O'Brien"})
+
+    assert response.status_code == 200, response.text
+    data = json.loads(response.text.splitlines()[-1])
+    assert data["sql"] == fixed
+    assert data["rows"] == [["O'Brien"]]
+    executed = [call.args[0] for call in conn.exec_driver_sql.call_args_list]
+    assert executed == ["START TRANSACTION READ ONLY", first, "START TRANSACTION READ ONLY", fixed]
+
+
 def test_dangerous_sql_is_blocked(mem_engine_with_data):
     drop_sql = "DROP TABLE products"
     mock_llm = _make_mock_llm(_PLAN_DEFAULT, drop_sql)
