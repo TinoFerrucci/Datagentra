@@ -101,6 +101,34 @@ def test_ask_returns_error_on_pipeline_failure(test_engine, sql, status, retries
     assert mock_llm.invoke.call_count == 2 + retries
 
 
+@pytest.mark.parametrize("answer", [
+    "Here is the query: SELECT * FROM products",
+    "I cannot produce a query.",
+    "I found 3 rows.",
+    "No.",
+    "I cannot produce a query",
+    "I checked the schema.\n\nI cannot produce a query",
+    'I can\'t find the table "products".',
+    "No results (empty table).",
+    "I checked `products`; it has no rows…",
+    "I checked... I found nothing.",
+    'Explanation:\n```json {"query": "SELECT 1"} ```',
+    'Result:\n```text\n{"query": "SELECT 1"}\n```\nThat is all.',
+])
+def test_ask_repairs_a_model_answer_instead_of_returning_403(test_engine, monkeypatch, answer):
+    mock_llm = _make_mock_llm([_PLAN_DEFAULT, answer, "SELECT 42 AS repaired", "Summary.", "none"])
+    from app import main
+
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    with patch("app.agent.readonly_engine", test_engine), \
+         patch("app.agent.get_llm", return_value=mock_llm), \
+         patch("app.agent.get_schema_ddl", return_value="TABLE products (id INT)"):
+        with TestClient(main.app) as c:
+            resp = c.post("/api/ask", json={"question": "Show me all products"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["rows"] == [[42]]
+
+
 # ---------------------------------------------------------------------------
 # /api/upload
 # ---------------------------------------------------------------------------
@@ -353,6 +381,7 @@ def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
 @pytest.mark.parametrize(("sql", "database_denial"), [
     ("WITH x AS (SELECT 1) DELETE FROM products", False),
     ("DELETE FROM products", False),
+    ("delete\nFROM products", False),
     ("SELECT 1; DELETE FROM products", False),
     ("```sql\nSELECT 1;\nDELETE FROM products\n```", False),
     ("WITH x AS (SELECT 1) DELETE FROM products", True),

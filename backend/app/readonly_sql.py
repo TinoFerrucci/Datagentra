@@ -151,10 +151,25 @@ def _identifier_at_marker(sql: str, i: int) -> bool:
 
 _THINKING = re.compile(r"<think>.*?</think>", re.I | re.S)
 _LEADING_DRAFT = re.compile(r"\s*(?:(?:--[ \t]*)?<think>.*?</think>\s*)*", re.I | re.S)
+# Recognize plain text and same-line introductions only as formatting errors,
+# never as permission to execute a substring.
+_PROSE = r"[^\W\d_]+(?:['’][^\W\d_]+)?(?:,?[ \t]+[^\W\d_]+(?:['’][^\W\d_]+)?)+"
+_PROSE_WORD = r"[^\W_]+(?:['’][^\W_]+)?"
+_PROSE_ANSWER = re.compile(rf"{_PROSE_WORD}(?:[,.!?:]?\s+{_PROSE_WORD})*[.!?]?")
+# Punctuation also used in SQL needs a sentence ending to count as prose.
+_PUNCTUATED_PROSE = re.compile(r"""[^\W_][\w\s,.!?:;…'"‘’“”`()–—-]*[.!?…]""")
+_INLINE_INTRO = re.compile(rf"{_PROSE}:[ \t]*")
+_DELETE_STATEMENT = re.compile(r"delete\s+from\b", re.I)
+
+
+class _UnformattedAnswer(str):
+    """The original model response, for a repair prompt, not the database."""
+
+
 # A label that names SQL marks the content as SQL, whatever it is. Any other label needs its own line.
 _BLOCK = (
     r"```[ \t]*(?:(?P<sql>(?:\w[\w+.-]*)?sql\w*?)(?=\s|(?:select|with)\b|--|/\*)"
-    r"|(?!(?:select|with)\b)[\w+.-]*[ \t]*(?=\r?\n))?"
+    r"|json(?=[ \t]*\{)|(?!(?:select|with)\b)[\w+.-]*[ \t]*(?=\r?\n))?"
 )
 # A run of comments is a single start, so that long runs are not scanned once per comment.
 _ANSWER = re.compile(
@@ -180,12 +195,18 @@ def extract_sql(raw: str, dialect: str) -> str:
     """
     text = raw.strip()
     position = 0
+    json_fallback = None
     while match := _ANSWER.search(text, position):
         position = match.end()
         if match["json"]:
             sql, position = _read_json(text, match.start())
+            if sql is None and position > match.end() and json_fallback is None:
+                json_fallback = text[match.start():position]
         elif match["block"]:
             sql, position = _read_block(text, match, dialect)
+            if sql is None and json_fallback is None:
+                start = _LEADING_DRAFT.match(text, match.end()).end()
+                json_fallback = text[start:position].removesuffix(_FENCE).rstrip()
         elif match["bare"] is not None:
             start = _LEADING_DRAFT.match(text, match.start()).end()
             if not _starts_query(text[start:], dialect):
@@ -203,6 +224,21 @@ def extract_sql(raw: str, dialect: str) -> str:
             continue
         if sql is not None:
             return sql
+    # An unrelated JSON example can precede a query. If there is no query, ask
+    # the model to repair the object rather than validating the surrounding prose.
+    if json_fallback is not None:
+        return json_fallback
+    body = text[_LEADING_DRAFT.match(text).end():]
+    # A bare DELETE FROM statement can otherwise match the plain-text shape.
+    if _DELETE_STATEMENT.match(body):
+        return text
+    intro = _INLINE_INTRO.match(body)
+    if (
+        _PROSE_ANSWER.fullmatch(body)
+        or _PUNCTUATED_PROSE.fullmatch(body)
+        or (intro and _starts_query(body[intro.end():], dialect))
+    ):
+        return _UnformattedAnswer(text)
     return text
 
 
@@ -431,6 +467,8 @@ def _with_clause_writes(tokens: list[str], i: int) -> bool:
 def validate_read_query(sql: str, dialect: str) -> None:
     if dialect not in {"sqlite", "postgresql", "mysql"} or "\0" in sql:
         raise PermissionError(_BLOCKED)
+    if isinstance(sql, _UnformattedAnswer):
+        raise ValueError("The model did not return a query in the requested format.")
     if sql.startswith("{"):
         # Never a statement: the model broke its JSON answer. This is not a write, so it can be repaired.
         raise ValueError('The answer is not a valid JSON object with the query in a "sql" string.')
@@ -461,10 +499,13 @@ def validate_read_query(sql: str, dialect: str) -> None:
             raise PermissionError(_BLOCKED)
 
 
-def _authorize(action, name, *_):
+def _authorize(action, name, argument, *_):
     # SQLite also authorizes the underlying PRAGMA for SELECTs from pragma_* tables.
     # Standalone PRAGMA statements still fail validate_read_query.
     if action == sqlite3.SQLITE_PRAGMA and name in _SCHEMA_PRAGMAS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA and name == "data_version" and argument is None:
+        # FTS5 reads the database version when opening its index.
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_OK if action in _ALLOWED else sqlite3.SQLITE_DENY
 
