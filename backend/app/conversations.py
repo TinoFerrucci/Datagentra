@@ -166,7 +166,10 @@ def get_recent_history(conv_id: str, limit: int = 6) -> list[dict]:
         entry: dict = {"type": r["type"], "content": r["content"]}
         if r["response_json"]:
             resp = json.loads(r["response_json"])
-            entry["sql"] = resp.get("sql", "")
+            if resp.get("queries"):
+                entry["sql"] = "\n".join(q["sql"] for q in resp["queries"] if q["status"] == "ok")
+            else:
+                entry["sql"] = resp.get("sql", "")
         history.append(entry)
     return history
 

@@ -33,6 +33,7 @@ from app.agent import (
     _plan_query,
     _serialize_rows,
     _suggest_chart,
+    multi_query_events,
     run_pipeline,
 )
 from app.database import (
@@ -190,6 +191,8 @@ class ChartConfig(BaseModel):
 
 
 class QueryPlan(BaseModel):
+    needs_multiple_queries: bool = False
+    first_query_title: str | None = None
     intent: str = "exploration"
     row_limit: int | None = None
     needs_chart: bool = True
@@ -198,7 +201,20 @@ class QueryPlan(BaseModel):
     reasoning: str = ""
 
 
+class QueryResult(BaseModel):
+    title: str
+    sql: str
+    columns: list[str]
+    rows: list[list[Any]]
+    chart_type: str | None
+    chart_config: ChartConfig | None
+    chart_title: str | None
+    status: str
+    error: str | None
+
+
 class AskResponse(BaseModel):
+    queries: list[QueryResult] | None = None
     question: str
     sql: str
     columns: list[str]
@@ -306,7 +322,7 @@ async def health():
 
 # ------ Ask endpoint ------
 
-@app.post("/api/ask", response_model=AskResponse)
+@app.post("/api/ask", response_model=AskResponse, response_model_exclude_unset=True)
 @limiter.limit("10/minute")
 async def ask(request: Request, req: AskRequest):
     """Main pipeline: natural language → SQL → results → chart."""
@@ -358,6 +374,17 @@ async def ask(request: Request, req: AskRequest):
 
 # ------ Streaming ask endpoint ------
 
+async def _save_stream_result(req: AskRequest, result: dict) -> str:
+    conv_id = req.conversation_id
+    if conv_id is None:
+        conversation = await asyncio.to_thread(conv.create_conversation)
+        conv_id = conversation["id"]
+    await asyncio.to_thread(conv.auto_title, conv_id, req.question)
+    await asyncio.to_thread(conv.add_message, conv_id, "user", req.question)
+    await asyncio.to_thread(conv.add_message, conv_id, "agent", result["summary"], result)
+    return conv_id
+
+
 @app.post("/api/ask/stream")
 @limiter.limit("10/minute")
 async def ask_stream(request: Request, req: AskRequest):
@@ -367,11 +394,14 @@ async def ask_stream(request: Request, req: AskRequest):
       {"event": "plan",         "plan": {...}}
       {"event": "sql",          "sql": "..."}
       {"event": "data",         "columns": [...], "rows": [...]}
+      {"event": "query_error",  "query_index": 1, "query_title": "...", "db_error": "...", "sql": "..."}
       {"event": "summary_chunk","chunk": "..."}
       {"event": "chart",        "chart_type": "...", "chart_config": {...}, "chart_title": "..."}
       {"event": "done",         ...full result + "conversation_id"}
       {"event": "error",        "detail": "..."}
       {"event": "error",        "detail": "...", "db_error": "...", "sql": "..."} (execution retries exhausted)
+
+    Multi-query sql, data and chart events include query_index and query_title.
     """
     async def generate():
         try:
@@ -398,6 +428,17 @@ async def ask_stream(request: Request, req: AskRequest):
             # Step 1: Plan
             plan = await asyncio.to_thread(_plan_query, req.question, ddl, history)
             yield json.dumps({"event": "plan", "plan": plan}) + "\n"
+
+            if plan.get("needs_multiple_queries"):
+                events = multi_query_events(
+                    req.question, ddl, engine, history, plan, session_id, get_llm(), stream=True
+                )
+                while (event := await asyncio.to_thread(next, events, None)) is not None:
+                    if event["event"] == "done":
+                        result = {k: v for k, v in event.items() if k != "event"}
+                        event["conversation_id"] = await _save_stream_result(req, result)
+                    yield json.dumps(event) + "\n"
+                return
 
             # Step 2: Generate SQL (using the plan)
             sql = await asyncio.to_thread(
@@ -482,13 +523,6 @@ async def ask_stream(request: Request, req: AskRequest):
             yield json.dumps({"event": "chart", "chart_type": chart_type, "chart_config": chart_config, "chart_title": chart_title}) + "\n"
 
             # Persist to conversation history
-            conv_id = req.conversation_id
-            if conv_id is None:
-                conversation = await asyncio.to_thread(conv.create_conversation)
-                conv_id = conversation["id"]
-            await asyncio.to_thread(conv.auto_title, conv_id, req.question)
-            await asyncio.to_thread(conv.add_message, conv_id, "user", req.question)
-
             full_result: dict = {
                 "question": req.question,
                 "sql": sql,
@@ -503,7 +537,7 @@ async def ask_stream(request: Request, req: AskRequest):
                 "llm_provider": llm.provider_name,
                 "llm_model": llm.model,
             }
-            await asyncio.to_thread(conv.add_message, conv_id, "agent", summary, full_result)
+            conv_id = await _save_stream_result(req, full_result)
 
             yield json.dumps({"event": "done", **full_result, "conversation_id": conv_id}) + "\n"
 
