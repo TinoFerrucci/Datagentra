@@ -151,15 +151,13 @@ def _identifier_at_marker(sql: str, i: int) -> bool:
 
 _THINKING = re.compile(r"<think>.*?</think>", re.I | re.S)
 _LEADING_DRAFT = re.compile(r"\s*(?:(?:--[ \t]*)?<think>.*?</think>\s*)*", re.I | re.S)
-# Recognize plain text and same-line introductions only as formatting errors,
-# never as permission to execute a substring.
-_PROSE = r"[^\W\d_]+(?:['’][^\W\d_]+)?(?:,?[ \t]+[^\W\d_]+(?:['’][^\W\d_]+)?)+"
-_PROSE_WORD = r"[^\W_]+(?:['’][^\W_]+)?"
-_PROSE_ANSWER = re.compile(rf"{_PROSE_WORD}(?:[,.!?:]?\s+{_PROSE_WORD})*[.!?]?")
-# Punctuation also used in SQL needs a sentence ending to count as prose.
-_PUNCTUATED_PROSE = re.compile(r"""[^\W_][\w\s,.!?:;…'"‘’“”`()–—-]*[.!?…]""")
-_INLINE_INTRO = re.compile(rf"{_PROSE}:[ \t]*")
-_DELETE_STATEMENT = re.compile(r"delete\s+from\b", re.I)
+# A response without a delimited answer is never run. One of these words anywhere in it means that
+# a write may have been asked for, so it is refused; otherwise the model is asked for the format.
+_WRITE_VERB = re.compile(
+    r"\b(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename"
+    r"|replace|revoke|truncate|update|upsert|vacuum)\b",
+    re.I,
+)
 
 
 class _UnformattedAnswer(str):
@@ -228,18 +226,10 @@ def extract_sql(raw: str, dialect: str) -> str:
     # the model to repair the object rather than validating the surrounding prose.
     if json_fallback is not None:
         return json_fallback
-    body = text[_LEADING_DRAFT.match(text).end():]
-    # A bare DELETE FROM statement can otherwise match the plain-text shape.
-    if _DELETE_STATEMENT.match(body):
+    # An empty answer is refused, and broken JSON gets its own repair message.
+    if not text or text.startswith("{"):
         return text
-    intro = _INLINE_INTRO.match(body)
-    if (
-        _PROSE_ANSWER.fullmatch(body)
-        or _PUNCTUATED_PROSE.fullmatch(body)
-        or (intro and _starts_query(body[intro.end():], dialect))
-    ):
-        return _UnformattedAnswer(text)
-    return text
+    return _UnformattedAnswer(text)
 
 
 def _read_json(text: str, start: int) -> tuple[str | None, int]:
@@ -468,6 +458,11 @@ def validate_read_query(sql: str, dialect: str) -> None:
     if dialect not in {"sqlite", "postgresql", "mysql"} or "\0" in sql:
         raise PermissionError(_BLOCKED)
     if isinstance(sql, _UnformattedAnswer):
+        if _WRITE_VERB.search(_THINKING.sub("", sql)):
+            raise PermissionError(
+                "Nothing was run: the model answered without a query and mentioned a write command. "
+                "Only read-only queries are allowed."
+            )
         raise ValueError("The model did not return a query in the requested format.")
     if sql.startswith("{"):
         # Never a statement: the model broke its JSON answer. This is not a write, so it can be repaired.

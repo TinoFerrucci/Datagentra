@@ -777,6 +777,63 @@ def test_broken_json_answer_can_be_repaired(engine, raw):
         _execute_sql(_clean_sql(raw), engine)
 
 
+@pytest.mark.parametrize("raw", [
+    "The SQL is SELECT * FROM t", "Sure! SELECT 1", "The SQL is: SELECT * FROM t",
+    "The SQL is `SELECT * FROM products`",
+    "The top-10 query is SELECT * FROM products",
+    "Here is the query - SELECT * FROM products",
+    "The products_table query is SELECT * FROM products",
+    "Sure!! SELECT * FROM products",
+    "Here is the query (top 10) SELECT * FROM products",
+    "The query for customers' orders is SELECT * FROM orders",
+])
+def test_inline_read_introduction_can_be_repaired(engine, raw):
+    with pytest.raises(ValueError, match="requested format"):
+        _execute_sql(_clean_sql(raw), engine)
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgresql", "mysql"])
+@pytest.mark.parametrize("raw", [
+    "Sure!\\nThe command is: DELETE FROM products",
+    "To drop the 'products' table, run: DROP TABLE products.",
+    "Use `products`; then: drop table products",
+    "DROP TEMPORARY TABLE t.",
+    "CREATE UNIQUE INDEX i ON products (name).",
+    "DELETE IGNORE FROM products.",
+    "LOCK TABLES products WRITE.",
+    "CREATE OR REPLACE VIEW v AS SELECT * FROM products",
+    "CREATE TEMP TABLE b AS SELECT * FROM products",
+    "INSERT IGNORE INTO a SELECT * FROM b",
+    "INSERT a SELECT * FROM b",
+    "The words 'grant', 'vacuum', and 'delete from' are examples.",
+    *(f"Run this: {verb} t." for verb in (
+        "ALTER", "ATTACH", "COPY", "CREATE", "DELETE", "DETACH", "DROP", "GRANT", "INSERT", "LOCK", "MERGE",
+        "PRAGMA", "REINDEX", "RENAME", "REPLACE", "REVOKE", "TRUNCATE", "UPDATE", "UPSERT", "VACUUM",
+    )),
+])
+def test_response_without_a_query_that_mentions_a_write_is_refused(dialect, raw):
+    engine = MagicMock()
+    engine.dialect.name = dialect
+    with pytest.raises(PermissionError, match="mentioned a write command"):
+        _execute_sql(_clean_sql(raw, dialect), engine)
+    engine.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("raw", [
+    "The query for the 'products' table is SELECT * FROM products",
+    "The query for the `products` table is SELECT * FROM products",
+    "Read it all; SELECT * FROM products",
+    "The query, i.e. the one for all rows, is SELECT * FROM products",
+    "EXPLAIN SELECT * FROM t",
+    "NOT VALID SQL $$$$$$$$$",
+    "I cannot tell when the rows were updated or created_at was set.",
+    "<think>Never DROP anything.</think>\\nI cannot answer that.",
+])
+def test_response_without_a_query_or_a_write_can_be_repaired(engine, raw):
+    with pytest.raises(ValueError, match="requested format"):
+        _execute_sql(_clean_sql(raw), engine)
+
+
 def test_other_json_is_not_an_answer(engine):
     for raw in (
         'A row is:\n{"s": "delete"}\nThe query:\n```sql\nSELECT 1\n```', '```json\n{"s": 1}\n```\nThe query:\nSELECT 1;',
