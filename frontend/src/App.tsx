@@ -30,12 +30,36 @@ type RightPanel = 'schema' | 'sql'
 
 import type { ChatMessage } from './hooks/useDatagentra'
 
-function SqlHistoryPanel({ messages }: { messages: ChatMessage[] }) {
+type SqlHistoryItem = {
+  index: number
+  title: string | null
+  sql: string
+  failed: boolean
+}
+
+export function SqlHistoryPanel({ messages }: { messages: ChatMessage[] }) {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
 
-  const sqlItems = messages
-    .filter((m) => m.type === 'agent' && m.response?.sql)
-    .map((m, i) => ({ index: i + 1, sql: m.response!.sql! }))
+  const sqlItems: SqlHistoryItem[] = []
+  let queryNum = 0
+  for (const m of messages) {
+    if (m.type !== 'agent' || !m.response) continue
+    const r = m.response
+    if (r.queries && r.queries.length > 0) {
+      for (const q of r.queries) {
+        queryNum++
+        sqlItems.push({
+          index: queryNum,
+          title: q.title || null,
+          sql: q.sql,
+          failed: q.status === 'error',
+        })
+      }
+    } else if (r.sql) {
+      queryNum++
+      sqlItems.push({ index: queryNum, title: null, sql: r.sql, failed: false })
+    }
+  }
 
   const handleCopy = async (sql: string, idx: number) => {
     await navigator.clipboard.writeText(sql)
@@ -53,10 +77,20 @@ function SqlHistoryPanel({ messages }: { messages: ChatMessage[] }) {
 
   return (
     <div className="p-3 space-y-2">
-      {sqlItems.map(({ index, sql }) => (
+      {sqlItems.map(({ index, title, sql, failed }) => (
         <div key={index} className="rounded-lg border border-border bg-card overflow-hidden">
-          <div className="flex items-center justify-between px-3 py-1.5 bg-muted/60">
-            <span className="font-mono text-[11px] text-muted-foreground">Query {index}</span>
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-muted/60">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-mono text-[11px] text-muted-foreground flex-shrink-0">Query {index}</span>
+              {title && (
+                <span className="text-[11px] font-medium text-foreground truncate">{title}</span>
+              )}
+              {failed && (
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-destructive/10 text-destructive flex-shrink-0">
+                  Failed
+                </span>
+              )}
+            </div>
             <button
               onClick={() => handleCopy(sql, index)}
               title="Copy SQL"
