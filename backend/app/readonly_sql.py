@@ -151,12 +151,46 @@ def _identifier_at_marker(sql: str, i: int) -> bool:
 
 _THINKING = re.compile(r"<think>.*?</think>", re.I | re.S)
 _LEADING_DRAFT = re.compile(r"\s*(?:(?:--[ \t]*)?<think>.*?</think>\s*)*", re.I | re.S)
-# A response without a delimited answer is never run. One of these words anywhere in it means that
-# a write may have been asked for, so it is refused; otherwise the model is asked for the format.
-_WRITE_VERB = re.compile(
-    r"\b(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename"
-    r"|replace|revoke|truncate|update|upsert|vacuum)\b",
-    re.I,
+_NAME = r"""(?:[\w$]+|"[^"\n]*"|`[^`\n]*`|\[[^\]\n]*\])(?:\.(?:[\w$]+|"[^"\n]*"|`[^`\n]*`))*"""
+# The shape of a statement that is not a read, not just its verb, which prose also uses.
+_WRITE = rf"""\b(?:
+    (?:create|drop|alter|rename|reindex)\s+(?:(?:or\s+replace|temp|temporary|unique|materialized|virtual|unlogged|global
+        |local|recursive|fulltext|spatial|foreign|(?:algorithm|definer)\s*=\s*\S+)\s+)*
+        (?:tables?|view|index|database|schema|user|role|procedure|function|trigger|type|sequence|extension|policy|event
+        |server|tablespace|domain|publication|subscription|group|system)\b
+    |delete\s+(?:(?:low_priority|quick|ignore)\s+)*(?:{_NAME}\s+)?from\b
+    |insert\s+(?:(?:or\s+\w+|low_priority|delayed|high_priority|ignore)\s+)*(?:into\b|{_NAME}\s*(?:\(|(?:values|select|set)\b))
+    |replace\s+(?:(?:low_priority|delayed)\s+)?(?:into\b|{_NAME}\s+(?:values|select|set)\b)
+    |update\s+(?:(?:or\s+\w+|only|low_priority|ignore)\s+)*{_NAME}(?:\s+(?:as\s+)?\w+)?\s+set\b
+    |merge\s+(?:into\b|{_NAME}(?:\s+(?:as\s+)?\w+)?\s+using\b)
+    |truncate\s+(?:(?:table|only)\b|{_NAME}\s+(?:cascade|restart|continue)\b)
+    |(?:grant|revoke)\s+(?:(?:select|insert|update|delete|all|usage|execute|create|connect)\b[\w\s,()]*?\b(?:on|to|from)\b
+        |{_NAME}\s+(?:to|from)\s+{_NAME})
+    |copy\s*(?:\(\s*select\b|{_NAME}\s*(?:\([^)]*\)\s*)?(?:to|from)\s+(?:'|stdin\b|stdout\b|program\b))
+    |(?:attach|detach)\s+(?:database\b|')
+    |lock\s+(?:tables?\b|{_NAME}\s+in\b)
+    |pragma\s+{_NAME}\s*[=(]
+    |vacuum\s*(?:$|[.;]|(?:full|into|analyze|verbose)\b)
+    |load\s+(?:data|xml)\s+(?:(?:low_priority|concurrent|local)\s+)*infile\b
+    |call\s+{_NAME}\s*\(
+    |do\s+(?:\$|language\b)
+    |set\s+(?:role\b|(?:(?:session|global|local)\s+)?@{{0,2}}[\w.]+\s*(?:=|to\b))
+    |comment\s+on\s+(?:table|column|view|database|schema|index|function)\b
+    |select\b[^;]*?\binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
+    |select\b[^;]*?\bfrom\b[^;]*?\bfor\s+(?:no\s+key\s+)?update\b
+    # A verb and a single name that end a sentence.
+    |(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename|replace|revoke
+        |truncate|update|upsert|vacuum)\s+{_NAME}\s*(?:$|[.;](?!\w))
+)"""
+# A response without a delimited answer is never run. If it holds a write it is refused; otherwise the model is asked
+# for the format.
+_WRITE_STATEMENT = re.compile(_WRITE, re.I | re.X)
+# "Select the rows..." is a sentence, as is one that leads into a write after a colon.
+_PROSE_SELECT = re.compile(
+    rf"""select\s+(?:the|every|each|those|these|only\s+the|all\s+(?:the|rows|records))\s+(?!(?:from|as|where)\b)[^\W\d]
+    |select\s+all\s+(?:rows|records)\s*[;:]
+    |select\b[^'"`:/\n-]*:\s*{_WRITE}""",
+    re.I | re.X,
 )
 
 
@@ -213,7 +247,7 @@ def extract_sql(raw: str, dialect: str) -> str:
             before = _THINKING.sub("", text[:match.start()]).rstrip()
             if before.endswith("(") or (text[start] == "(" and before and not before.endswith(_SENTENCE_END)):
                 # A subquery of the text before it, which is not a query on its own.
-                return text
+                return _UnformattedAnswer(text) if _PROSE_SELECT.match(text) else text
             if introduced := _introduced_answer(text[start:], dialect):
                 position = start + introduced
                 continue
@@ -262,6 +296,8 @@ def _read_block(text: str, match: re.Match[str], dialect: str) -> tuple[str | No
 
 def _starts_query(sql: str, dialect: str) -> bool:
     """Tell whether sql opens with SELECT or WITH [RECURSIVE] name [(columns)] AS (, unlike "With this query..."."""
+    if _PROSE_SELECT.match(sql):
+        return False
     tokens: list[str] = []
     previous_end = 0
     try:
@@ -458,7 +494,7 @@ def validate_read_query(sql: str, dialect: str) -> None:
     if dialect not in {"sqlite", "postgresql", "mysql"} or "\0" in sql:
         raise PermissionError(_BLOCKED)
     if isinstance(sql, _UnformattedAnswer):
-        if _WRITE_VERB.search(_THINKING.sub("", sql)):
+        if _WRITE_STATEMENT.search(_THINKING.sub("", sql).rstrip()):
             raise PermissionError(
                 "Nothing was run: the model answered without a query and mentioned a write command. "
                 "Only read-only queries are allowed."

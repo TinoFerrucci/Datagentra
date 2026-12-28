@@ -409,9 +409,13 @@ def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
     ("RENAME TABLE a TO b.", False),
     ("UPDATE OR IGNORE products SET price.", False),
     ("UPDATE products AS p SET price", False),
-    ("Sure!\\nThe command is: DELETE FROM products", False),
+    ("Sure!\nThe command is: DELETE FROM products", False),
     ("To drop the 'products' table, run: DROP TABLE products.", False),
     ("SELECT 1; DELETE FROM products", False),
+    ("Select the obsolete products, then run: DELETE FROM products", False),
+    ("Sure!\nSelect the rows to remove:\nDELETE FROM products", False),
+    ("CALL purge_products()", False),
+    ("The SQL is SELECT * INTO backup_products FROM products", False),
     ("```sql\nSELECT 1;\nDELETE FROM products\n```", False),
     ("WITH x AS (SELECT 1) DELETE FROM products", True),
 ])
@@ -468,6 +472,28 @@ def test_only_the_extracted_query_is_executed(client, monkeypatch, test_engine, 
     assert data["rows"] == [[count]]
     with test_engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT COUNT(*) FROM products").scalar() == count
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize("response_text", [
+    "Select all rows; SELECT * FROM products",
+    "Here is the query: SELECT REPLACE(name, 'a', 'b') FROM products",
+    "Please update your question to specify a date.",
+])
+def test_unformatted_read_or_prose_is_repaired(client, monkeypatch, test_engine, path, response_text):
+    import json
+
+    from app import agent, main
+
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    llm = _make_mock_llm([_PLAN_DEFAULT, response_text, '{"sql": "SELECT 1 AS n"}', "Summary.", "table"])
+    llm.stream.return_value = ["Summary."]
+    for module in (agent, main):
+        monkeypatch.setattr(module, "readonly_engine", test_engine)
+        monkeypatch.setattr(module, "get_llm", lambda: llm)
+    response = client.post(path, json={"question": "List products"})
+    assert response.status_code == 200, response.text
+    assert json.loads(response.text.splitlines()[-1])["rows"] == [[1]]
 
 
 def test_stream_reports_driver_error_and_last_attempted_sql(client, monkeypatch, test_engine):
