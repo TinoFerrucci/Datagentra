@@ -158,25 +158,31 @@ _WRITE = rf"""\b(?:
         |local|recursive|fulltext|spatial|foreign|(?:algorithm|definer)\s*=\s*\S+)\s+)*
         (?:tables?|view|index|database|schema|user|role|procedure|function|trigger|type|sequence|extension|policy|event
         |server|tablespace|domain|publication|subscription|group|system)\b
-    |delete\s+(?:(?:low_priority|quick|ignore)\s+)*(?:{_NAME}\s+)?from\b
+    |delete\s+(?:(?:low_priority|quick|ignore)\s+)*(?:{_NAME}(?:\.\*)?(?:\s*,\s*{_NAME}(?:\.\*)?)*\s+)?from\b
     |insert\s+(?:(?:or\s+\w+|low_priority|delayed|high_priority|ignore)\s+)*(?:into\b|{_NAME}\s*(?:\(|(?:values|select|set)\b))
+    |upsert\s+into\b
     |replace\s+(?:(?:low_priority|delayed)\s+)?(?:into\b|{_NAME}\s+(?:values|select|set)\b)
     |update\s+(?:(?:or\s+\w+|only|low_priority|ignore)\s+)*{_NAME}(?:\s+(?:as\s+)?\w+)?\s+set\b
     |merge\s+(?:into\b|{_NAME}(?:\s+(?:as\s+)?\w+)?\s+using\b)
-    |truncate\s+(?:(?:table|only)\b|{_NAME}\s+(?:cascade|restart|continue)\b)
+    |truncate\s+(?:(?:table|only)\b|{_NAME}(?:\s*,\s*{_NAME})*\s+(?:cascade|restart|continue)\b
+        |{_NAME}(?:\s*,\s*{_NAME})+\s*(?:$|[.;](?!\w)))
+    # Told to run it, with the keyword written as SQL, whatever follows the table.
+    |(?:run|execute):?\s+(?-i:TRUNCATE)\s+{_NAME}
     |(?:grant|revoke)\s+(?:(?:select|insert|update|delete|all|usage|execute|create|connect)\b[\w\s,()]*?\b(?:on|to|from)\b
         |{_NAME}\s+(?:to|from)\s+{_NAME})
+    |(?:grant|revoke)\s+[\w\s,()]*?\bon\s+(?:\*|{_NAME})\.\*
     |copy\s*(?:\(\s*select\b|{_NAME}\s*(?:\([^)]*\)\s*)?(?:to|from)\s+(?:'|stdin\b|stdout\b|program\b))
     |(?:attach|detach)\s+(?:database\b|')
     |lock\s+(?:tables?\b|{_NAME}\s+in\b)
     |pragma\s+{_NAME}\s*[=(]
-    |vacuum\s*(?:$|[.;]|(?:full|into|analyze|verbose)\b)
+    |vacuum\s*(?:$|[.;]|(?:full|into|analyze|verbose)\b|{_NAME}\s+into\s+')
     |load\s+(?:data|xml)\s+(?:(?:low_priority|concurrent|local)\s+)*infile\b
     |call\s+{_NAME}\s*\(
     |do\s+(?:\$|language\b)
-    |set\s+(?:role\b|(?:(?:session|global|local)\s+)?@{{0,2}}[\w.]+\s*(?:=|to\b))
+    |set\s+(?!(?:up|out)\s+to\b)(?:role\b|(?:(?:session|global|local)\s+)?@{{0,2}}[\w.]+\s*(?:=|to\b))
     |comment\s+on\s+(?:table|column|view|database|schema|index|function)\b
-    |select\b[^;]*?\binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
+    # "select and split customers into segments from..." is a sentence.
+    |select\b(?:(?!\b(?:and|or)\s+[a-z]+\s+[a-z]+\b)[^;])*?\binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
     |select\b[^;]*?\bfrom\b[^;]*?\bfor\s+(?:no\s+key\s+)?update\b
     # A verb and a single name that end a sentence.
     |(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename|replace|revoke
@@ -189,7 +195,9 @@ _WRITE_STATEMENT = re.compile(_WRITE, re.I | re.X)
 _PROSE_SELECT = re.compile(
     rf"""select\s+(?:the|every|each|those|these|only\s+the|all\s+(?:the|rows|records))\s+(?!(?:from|as|where)\b)[^\W\d]
     |select\s+all\s+(?:rows|records)\s*[;:]
-    |select\b[^'"`:/\n-]*:\s*{_WRITE}""",
+    |select\s+all(?:\s+(?!from\b)\w+(?:-\w+)*)+\s*;[ \t]*(?:select|with)\b
+    # Hyphens and apostrophes inside words open no comment or value.
+    |select\b(?:[^'"`:/\n-]|(?<=\w)-(?=\w)|(?<=\w)['’](?=(?:s|t|re|ve|ll)\b))*:\s*{_WRITE}""",
     re.I | re.X,
 )
 
