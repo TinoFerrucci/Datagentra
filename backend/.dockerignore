@@ -8,6 +8,7 @@
 __pycache__/
 *.pyc
 .pytest_cache
+pytest-of-*/
 .ruff_cache
 
 # Repository metadata and local data

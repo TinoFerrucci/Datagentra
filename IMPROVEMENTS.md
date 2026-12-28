@@ -12,6 +12,8 @@ Cosas que quiero hacer, en ningun orden particular. Algunas son faciles, otras l
 
 - **Persistir conexiones externas** — las conexiones PostgreSQL/MySQL se pierden al reiniciar el backend. Guardarlas en conversations.db o en un fichero aparte para que sobrevivan reinicios.
 
+- **Varias consultas por pregunta** — ahora se ejecuta una sola consulta de lectura por respuesta. Estaria bien poder ejecutar varias, validando cada una por separado, y mostrar todos los resultados.
+
 ---
 
 ## Frontend

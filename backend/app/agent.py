@@ -15,12 +15,12 @@ import re
 import time
 from typing import Any
 
-from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from app.database import get_schema_ddl, readonly_engine
 from app.llm_provider import get_llm
 from app.logger import get_logger
+from app.readonly_sql import extract_sql, read_only_query, validate_read_query
 
 MAX_RETRIES = 2
 
@@ -52,34 +52,17 @@ def _get_db_type(engine: Engine) -> str:
         return "PostgreSQL"
     return "SQL"
 
-DANGEROUS_PATTERNS = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|GRANT|REVOKE)\b",
-    re.IGNORECASE,
+
+# A JSON string has a single possible end, so nothing in the query or around it can be mistaken for the other.
+_SQL_FORMAT = (
+    'Respond with ONLY a single JSON object (no prose, no markdown fences) using this exact shape: {"sql": "<query>"}. '
+    'It must be valid JSON: inside the string, write \\" for a double quote, \\\\ for a backslash and \\n for a line break.'
 )
 
 
-def _clean_sql(raw: str) -> str:
-    """Extract SQL from LLM response (may be wrapped in markdown code block)."""
-    # Strip ```sql ... ``` or ``` ... ```
-    match = re.search(r"```(?:sql)?\s*([\s\S]+?)```", raw, re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-    # Remove think tags (some models output <think>...</think>)
-    raw = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE)
-    # Find the SQL statement at the start of a line.
-    # WITH must be checked before SELECT because SELECT also appears inside CTE bodies —
-    # matching SELECT first would silently strip the leading "WITH ... AS (" prefix.
-    start = re.search(r"(?m)^[ \t]*(WITH|SELECT)\b", raw, re.IGNORECASE)
-    if start:
-        sql = raw[start.start():]
-        # Drop anything after a trailing semicolon + newline (post-SQL prose the LLM adds)
-        sql = re.split(r";[ \t]*\n", sql)[0].rstrip(";").strip()
-        return sql
-    return raw.strip()
-
-
-def _is_dangerous(sql: str) -> bool:
-    return bool(DANGEROUS_PATTERNS.search(sql))
+def _clean_sql(raw: str, dialect: str = "sqlite") -> str:
+    """Extract SQL from LLM response (a JSON object, or the older markdown and plain formats)."""
+    return extract_sql(raw, dialect)
 
 
 def _format_history(history: list[dict]) -> str:
@@ -251,6 +234,7 @@ def _generate_sql(
     db_type: str = "PostgreSQL",
     history: list[dict] | None = None,
     plan: dict | None = None,
+    dialect: str = "sqlite",
 ) -> str:
     llm = get_llm()
     history_block = _format_history(history or [])
@@ -298,7 +282,7 @@ Write a {db_type} SELECT query to answer this question:
 Planner intent: {intent}
 
 Rules:
-- Return ONLY the SQL query, no explanations.
+- {_SQL_FORMAT}
 - Use only SELECT statements — never INSERT, UPDATE, DELETE, DROP, CREATE, ALTER, TRUNCATE.
 - Use proper {db_type} syntax.
 - If using date functions, use {db_type}-compatible functions.
@@ -308,15 +292,22 @@ Rules:
 {order_rule}
 {context_rule}
 
-SQL:"""
+JSON:"""
     logger.info("Generating SQL | db=%s | question=%s | limit=%s", db_type, question[:120], row_limit)
     t0 = time.perf_counter()
-    sql = _clean_sql(llm.invoke(prompt))
+    sql = _clean_sql(llm.invoke(prompt), dialect)
     logger.info("SQL generated in %.2fs | sql=%s", time.perf_counter() - t0, sql[:200])
     return sql
 
 
-def _fix_sql(sql: str, error: str, question: str, ddl: str, db_type: str = "PostgreSQL") -> str:
+def _fix_sql(
+    sql: str,
+    error: str,
+    question: str,
+    ddl: str,
+    db_type: str = "PostgreSQL",
+    dialect: str = "sqlite",
+) -> str:
     llm = get_llm()
     logger.warning("SQL failed, fixing | error=%s | sql=%s", error[:200], sql[:200])
     prompt = f"""The following {db_type} SQL query failed with this error:
@@ -332,26 +323,30 @@ Original question: "{question}"
 Database schema:
 {ddl}
 
-Fix the SQL query. Return ONLY the corrected SQL, no explanations.
+Fix the SQL query. {_SQL_FORMAT}
 
-Corrected SQL:"""
+JSON:"""
     t0 = time.perf_counter()
-    fixed = _clean_sql(llm.invoke(prompt))
+    fixed = _clean_sql(llm.invoke(prompt), dialect)
     logger.info("SQL fixed in %.2fs | sql=%s", time.perf_counter() - t0, fixed[:200])
     return fixed
 
 
 def _execute_sql(sql: str, engine: Engine) -> tuple[list[str], list[list[Any]]]:
     """Execute SQL and return (columns, rows)."""
-    if _is_dangerous(sql):
-        logger.error("Dangerous SQL blocked | sql=%s", sql[:200])
-        raise PermissionError(f"Dangerous SQL detected and blocked: {sql[:100]}")
-
-    t0 = time.perf_counter()
-    with engine.connect() as conn:
-        result = conn.execute(text(sql))
-        columns = list(result.keys())
-        rows = [list(row) for row in result.fetchall()]
+    dialect = engine.dialect.name
+    try:
+        validate_read_query(sql, dialect)
+        t0 = time.perf_counter()
+        with engine.connect() as conn, read_only_query(conn, dialect, sql):
+            # Execute the exact validated bytes without interpreting :names or percent signs.
+            result = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
+            columns = list(result.keys())
+            rows = [list(row) for row in result.fetchall()]
+    except PermissionError:
+        # The query may carry sensitive values, so log only its size.
+        logger.error("Dangerous SQL blocked | db=%s | length=%d", dialect, len(sql))
+        raise
     logger.info("SQL executed in %.2fs | rows=%d | cols=%s", time.perf_counter() - t0, len(rows), columns)
     return columns, rows
 
@@ -587,7 +582,7 @@ def run_pipeline(
     plan = _plan_query(question, ddl, history=history)
 
     # Step 2: Generate SQL (with plan + conversation context)
-    sql = _generate_sql(question, ddl, db_type, history=history, plan=plan)
+    sql = _generate_sql(question, ddl, db_type, history=history, plan=plan, dialect=engine.dialect.name)
 
     # Step 3: Execute with retries
     columns: list[str] = []
@@ -605,7 +600,7 @@ def run_pipeline(
             last_error = str(exc)
             if attempt < MAX_RETRIES:
                 logger.warning("Attempt %d/%d failed | error=%s", attempt + 1, MAX_RETRIES, last_error[:200])
-                sql = _fix_sql(sql, last_error, question, ddl, db_type)
+                sql = _fix_sql(sql, last_error, question, ddl, db_type, engine.dialect.name)
             else:
                 logger.error("Pipeline failed after %d retries | last_error=%s", MAX_RETRIES, last_error[:200])
                 raise RuntimeError(
