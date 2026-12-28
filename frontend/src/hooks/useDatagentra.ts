@@ -32,6 +32,7 @@ export interface QueryPlan {
 }
 
 export interface QueryResult {
+  query_index?: number
   title: string
   sql: string
   columns: string[]
@@ -236,7 +237,7 @@ export async function consumeAskStream(
   const getOrderedQueries = (): QueryResult[] =>
     Array.from(streamQueries.entries())
       .sort(([a], [b]) => a - b)
-      .map(([, q]) => q)
+      .map(([query_index, query]) => ({ ...query, query_index }))
 
   while (true) {
     const { done, value } = await reader.read()

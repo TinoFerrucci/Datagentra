@@ -8,6 +8,22 @@ import {
   type QueryResult,
 } from '@/hooks/useDatagentra'
 
+const { queryKeys } = vi.hoisted(() => ({ queryKeys: [] as (string | null)[] }))
+
+vi.mock('react/jsx-dev-runtime', async () => {
+  const runtime = await vi.importActual<{
+    jsxDEV: (...args: unknown[]) => { key: string | null; props: { query?: QueryResult } }
+  }>('react/jsx-dev-runtime')
+  return {
+    ...runtime,
+    jsxDEV: (...args: unknown[]) => {
+      const element = runtime.jsxDEV(...args)
+      if (element.props.query?.query_index !== undefined) queryKeys.push(element.key)
+      return element
+    },
+  }
+})
+
 vi.mock('@/lib/logger', () => ({
   logger: {
     debug: vi.fn(),
@@ -333,6 +349,57 @@ it('streams indexed queries as they arrive, indicates active query, and replaces
   expect(snapshots[5].html).toContain('Query 1')
   expect(snapshots[5].html).toContain('Query 2')
   expect(snapshots[5].html).toContain('Top customer')
+})
+
+it('renders indexed tables and charts in their own blocks before done, even when queries arrive out of order', async () => {
+  let message: ChatMessage = {
+    id: 'stream-out-of-order',
+    type: 'agent',
+    content: '',
+    isStreaming: true,
+    timestamp: new Date(0),
+  }
+  const snapshots: string[] = []
+  const keySnapshots: (string | null)[][] = []
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'sql', query_index: 1, query_title: 'Top customer', sql: 'SELECT customer FROM orders' },
+      { event: 'data', query_index: 1, columns: ['customer'], rows: [['Alice']] },
+      { event: 'chart', query_index: 1, chart_type: 'table', chart_config: null, chart_title: null },
+      { event: 'sql', query_index: 0, query_title: 'Regional sales', sql: 'SELECT region, total FROM sales' },
+      { event: 'data', query_index: 0, columns: ['region', 'total'], rows: [['North', 500], ['South', 250]] },
+      {
+        event: 'chart',
+        query_index: 0,
+        chart_type: 'bar',
+        chart_config: { x_key: 'region', y_keys: ['total'] },
+        chart_title: 'Sales by region',
+      },
+    ]),
+    (patch) => {
+      message = { ...message, ...patch }
+      expect(message.isStreaming).toBe(true)
+      queryKeys.length = 0
+      snapshots.push(renderChat([message]))
+      keySnapshots.push(queryKeys.slice())
+    },
+  )
+
+  expect(snapshots[0]).toContain('Running query 2')
+  expect(snapshots[0]).toContain('Query 2</span>')
+  expect(snapshots[0]).not.toContain('Query 1</span>')
+  // React uses these keys to preserve the existing block's state on insertion.
+  expect(keySnapshots[0]).toEqual(['1'])
+  expect(keySnapshots[3]).toEqual(['0', '1'])
+  expect(snapshots[1]).toContain('Raw data · 1 rows')
+  expect(snapshots[2]).toContain('>Alice</td>')
+  expect(snapshots[4]).toMatch(/Regional sales.*Raw data · 2 rows.*Query 2<\/span>.*Top customer.*>Alice<\/td>/)
+  const [salesBlock, customerBlock] = snapshots[5].split('Query 2</span>')
+  expect(salesBlock).toMatch(/Query 1<\/span>.*Regional sales.*data-chart-type="bar">Sales by region \(2\)/)
+  expect(customerBlock).toContain('Top customer')
+  expect(customerBlock).toContain('>Alice</td>')
+  expect(customerBlock).not.toContain('data-testid="dynamic-chart"')
 })
 
 it('renders multi-query blocks from done.queries when a multi-query stream finishes', async () => {
