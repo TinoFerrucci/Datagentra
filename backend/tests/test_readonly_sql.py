@@ -8,7 +8,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 
 from app.agent import _clean_sql, _execute_sql
 from app.database import _make_readonly_engine, get_schema_ddl, get_schema_info
-from app.readonly_sql import _skip_ignored
+from app.readonly_sql import _skip_ignored, validate_read_query
 
 
 def _assert_unchanged(engine):
@@ -851,6 +851,13 @@ def test_inline_read_introduction_can_be_repaired(engine, raw):
     "Here is the query: SELECT id # customer's id\nINTO backup FROM products WHERE s = 'a'",
     "Here is the query: SELECT id /* customer's\nid */ INTO backup FROM products WHERE s = 'a'",
     "Run TRUNCATE queries first",
+    "Run TRUNCATE products, then reload.",
+    "Run TRUNCATE products: this empties it.",
+    "Run TRUNCATE products if you want to empty it.",
+    "Execute TRUNCATE products when the import ends.",
+    "Run TRUNCATE products unless you need the rows.",
+    # Only skipping the comment finds INTO: its apostrophe would open a value that holds it.
+    "Here is the query: SELECT id /* customers' ids */ INTO backup FROM products WHERE s = 'a'",
     "Execute TRUNCATE operations first, then reload.",
     "CALL purge_products()",
     "DO $$ BEGIN PERFORM purge_products(); END $$",
@@ -903,6 +910,7 @@ def test_response_without_a_query_that_mentions_a_write_is_refused(dialect, raw)
     "Here is the query: select name from products where note = 'moved into stock from supplier'",
     'Here is the query: SELECT name FROM products WHERE note = "moved into stock from supplier"',
     "Here is the query: SELECT name -- moved into stock from supplier\nFROM products",
+    "Here is the query: SELECT name /* moved into stock from supplier */ FROM products",
     'Here is the query: SELECT REPLACE(name, "-", " ") FROM products',
     "Here is the query: SELECT TRUNCATE(AVG(price), 2) FROM products",
     "To create the ranking: SELECT * FROM products",
@@ -916,6 +924,32 @@ def test_response_without_a_query_that_mentions_a_write_is_refused(dialect, raw)
 def test_response_without_a_query_or_a_write_can_be_repaired(engine, raw):
     with pytest.raises(ValueError, match="requested format"):
         _execute_sql(_clean_sql(raw), engine)
+
+
+@pytest.mark.parametrize(("dialect", "raw"), [
+    # # is an operator in PostgreSQL, and only MySQL needs a space after --.
+    ("postgresql", "Here is the query: SELECT id # 1 INTO backup FROM products"),
+    ("postgresql", "Here is the query: SELECT id --customers' ids\nINTO backup FROM products WHERE s = 'a'"),
+    ("sqlite", "Here is the query: SELECT id --customers' ids\nINTO backup FROM products WHERE s = 'a'"),
+    ("mysql", "Here is the query: SELECT id # customers' ids\nINTO backup FROM products WHERE s = 'a'"),
+    ("postgresql", "Here is the query: SELECT $$customers' ids$$ AS n INTO backup FROM products WHERE s = 'a'"),
+    # A $ inside a name opens no value.
+    ("postgresql", "Here is the query: SELECT a$$ INTO backup FROM products WHERE s = $$x$$"),
+])
+def test_select_into_around_dialect_syntax_is_refused(dialect, raw):
+    with pytest.raises(PermissionError, match="mentioned a write command"):
+        validate_read_query(_clean_sql(raw, dialect), dialect)
+
+
+@pytest.mark.parametrize(("dialect", "raw"), [
+    ("mysql", "Here is the query: SELECT name # moved into stock from supplier\nFROM products"),
+    ("postgresql", "Here is the query: SELECT name --moved into stock from supplier\nFROM products"),
+    ("postgresql", "Here is the query: SELECT id # 1, $$moved into stock from supplier$$ FROM products"),
+    ("postgresql", "Here is the query: select $note$it's $$ moved into stock from supplier$note$ from products"),
+])
+def test_into_inside_dialect_syntax_can_be_repaired(dialect, raw):
+    with pytest.raises(ValueError, match="requested format"):
+        validate_read_query(_clean_sql(raw, dialect), dialect)
 
 
 def test_other_json_is_not_an_answer(engine):
