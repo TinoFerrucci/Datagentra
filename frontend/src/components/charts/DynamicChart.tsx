@@ -6,19 +6,29 @@ import { KPICard } from './KPICard'
 import { TableComponent } from './TableComponent'
 import { ScatterChartComponent } from './ScatterChartComponent'
 
+type ChartInput = Pick<AgentResponse, 'columns' | 'rows'> & {
+  chart_type: AgentResponse['chart_type'] | null
+  chart_config: AgentResponse['chart_config'] | null
+  chart_title: string | null
+}
+
 interface DynamicChartProps {
-  response: AgentResponse
+  response: ChartInput
 }
 
 export function DynamicChart({ response }: DynamicChartProps) {
   const { chart_type, chart_config, chart_title, columns, rows } = response
 
-  if (!rows.length || !columns.length) {
+  if (!rows.length || !columns.length || !chart_type) {
     return <p className="text-muted-foreground text-sm italic">No data to visualize.</p>
   }
 
   if (chart_type === 'metric') {
     return <KPICard label={chart_title || columns[0]} value={rows[0]?.[0] ?? null} />
+  }
+
+  if (!chart_config) {
+    return <p className="text-muted-foreground text-sm italic">No data to visualize.</p>
   }
 
   return (
