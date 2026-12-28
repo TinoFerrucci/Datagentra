@@ -158,9 +158,13 @@ _INTO_CHAR = (
     r"(?(sql_select)|(?!\b(?:and|or)\s+(?!not\b)[a-z]+\s+"
     r"(?!(?:is|in|as|not|like|ilike|between|glob|regexp|then|else|end|into)\b)[a-z]+\b))[^;]"
 )
-# What a SELECT ... INTO is read through without looking inside: apostrophes, comments and quoted values.
+# What a SELECT ... INTO is read through without looking inside: apostrophes, comments and quoted values. Comments
+# follow _line_comment: # opens one only in MySQL, which in turn needs a space after --.
 _APOSTROPHE = r"(?<=\w)['’](?=(?:s|t|re|ve|ll)\b)"
-_COMMENT = r"(?:--|\#)(?=\s)[^\n]*|/\*(?s:.*?)\*/"
+_COMMENT = r"--[^\n]*|/\*(?s:.*?)\*/"
+_MYSQL_COMMENT = r"(?:--(?=\s)|\#)[^\n]*|/\*(?s:.*?)\*/"
+# A PostgreSQL value such as $$...$$ or $tag$...$tag$. The number keeps the group name unique in a pattern.
+_DOLLAR_QUOTED = r"(?<![\w$])\$(?P<tag{0}>(?:[^\W\d]\w*)?)\$(?s:.*?)\$(?P=tag{0})\$"
 # The shape of a statement that is not a read, not just its verb, which prose also uses.
 _WRITE = rf"""\b(?:
     (?:create|drop|alter|rename|reindex)\s+(?:(?:or\s+replace|temp|temporary|unique|materialized|virtual|unlogged|global
@@ -179,7 +183,8 @@ _WRITE = rf"""\b(?:
     |(?:run|execute):?\s+(?-i:TRUNCATE)\s+
         (?:(?!(?:operations?|statements?|commands?|queries|instructions?|on|or|and|for|in|against|because|since|as
             |without|here|with)(?![\w$]|\.\w)){_NAME}
-            (?=[^\S\n]*(?:$|\n|[.;!](?!\w))|\s+(?:first|now|to|and|then|before|after|cascade|restart|continue)\b)
+            (?=[^\S\n]*(?:$|\n|,|[.;!:](?!\w))
+                |\s+(?:first|now|to|and|then|before|after|if|when|unless|cascade|restart|continue)\b)
         # Tables can have these names too.
         |(?:operations|statements|commands|queries|instructions)\s+first\b)
     |(?:grant|revoke)\s+(?:(?:select|insert|update|delete|all|usage|execute|create|connect)\b[\w\s,()]*?\b(?:on|to|from)\b
@@ -209,6 +214,13 @@ _WRITE = rf"""\b(?:
 # A response without a delimited answer is never run. If it holds a write it is refused; otherwise the model is asked
 # for the format.
 _WRITE_STATEMENT = re.compile(_WRITE, re.I | re.X)
+_MYSQL_WRITE_STATEMENT = re.compile(_WRITE.replace(_COMMENT, _MYSQL_COMMENT), re.I | re.X)
+# Only PostgreSQL has dollar-quoted values. They are skipped in both readings, next to the comments.
+_parts = _WRITE.split(_COMMENT)
+_POSTGRESQL_WRITE_STATEMENT = re.compile(
+    _parts[0] + "".join(f"{_COMMENT}|{_DOLLAR_QUOTED.format(i)}{part}" for i, part in enumerate(_parts[1:])),
+    re.I | re.X,
+)
 # "Select the rows..." is a sentence, as is one that leads into a write after a colon.
 _PROSE_SELECT = re.compile(
     rf"""select\s+(?:the|every|each|those|these|only\s+the|all\s+(?:the|rows|records))\s+(?!(?:from|as|where)\b)[^\W\d]
@@ -520,7 +532,9 @@ def validate_read_query(sql: str, dialect: str) -> None:
     if dialect not in {"sqlite", "postgresql", "mysql"} or "\0" in sql:
         raise PermissionError(_BLOCKED)
     if isinstance(sql, _UnformattedAnswer):
-        if _WRITE_STATEMENT.search(_THINKING.sub("", sql).rstrip()):
+        by_dialect = {"mysql": _MYSQL_WRITE_STATEMENT, "postgresql": _POSTGRESQL_WRITE_STATEMENT}
+        write = by_dialect.get(dialect, _WRITE_STATEMENT)
+        if write.search(_THINKING.sub("", sql).rstrip()):
             raise PermissionError(
                 "Nothing was run: the model answered without a query and mentioned a write command. "
                 "Only read-only queries are allowed."
