@@ -453,9 +453,9 @@ function AgentMessage({ message }: { message: ChatMessage }) {
           <div className="space-y-4">
             {r!.queries!.map((query, index) => (
               <MultiQueryItem
-                key={index}
+                key={query.query_index ?? index}
                 query={query}
-                index={index}
+                index={query.query_index ?? index}
                 isStreaming={message.isStreaming}
               />
             ))}
