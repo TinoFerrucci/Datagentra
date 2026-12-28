@@ -415,6 +415,9 @@ def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
     ("Select the obsolete products, then run: DELETE FROM products", False),
     ("Sure!\nSelect the rows to remove:\nDELETE FROM products", False),
     ("CALL purge_products()", False),
+    ("DELETE t1, t2 FROM t1 JOIN t2 ON t1.id = t2.id", False),
+    ("Run TRUNCATE products to clear it", False),
+    ("Select all out-of-stock products, then run: DELETE FROM products", False),
     ("The SQL is SELECT * INTO backup_products FROM products", False),
     ("```sql\nSELECT 1;\nDELETE FROM products\n```", False),
     ("WITH x AS (SELECT 1) DELETE FROM products", True),
@@ -477,6 +480,9 @@ def test_only_the_extracted_query_is_executed(client, monkeypatch, test_engine, 
 @pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
 @pytest.mark.parametrize("response_text", [
     "Select all rows; SELECT * FROM products",
+    "Select all products; SELECT * FROM products",
+    "I am not set up to answer that.",
+    "I cannot select and split customers into segments from this data.",
     "Here is the query: SELECT REPLACE(name, 'a', 'b') FROM products",
     "Please update your question to specify a date.",
 ])
