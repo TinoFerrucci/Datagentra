@@ -7,6 +7,7 @@ import {
 import logoUrl from '../../statics/logo.png'
 import { SyntaxHighlighter } from './SyntaxHighlighter'
 import { DynamicChart } from './charts/DynamicChart'
+import { TableComponent } from './charts/TableComponent'
 import type { AgentResponse, ChatMessage, LLMInfo, QueryResult } from '@/hooks/useDatagentra'
 import { buildConversationMarkdown } from '@/lib/conversationExport'
 import { cn } from '@/lib/utils'
@@ -210,32 +211,7 @@ function QueryResultBlock({
               <Download className="w-3.5 h-3.5" />
             </button>
           </div>
-          {showTable && (
-            <div className="overflow-auto max-h-64">
-              <table className="w-full text-xs font-mono tabular-nums">
-                <thead className="bg-muted sticky top-0">
-                  <tr>
-                    {columns.map((col) => (
-                      <th key={col} className="px-3 py-2 text-left font-medium text-muted-foreground whitespace-nowrap">
-                        {col}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.slice(0, 100).map((row, ri) => (
-                    <tr key={ri} className="border-t border-border hover:bg-muted/30">
-                      {row.map((cell, ci) => (
-                        <td key={ci} className="px-3 py-2 text-muted-foreground whitespace-nowrap">
-                          {cell === null ? <span className="italic opacity-50">null</span> : String(cell)}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+          {showTable && <TableComponent columns={columns} rows={rows} raw />}
         </div>
       )}
     </>

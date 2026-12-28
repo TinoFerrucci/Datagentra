@@ -9,7 +9,8 @@ export function isEmptyCell(value: CellValue | undefined): boolean {
 
 function toNumeric(value: CellValue): number | null {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  if (value === null || value.trim() === '') return null
+  // The server can also send booleans, which have no `trim`.
+  if (typeof value !== 'string' || value.trim() === '') return null
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
 }

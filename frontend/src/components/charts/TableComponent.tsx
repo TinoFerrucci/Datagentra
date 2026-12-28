@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight } from 'lucide-react'
-import { formatNumber, isNumeric } from '@/lib/utils'
+import { cn, formatNumber, isNumeric } from '@/lib/utils'
 import { sortRows, type CellValue, type SortDirection } from '@/lib/tableSort'
 
 interface TableComponentProps {
   columns: string[]
   rows: (string | number | null)[][]
+  /** Show each value exactly as received, in the compact style of the raw data panel. */
+  raw?: boolean
 }
 
 const PAGE_SIZE = 25
@@ -21,7 +23,7 @@ function fmtCell(v: CellValue): string {
   return String(v)
 }
 
-export function TableComponent({ columns, rows }: TableComponentProps) {
+export function TableComponent({ columns, rows, raw }: TableComponentProps) {
   const [page, setPage] = useState(0)
   const [sort, setSort] = useState<SortState | null>(null)
 
@@ -59,9 +61,12 @@ export function TableComponent({ columns, rows }: TableComponentProps) {
   }
 
   return (
-    <div className="rounded-xl border">
-      <div className="overflow-auto max-h-96">
-        <table className="text-sm border-collapse" style={{ width: 'max-content', minWidth: '100%' }}>
+    <div className={raw ? undefined : 'rounded-xl border'}>
+      <div className={cn('overflow-auto', raw ? 'max-h-64' : 'max-h-96')}>
+        <table
+          className={cn('border-collapse', raw ? 'text-xs font-mono tabular-nums' : 'text-sm')}
+          style={{ width: 'max-content', minWidth: '100%' }}
+        >
           <thead className="sticky top-0 bg-muted z-10">
             <tr>
               {columns.map((col, i) => (
@@ -72,7 +77,10 @@ export function TableComponent({ columns, rows }: TableComponentProps) {
                       ? sort.direction === 'asc' ? 'ascending' : 'descending'
                       : 'none'
                   }
-                  className="px-3 py-2.5 text-left font-semibold text-muted-foreground whitespace-nowrap text-[11px] uppercase tracking-wide border-b"
+                  className={cn(
+                    'px-3 text-left text-muted-foreground whitespace-nowrap border-b',
+                    raw ? 'py-2 font-medium' : 'py-2.5 font-semibold text-[11px] uppercase tracking-wide',
+                  )}
                 >
                   <button
                     type="button"
@@ -93,18 +101,24 @@ export function TableComponent({ columns, rows }: TableComponentProps) {
                 key={i}
                 className="border-b last:border-b-0 hover:bg-muted/40 transition-colors"
               >
-                {row.map((cell, j) => (
-                  <td
-                    key={j}
-                    className={`px-3 py-2 text-sm whitespace-nowrap ${
-                      isNumeric(cell) && cell !== ''
-                        ? 'text-right font-mono tabular-nums text-foreground'
-                        : 'text-foreground'
-                    }`}
-                  >
-                    {fmtCell(cell)}
-                  </td>
-                ))}
+                {row.map((cell, j) =>
+                  raw ? (
+                    <td key={j} className="px-3 py-2 text-muted-foreground whitespace-nowrap">
+                      {cell === null ? <span className="italic opacity-50">null</span> : String(cell)}
+                    </td>
+                  ) : (
+                    <td
+                      key={j}
+                      className={`px-3 py-2 text-sm whitespace-nowrap ${
+                        isNumeric(cell) && cell !== ''
+                          ? 'text-right font-mono tabular-nums text-foreground'
+                          : 'text-foreground'
+                      }`}
+                    >
+                      {fmtCell(cell)}
+                    </td>
+                  )
+                )}
               </tr>
             ))}
           </tbody>
