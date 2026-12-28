@@ -899,6 +899,8 @@ def test_response_without_a_query_that_mentions_a_write_is_refused(dialect, raw)
     "I cannot select customers and split them into segments from this data.",
     "I cannot run truncate operations on this data.",
     "I cannot run TRUNCATE operations on this data.",
+    "I cannot run TRUNCATE products, but I can list them.",
+    "I can't run TRUNCATE directly, but I can preview the rows.",
     "I will not execute TRUNCATE on this data.",
     "I cannot run TRUNCATE operations, as this connection is read-only.",
     "I cannot run TRUNCATE operations to remove rows.",
@@ -930,6 +932,7 @@ def test_response_without_a_query_or_a_write_can_be_repaired(engine, raw):
     # # is an operator in PostgreSQL, and only MySQL needs a space after --.
     ("postgresql", "Here is the query: SELECT id # 1 INTO backup FROM products"),
     ("postgresql", "Here is the query: SELECT id --customers' ids\nINTO backup FROM products WHERE s = 'a'"),
+    ("postgresql", "Here is the query: SELECT id --customers' ids\rINTO backup FROM products WHERE s = 'a'"),
     ("sqlite", "Here is the query: SELECT id --customers' ids\nINTO backup FROM products WHERE s = 'a'"),
     ("mysql", "Here is the query: SELECT id # customers' ids\nINTO backup FROM products WHERE s = 'a'"),
     ("postgresql", "Here is the query: SELECT $$customers' ids$$ AS n INTO backup FROM products WHERE s = 'a'"),
@@ -945,6 +948,8 @@ def test_select_into_around_dialect_syntax_is_refused(dialect, raw):
     ("mysql", "Here is the query: SELECT name # moved into stock from supplier\nFROM products"),
     ("postgresql", "Here is the query: SELECT name --moved into stock from supplier\nFROM products"),
     ("postgresql", "Here is the query: SELECT id # 1, $$moved into stock from supplier$$ FROM products"),
+    ("postgresql", "Here is the query: SELECT id # p.into stock FROM products p"),
+    ("postgresql", "Here is the query: SELECT $tag$' $TAG$ into stock from supplier '$tag$ FROM products"),
     ("postgresql", "Here is the query: select $note$it's $$ moved into stock from supplier$note$ from products"),
 ])
 def test_into_inside_dialect_syntax_can_be_repaired(dialect, raw):
