@@ -8,7 +8,7 @@ import logoUrl from '../../statics/logo.png'
 import { SyntaxHighlighter } from './SyntaxHighlighter'
 import { DynamicChart } from './charts/DynamicChart'
 import { TableComponent } from './charts/TableComponent'
-import type { AgentResponse, ChatMessage, LLMInfo, QueryResult } from '@/hooks/useDatagentra'
+import type { AgentResponse, ChatMessage, LLMInfo, QueryPlan, QueryResult } from '@/hooks/useDatagentra'
 import { buildConversationMarkdown } from '@/lib/conversationExport'
 import { cn } from '@/lib/utils'
 
@@ -72,6 +72,14 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
+// The limit of a result that may have been cut off: the SQL ends in LIMIT n and returned n rows.
+// Rankings ask for a top N, and LIMIT 1 is what the planner uses for single-value totals.
+function truncatedAt(sql = '', rowCount = 0, intent?: QueryPlan['intent']) {
+  if (intent === 'ranking' || intent === 'comparison') return null
+  const limit = Number(/\bLIMIT\s+(\d+)\s*;?\s*$/i.exec(sql)?.[1])
+  return limit > 1 && rowCount === limit ? limit : null
+}
+
 interface QueryResultBlockProps {
   sql?: string
   columns?: string[]
@@ -79,6 +87,7 @@ interface QueryResultBlockProps {
   chart_type?: AgentResponse['chart_type']
   chart_config?: AgentResponse['chart_config']
   chart_title?: string | null
+  intent?: QueryPlan['intent']
   isMultiQuery?: boolean
   isStreaming?: boolean
   csvFilename?: string
@@ -91,6 +100,7 @@ function QueryResultBlock({
   chart_type,
   chart_config,
   chart_title,
+  intent,
   isMultiQuery,
   isStreaming,
   csvFilename,
@@ -130,6 +140,7 @@ function QueryResultBlock({
   }
 
   const hasRows = Boolean(rows && rows.length > 0)
+  const truncatedLimit = truncatedAt(sql, rows?.length, intent)
   const showChart = isMultiQuery
     ? hasRows && Boolean(chart_type) && chart_type !== 'table' && Boolean(chart_config || chart_type === 'metric')
     : hasRows && Boolean(chart_type) && Boolean(chart_config)
@@ -214,6 +225,12 @@ function QueryResultBlock({
           {showTable && <TableComponent columns={columns} rows={rows} raw />}
         </div>
       )}
+
+      {truncatedLimit && (
+        <p className="text-[11px] text-muted-foreground">
+          Showing the first {truncatedLimit} rows — there may be more. Ask for all rows to see the full result.
+        </p>
+      )}
     </>
   )
 }
@@ -221,10 +238,12 @@ function QueryResultBlock({
 function MultiQueryItem({
   query,
   index,
+  intent,
   isStreaming,
 }: {
   query: QueryResult
   index: number
+  intent?: QueryPlan['intent']
   isStreaming?: boolean
 }) {
   const queryNumber = index + 1
@@ -285,6 +304,7 @@ function MultiQueryItem({
           chart_type={query.chart_type}
           chart_config={query.chart_config}
           chart_title={query.chart_title}
+          intent={intent}
           isMultiQuery
           isStreaming={isStreaming}
           csvFilename={`datagentra_query_${queryNumber}`}
@@ -376,6 +396,7 @@ function AgentMessage({ message }: { message: ChatMessage }) {
                 key={query.query_index ?? index}
                 query={query}
                 index={query.query_index ?? index}
+                intent={r!.plan?.intent}
                 isStreaming={message.isStreaming}
               />
             ))}
@@ -389,6 +410,7 @@ function AgentMessage({ message }: { message: ChatMessage }) {
               chart_type={r.chart_type}
               chart_config={r.chart_config}
               chart_title={r.chart_title}
+              intent={r.plan?.intent}
             />
           )
         )}

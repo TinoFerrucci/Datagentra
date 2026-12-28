@@ -6,6 +6,7 @@ import {
   consumeAskStream,
   type AgentResponse,
   type ChatMessage,
+  type QueryPlan,
   type QueryResult,
 } from '@/hooks/useDatagentra'
 
@@ -620,4 +621,127 @@ it('keeps the abbreviated format in a table used as a chart', () => {
 
   expect(html).toContain('>12.3K</td>')
   expect(html).toContain('>—</td>')
+})
+
+const TRUNCATION_NOTICE = 'there may be more. Ask for all rows to see the full result.'
+
+const numberedRows = (count: number) => Array.from({ length: count }, (_, i) => [i + 1])
+
+function renderResult(sql: string, rowCount: number, intent?: QueryPlan['intent']) {
+  return renderChat([
+    {
+      id: 'limited',
+      type: 'agent',
+      content: 'Customers from Spain.',
+      response: {
+        ...baseSingleResponse,
+        sql,
+        columns: ['id'],
+        rows: numberedRows(rowCount),
+        chart_type: null,
+        chart_config: null,
+        plan: intent ? plan(intent) : undefined,
+      },
+      timestamp: new Date(0),
+    },
+  ])
+}
+
+const plan = (intent: QueryPlan['intent']): QueryPlan => ({
+  intent,
+  row_limit: 10,
+  needs_chart: false,
+  chart_hint: null,
+  user_wants_extensive: false,
+  reasoning: '',
+})
+
+it.each([
+  'SELECT id FROM customers LIMIT 10',
+  'SELECT id FROM customers LIMIT 10;',
+  'select id from customers\nlimit 10 ;\n',
+])('warns that there may be more rows when %j returns exactly the limit', (sql) => {
+  expect(renderResult(sql, 10, 'listing')).toContain(`Showing the first 10 rows — ${TRUNCATION_NOTICE}`)
+})
+
+it('warns on a saved response that has no plan', () => {
+  expect(renderResult('SELECT id FROM customers LIMIT 10', 10)).toContain(TRUNCATION_NOTICE)
+})
+
+it.each<[string, string, number, QueryPlan['intent']]>([
+  ['fewer rows than the limit', 'SELECT id FROM customers LIMIT 10', 7, 'listing'],
+  ['a ranking', 'SELECT id FROM customers LIMIT 10', 10, 'ranking'],
+  ['a comparison', 'SELECT id FROM customers LIMIT 10', 10, 'comparison'],
+  ['a limit only in a subquery', 'SELECT id FROM (SELECT id FROM customers LIMIT 10) AS c', 10, 'listing'],
+  ['no limit', 'SELECT id FROM customers', 10, 'listing'],
+  ['a single value', 'SELECT COUNT(*) FROM customers LIMIT 1', 1, 'metric'],
+])('does not warn for %s', (_case, sql, rowCount, intent) => {
+  expect(renderResult(sql, rowCount, intent)).not.toContain(TRUNCATION_NOTICE)
+})
+
+it('warns only in the trimmed block while streaming several queries and after done', async () => {
+  let message: ChatMessage = {
+    id: 'stream-limited',
+    type: 'agent',
+    content: '',
+    isStreaming: true,
+    timestamp: new Date(0),
+  }
+  const snapshots: string[] = []
+  const query = (title: string, sql: string, rowCount: number): QueryResult => ({
+    title,
+    sql,
+    columns: ['id'],
+    rows: numberedRows(rowCount),
+    chart_type: null,
+    chart_config: null,
+    chart_title: null,
+    status: 'ok',
+    error: null,
+  })
+  const queries = [
+    query('Customers', 'SELECT id FROM customers LIMIT 10', 10),
+    query('Orders', 'SELECT id FROM orders LIMIT 10', 7),
+  ]
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'plan', plan: plan('listing') },
+      ...queries.flatMap(({ sql, columns, rows }, query_index) => [
+        { event: 'sql', query_index, sql },
+        { event: 'data', query_index, columns, rows },
+      ]),
+      { event: 'done', ...baseSingleResponse, plan: plan('listing'), queries, conversation_id: 'conv' },
+    ]),
+    (patch) => {
+      message = { ...message, ...patch }
+      snapshots.push(renderChat([message]))
+    },
+  )
+
+  for (const html of snapshots.slice(-2)) {
+    const [customers, orders] = html.split('Query 2</span>')
+    expect(customers).toContain(TRUNCATION_NOTICE)
+    expect(orders).not.toContain(TRUNCATION_NOTICE)
+  }
+})
+
+it.each<[QueryPlan['intent'], boolean]>([
+  ['listing', true],
+  ['ranking', false],
+])('uses the streamed %s plan to decide the notice of a single query', async (intent, warns) => {
+  let message: ChatMessage = { id: 'stream-plan', type: 'agent', content: '', timestamp: new Date(0) }
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'plan', plan: plan(intent) },
+      { event: 'sql', sql: 'SELECT id FROM customers LIMIT 10' },
+      { event: 'data', columns: ['id'], rows: numberedRows(10) },
+    ]),
+    (patch) => {
+      message = { ...message, ...patch }
+    },
+  )
+
+  expect(renderChat([message]).includes(TRUNCATION_NOTICE)).toBe(warns)
 })
