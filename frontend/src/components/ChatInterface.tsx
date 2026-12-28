@@ -8,6 +8,7 @@ import logoUrl from '../../statics/logo.png'
 import { SyntaxHighlighter } from './SyntaxHighlighter'
 import { DynamicChart } from './charts/DynamicChart'
 import type { AgentResponse, ChatMessage, LLMInfo, QueryResult } from '@/hooks/useDatagentra'
+import { buildConversationMarkdown } from '@/lib/conversationExport'
 import { cn } from '@/lib/utils'
 
 interface ChatInterfaceProps {
@@ -41,64 +42,7 @@ function exportCsv(columns: string[], rows: (string | number | null)[][], filena
 }
 
 function exportConversationMd(messages: ChatMessage[], title: string) {
-  const lines: string[] = []
-  lines.push(`# ${title}`)
-  lines.push(`_Exported on ${new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}_`)
-  lines.push('')
-
-  let questionNum = 0
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]
-    if (msg.type === 'user') {
-      questionNum++
-      lines.push(`## Question ${questionNum}`)
-      lines.push('')
-      lines.push(`**${msg.content}**`)
-      lines.push('')
-    } else if (msg.type === 'agent' && msg.response) {
-      const r = msg.response
-      if (r.sql) {
-        lines.push('```sql')
-        lines.push(r.sql)
-        lines.push('```')
-        lines.push('')
-      }
-      if (msg.content) {
-        lines.push(msg.content)
-        lines.push('')
-      }
-      if (r.columns && r.rows && r.rows.length > 0) {
-        const MAX_ROWS = 10
-        lines.push('| ' + r.columns.join(' | ') + ' |')
-        lines.push('| ' + r.columns.map(() => '---').join(' | ') + ' |')
-        r.rows.slice(0, MAX_ROWS).forEach((row) => {
-          lines.push('| ' + row.map((c) => (c === null ? '' : String(c).replace(/\|/g, '\\|'))).join(' | ') + ' |')
-        })
-        if (r.rows.length > MAX_ROWS) {
-          lines.push('')
-          lines.push(`_... and ${r.rows.length - MAX_ROWS} more rows_`)
-        }
-        lines.push('')
-      }
-      lines.push('---')
-      lines.push('')
-    } else if (msg.type === 'error') {
-      lines.push(`> **Error:** ${msg.content}`)
-      lines.push('')
-      if (msg.dbError) {
-        lines.push('> **Database error:**')
-        for (const line of msg.dbError.split(/\r?\n/)) {
-          lines.push(`> ${line}`)
-        }
-        lines.push('')
-      }
-      if (msg.failedSql) {
-        lines.push('**Failed SQL**', '', '```sql', msg.failedSql, '```', '')
-      }
-    }
-  }
-
-  const md = lines.join('\n')
+  const md = buildConversationMarkdown(messages, title)
   const blob = new Blob([md], { type: 'text/markdown;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
