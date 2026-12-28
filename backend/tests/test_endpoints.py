@@ -483,6 +483,7 @@ def test_only_the_extracted_query_is_executed(client, monkeypatch, test_engine, 
     "Select all products; SELECT * FROM products",
     "I am not set up to answer that.",
     "I cannot select and split customers into segments from this data.",
+    "I cannot run TRUNCATE operations on this data.",
     "Here is the query: SELECT REPLACE(name, 'a', 'b') FROM products",
     "Please update your question to specify a date.",
 ])

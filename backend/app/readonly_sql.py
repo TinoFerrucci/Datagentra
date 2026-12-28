@@ -166,8 +166,8 @@ _WRITE = rf"""\b(?:
     |merge\s+(?:into\b|{_NAME}(?:\s+(?:as\s+)?\w+)?\s+using\b)
     |truncate\s+(?:(?:table|only)\b|{_NAME}(?:\s*,\s*{_NAME})*\s+(?:cascade|restart|continue)\b
         |{_NAME}(?:\s*,\s*{_NAME})+\s*(?:$|[.;](?!\w)))
-    # Told to run it, with the keyword written as SQL, whatever follows the table.
-    |(?:run|execute):?\s+(?-i:TRUNCATE)\s+{_NAME}
+    # Told to run it, with the keyword written as SQL. "run TRUNCATE operations on..." is a sentence.
+    |(?:run|execute):?\s+(?-i:TRUNCATE)\s+{_NAME}(?:[^\S\n]*(?:$|[\n,!)]|[.;](?!\w))|\s+(?:to|first|before|then)\b)
     |(?:grant|revoke)\s+(?:(?:select|insert|update|delete|all|usage|execute|create|connect)\b[\w\s,()]*?\b(?:on|to|from)\b
         |{_NAME}\s+(?:to|from)\s+{_NAME})
     |(?:grant|revoke)\s+[\w\s,()]*?\bon\s+(?:\*|{_NAME})\.\*
@@ -181,8 +181,11 @@ _WRITE = rf"""\b(?:
     |do\s+(?:\$|language\b)
     |set\s+(?!(?:up|out)\s+to\b)(?:role\b|(?:(?:session|global|local)\s+)?@{{0,2}}[\w.]+\s*(?:=|to\b))
     |comment\s+on\s+(?:table|column|view|database|schema|index|function)\b
-    # "select and split customers into segments from..." is a sentence.
-    |select\b(?:(?!\b(?:and|or)\s+[a-z]+\s+[a-z]+\b)[^;])*?\binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
+    # "select and split customers into segments from..." is a sentence. AND and OR also join columns, as in
+    # "a AND b IS NULL" or "a OR NOT b", and a quoted value is skipped whole, whatever it says.
+    |select\b(?>(?<=\w)['’](?=(?:s|t|re|ve|ll)\b)|'[^']*'|"[^"]*"
+        |(?!\b(?:and|or)\s+(?!not\b)[a-z]+\s+(?!(?:is|in|as|not|like|ilike|between|glob|regexp|then|end|into)\b)[a-z]+\b)
+        [^;])*?\binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
     |select\b[^;]*?\bfrom\b[^;]*?\bfor\s+(?:no\s+key\s+)?update\b
     # A verb and a single name that end a sentence.
     |(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename|replace|revoke
