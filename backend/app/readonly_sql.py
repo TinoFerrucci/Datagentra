@@ -152,6 +152,12 @@ def _identifier_at_marker(sql: str, i: int) -> bool:
 _THINKING = re.compile(r"<think>.*?</think>", re.I | re.S)
 _LEADING_DRAFT = re.compile(r"\s*(?:(?:--[ \t]*)?<think>.*?</think>\s*)*", re.I | re.S)
 _NAME = r"""(?:[\w$]+|"[^"\n]*"|`[^`\n]*`|\[[^\]\n]*\])(?:\.(?:[\w$]+|"[^"\n]*"|`[^`\n]*`))*"""
+# One character of a SELECT ... INTO. "select and split customers into..." is a sentence, unless SELECT is written as
+# SQL. AND and OR also join columns, as in "a AND b IS NULL" or "a OR NOT b".
+_INTO_CHAR = (
+    r"(?(sql_select)|(?!\b(?:and|or)\s+(?!not\b)[a-z]+\s+"
+    r"(?!(?:is|in|as|not|like|ilike|between|glob|regexp|then|else|end|into)\b)[a-z]+\b))[^;]"
+)
 # The shape of a statement that is not a read, not just its verb, which prose also uses.
 _WRITE = rf"""\b(?:
     (?:create|drop|alter|rename|reindex)\s+(?:(?:or\s+replace|temp|temporary|unique|materialized|virtual|unlogged|global
@@ -166,8 +172,10 @@ _WRITE = rf"""\b(?:
     |merge\s+(?:into\b|{_NAME}(?:\s+(?:as\s+)?\w+)?\s+using\b)
     |truncate\s+(?:(?:table|only)\b|{_NAME}(?:\s*,\s*{_NAME})*\s+(?:cascade|restart|continue)\b
         |{_NAME}(?:\s*,\s*{_NAME})+\s*(?:$|[.;](?!\w)))
-    # Told to run it, with the keyword written as SQL. "run TRUNCATE operations on..." is a sentence.
-    |(?:run|execute):?\s+(?-i:TRUNCATE)\s+{_NAME}(?:[^\S\n]*(?:$|[\n,!)]|[.;](?!\w))|\s+(?:to|first|before|then)\b)
+    # Told to run it, with the keyword written as SQL. "run TRUNCATE operations to..." is a sentence.
+    |(?:run|execute):?\s+(?-i:TRUNCATE)\s+
+        (?!(?:operations?|statements?|commands?|queries|on|or|and|for|in|against|because|since|as|without|here)
+            (?![\w$]|\.\w)){_NAME}
     |(?:grant|revoke)\s+(?:(?:select|insert|update|delete|all|usage|execute|create|connect)\b[\w\s,()]*?\b(?:on|to|from)\b
         |{_NAME}\s+(?:to|from)\s+{_NAME})
     |(?:grant|revoke)\s+[\w\s,()]*?\bon\s+(?:\*|{_NAME})\.\*
@@ -181,11 +189,11 @@ _WRITE = rf"""\b(?:
     |do\s+(?:\$|language\b)
     |set\s+(?!(?:up|out)\s+to\b)(?:role\b|(?:(?:session|global|local)\s+)?@{{0,2}}[\w.]+\s*(?:=|to\b))
     |comment\s+on\s+(?:table|column|view|database|schema|index|function)\b
-    # "select and split customers into segments from..." is a sentence. AND and OR also join columns, as in
-    # "a AND b IS NULL" or "a OR NOT b", and a quoted value is skipped whole, whatever it says.
-    |select\b(?>(?<=\w)['’](?=(?:s|t|re|ve|ll)\b)|'[^']*'|"[^"]*"
-        |(?!\b(?:and|or)\s+(?!not\b)[a-z]+\s+(?!(?:is|in|as|not|like|ilike|between|glob|regexp|then|end|into)\b)[a-z]+\b)
-        [^;])*?\binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
+    # Quoted values are skipped whole, whatever they say. Escapes and stray apostrophes can pair the quotes wrongly
+    # and hide INTO, so the text is also read without skipping them.
+    |(?:(?-i:(?P<sql_select>SELECT))|select)\b
+        (?:(?>(?<=\w)['’](?=(?:s|t|re|ve|ll)\b)|'[^']*'|"[^"]*"|{_INTO_CHAR})*?|(?:{_INTO_CHAR})*?)
+        \binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
     |select\b[^;]*?\bfrom\b[^;]*?\bfor\s+(?:no\s+key\s+)?update\b
     # A verb and a single name that end a sentence.
     |(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename|replace|revoke
