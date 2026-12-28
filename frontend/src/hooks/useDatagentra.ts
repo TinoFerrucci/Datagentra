@@ -15,6 +15,8 @@ const DEFAULT_SUGGESTIONS = [
 // Types
 // ---------------------------------------------------------------------------
 
+export type ChartType = 'bar' | 'line' | 'area' | 'pie' | 'metric' | 'scatter' | 'table'
+
 export interface ChartConfig {
   x_key: string
   y_keys: string[]
@@ -24,9 +26,21 @@ export interface QueryPlan {
   intent: 'ranking' | 'distribution' | 'trend' | 'metric' | 'listing' | 'comparison' | 'exploration'
   row_limit: number | null
   needs_chart: boolean
-  chart_hint: 'bar' | 'line' | 'area' | 'pie' | 'metric' | 'scatter' | 'table' | null
+  chart_hint: ChartType | null
   user_wants_extensive: boolean
   reasoning: string
+}
+
+export interface QueryResult {
+  title: string
+  sql: string
+  columns: string[]
+  rows: (string | number | null)[][]
+  chart_type: ChartType | null
+  chart_config: ChartConfig | null
+  chart_title: string | null
+  status: 'ok' | 'error'
+  error: string | null
 }
 
 export interface AgentResponse {
@@ -35,10 +49,11 @@ export interface AgentResponse {
   columns: string[]
   rows: (string | number | null)[][]
   summary: string
-  chart_type: 'bar' | 'line' | 'area' | 'pie' | 'metric' | 'scatter' | 'table'
-  chart_config: ChartConfig
-  chart_title: string
+  chart_type: ChartType | null
+  chart_config: ChartConfig | null
+  chart_title: string | null
   plan?: QueryPlan
+  queries?: QueryResult[]
   source: string
   llm_provider: string
   llm_model: string
@@ -122,32 +137,255 @@ export interface OllamaModel {
 
 // Event shape of the /api/ask/stream NDJSON protocol. Each event carries only
 // the fields its `event` discriminator needs.
-type StreamEvent = {
-  event: 'plan' | 'sql' | 'data' | 'summary_chunk' | 'chart' | 'done'
-  plan: QueryPlan
-  sql: string
-  columns: string[]
-  rows: (string | number | null)[][]
-  chunk: string
-  chart_type: AgentResponse['chart_type']
-  chart_config: ChartConfig
-  chart_title: string
-  question: string
-  summary: string
-  source: string
-  llm_provider: string
-  llm_model: string
-  conversation_id: string
-} | {
-  event: 'error'
-  detail: string
-  db_error?: string
-  sql?: string
-}
+export type StreamEvent =
+  | {
+      event: 'plan'
+      plan: QueryPlan
+    }
+  | {
+      event: 'sql'
+      sql: string
+      query_index?: number
+      query_title?: string
+    }
+  | {
+      event: 'data'
+      columns: string[]
+      rows: (string | number | null)[][]
+      query_index?: number
+      query_title?: string
+    }
+  | {
+      event: 'summary_chunk'
+      chunk: string
+    }
+  | {
+      event: 'chart'
+      chart_type: ChartType | null
+      chart_config: ChartConfig | null
+      chart_title: string | null
+      query_index?: number
+      query_title?: string
+    }
+  | {
+      event: 'query_error'
+      query_index: number
+      query_title?: string
+      db_error: string
+      sql: string
+    }
+  | {
+      event: 'done'
+      question: string
+      sql: string
+      columns: string[]
+      rows: (string | number | null)[][]
+      summary: string
+      chart_type: ChartType | null
+      chart_config: ChartConfig | null
+      chart_title: string | null
+      plan?: QueryPlan
+      queries?: QueryResult[]
+      source: string
+      llm_provider: string
+      llm_model: string
+      conversation_id: string
+    }
+  | {
+      event: 'error'
+      detail: string
+      db_error?: string
+      sql?: string
+    }
 
 class AskStreamError extends Error {
   constructor(detail: string, readonly dbError?: string, readonly failedSql?: string) {
     super(detail)
+  }
+}
+
+export type StreamMessagePatch = Partial<
+  Pick<ChatMessage, 'content' | 'isStreaming' | 'streamingStep' | 'response'>
+>
+
+export async function consumeAskStream(
+  stream: ReadableStream<Uint8Array>,
+  onUpdate: (patch: StreamMessagePatch, doneConversationId?: string) => void,
+  meta?: { question: string; t0: number },
+): Promise<void> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let summary = ''
+  let partialResponse: Partial<AgentResponse> = {}
+  const streamQueries = new Map<number, QueryResult>()
+
+  const getOrCreateQuery = (idx: number): QueryResult =>
+    streamQueries.get(idx) ?? {
+      title: '',
+      sql: '',
+      columns: [],
+      rows: [],
+      chart_type: null,
+      chart_config: null,
+      chart_title: null,
+      status: 'ok',
+      error: null,
+    }
+
+  const getOrderedQueries = (): QueryResult[] =>
+    Array.from(streamQueries.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, q]) => q)
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    const chunk = parseNdjsonChunk<StreamEvent>(buffer + decoder.decode(value, { stream: true }))
+    buffer = chunk.remainder
+
+    for (const event of chunk.events) {
+      if (event.event === 'plan') {
+        logger.debug('Stream: plan received', { plan: event.plan })
+        partialResponse = { ...partialResponse, plan: event.plan }
+        onUpdate({ streamingStep: 'Generating SQL...', response: partialResponse as AgentResponse })
+      } else if (event.event === 'sql') {
+        logger.debug('Stream: sql received', { sql: event.sql?.slice(0, 120), queryIndex: event.query_index })
+        if (typeof event.query_index === 'number') {
+          const prev = getOrCreateQuery(event.query_index)
+          const title = event.query_title || prev.title
+          streamQueries.set(event.query_index, {
+            title,
+            sql: event.sql,
+            columns: [],
+            rows: [],
+            chart_type: null,
+            chart_config: null,
+            chart_title: null,
+            status: 'ok',
+            error: null,
+          })
+          partialResponse = { ...partialResponse, queries: getOrderedQueries() }
+          const stepLabel = title
+            ? `Running query ${event.query_index + 1}: ${title}...`
+            : `Running query ${event.query_index + 1}...`
+          onUpdate({ streamingStep: stepLabel, response: partialResponse as AgentResponse })
+        } else {
+          partialResponse = { ...partialResponse, sql: event.sql }
+          onUpdate({ streamingStep: 'Running query...', response: partialResponse as AgentResponse })
+        }
+      } else if (event.event === 'data') {
+        logger.debug('Stream: data received', { rows: event.rows?.length, cols: event.columns, queryIndex: event.query_index })
+        if (typeof event.query_index === 'number') {
+          const prev = getOrCreateQuery(event.query_index)
+          const title = event.query_title || prev.title
+          streamQueries.set(event.query_index, {
+            ...prev,
+            title,
+            columns: event.columns,
+            rows: event.rows,
+            status: 'ok',
+            error: null,
+          })
+          partialResponse = { ...partialResponse, queries: getOrderedQueries() }
+          onUpdate({
+            streamingStep: `Query ${event.query_index + 1}: analysing ${event.rows.length} rows...`,
+            response: partialResponse as AgentResponse,
+          })
+        } else {
+          partialResponse = { ...partialResponse, columns: event.columns, rows: event.rows }
+          onUpdate({
+            streamingStep: `Analysing ${event.rows.length} rows...`,
+            response: partialResponse as AgentResponse,
+          })
+        }
+      } else if (event.event === 'query_error') {
+        logger.warn('Stream: query_error received', { queryIndex: event.query_index, error: event.db_error })
+        const prev = getOrCreateQuery(event.query_index)
+        const title = event.query_title || prev.title
+        streamQueries.set(event.query_index, {
+          title,
+          sql: event.sql || prev.sql,
+          columns: [],
+          rows: [],
+          chart_type: null,
+          chart_config: null,
+          chart_title: null,
+          status: 'error',
+          error: event.db_error,
+        })
+        partialResponse = { ...partialResponse, queries: getOrderedQueries() }
+        onUpdate({
+          streamingStep: `Query ${event.query_index + 1} failed, continuing...`,
+          response: partialResponse as AgentResponse,
+        })
+      } else if (event.event === 'summary_chunk') {
+        summary += event.chunk
+        onUpdate({ content: summary, streamingStep: 'Writing analysis...' })
+      } else if (event.event === 'chart') {
+        logger.debug('Stream: chart received', { type: event.chart_type, title: event.chart_title, queryIndex: event.query_index })
+        if (typeof event.query_index === 'number') {
+          const prev = getOrCreateQuery(event.query_index)
+          const title = event.query_title || prev.title
+          streamQueries.set(event.query_index, {
+            ...prev,
+            title,
+            chart_type: event.chart_type,
+            chart_config: event.chart_config,
+            chart_title: event.chart_title,
+          })
+          partialResponse = { ...partialResponse, queries: getOrderedQueries() }
+          onUpdate({ response: partialResponse as AgentResponse })
+        } else {
+          partialResponse = {
+            ...partialResponse,
+            chart_type: event.chart_type,
+            chart_config: event.chart_config,
+            chart_title: event.chart_title,
+          }
+          onUpdate({ response: partialResponse as AgentResponse })
+        }
+      } else if (event.event === 'done') {
+        if (meta) {
+          const elapsed = ((performance.now() - meta.t0) / 1000).toFixed(2)
+          logger.info('Ask done', {
+            question: meta.question,
+            durationSec: elapsed,
+            rows: event.rows?.length,
+            chartType: event.chart_type,
+            provider: event.llm_provider,
+            model: event.llm_model,
+            convId: event.conversation_id,
+          })
+        }
+        const finalResponse: AgentResponse = {
+          question: event.question,
+          sql: event.sql,
+          columns: event.columns,
+          rows: event.rows,
+          summary: event.summary,
+          chart_type: event.chart_type,
+          chart_config: event.chart_config,
+          chart_title: event.chart_title,
+          plan: event.plan,
+          ...(event.queries && event.queries.length > 0 ? { queries: event.queries } : {}),
+          source: event.source,
+          llm_provider: event.llm_provider,
+          llm_model: event.llm_model,
+        }
+        onUpdate(
+          {
+            isStreaming: false,
+            streamingStep: undefined,
+            content: event.summary,
+            response: finalResponse,
+          },
+          event.conversation_id,
+        )
+      } else if (event.event === 'error') {
+        throw new AskStreamError(event.detail, event.db_error, event.sql)
+      }
+    }
   }
 }
 
@@ -397,89 +635,17 @@ export function useDatagentra() {
         timestamp: new Date(),
       }])
 
-      const reader = res.body!.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      let summary = ''
-      let partialResponse: Partial<AgentResponse> = {}
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const chunk = parseNdjsonChunk<StreamEvent>(buffer + decoder.decode(value, { stream: true }))
-        buffer = chunk.remainder
-
-        for (const event of chunk.events) {
-          if (event.event === 'plan') {
-            logger.debug('Stream: plan received', { plan: event.plan })
-            partialResponse = { ...partialResponse, plan: event.plan }
-            setMessages((prev) => prev.map((m) => m.id === agentId
-              ? { ...m, streamingStep: 'Generating SQL...', response: partialResponse as AgentResponse }
-              : m))
-          } else if (event.event === 'sql') {
-            logger.debug('Stream: sql received', { sql: event.sql?.slice(0, 120) })
-            partialResponse = { ...partialResponse, sql: event.sql }
-            setMessages((prev) => prev.map((m) => m.id === agentId
-              ? { ...m, streamingStep: 'Running query...', response: partialResponse as AgentResponse }
-              : m))
-          } else if (event.event === 'data') {
-            logger.debug('Stream: data received', { rows: event.rows?.length, cols: event.columns })
-            partialResponse = { ...partialResponse, columns: event.columns, rows: event.rows }
-            setMessages((prev) => prev.map((m) => m.id === agentId
-              ? { ...m, streamingStep: `Analysing ${event.rows.length} rows...`, response: partialResponse as AgentResponse }
-              : m))
-          } else if (event.event === 'summary_chunk') {
-            summary += event.chunk
-            setMessages((prev) => prev.map((m) => m.id === agentId
-              ? { ...m, content: summary, streamingStep: 'Writing analysis...' }
-              : m))
-          } else if (event.event === 'chart') {
-            logger.debug('Stream: chart received', { type: event.chart_type, title: event.chart_title })
-            partialResponse = {
-              ...partialResponse,
-              chart_type: event.chart_type,
-              chart_config: event.chart_config,
-              chart_title: event.chart_title,
-            }
-            setMessages((prev) => prev.map((m) => m.id === agentId
-              ? { ...m, response: partialResponse as AgentResponse }
-              : m))
-          } else if (event.event === 'done') {
-            const elapsed = ((performance.now() - t0) / 1000).toFixed(2)
-            logger.info('Ask done', {
-              question,
-              durationSec: elapsed,
-              rows: event.rows?.length,
-              chartType: event.chart_type,
-              provider: event.llm_provider,
-              model: event.llm_model,
-              convId: event.conversation_id,
-            })
-            const finalResponse: AgentResponse = {
-              question: event.question,
-              sql: event.sql,
-              columns: event.columns,
-              rows: event.rows,
-              summary: event.summary,
-              chart_type: event.chart_type,
-              chart_config: event.chart_config,
-              chart_title: event.chart_title,
-              plan: event.plan,
-              source: event.source,
-              llm_provider: event.llm_provider,
-              llm_model: event.llm_model,
-            }
-            setMessages((prev) => prev.map((m) => m.id === agentId
-              ? { ...m, isStreaming: false, streamingStep: undefined, content: event.summary, response: finalResponse }
-              : m))
-            const convId: string = event.conversation_id
+      await consumeAskStream(
+        res.body!,
+        (patch, convId) => {
+          setMessages((prev) => prev.map((m) => (m.id === agentId ? { ...m, ...patch } : m)))
+          if (convId !== undefined) {
             if (convId !== activeConversationId) setActiveConversationId(convId)
             fetchConversations()
-          } else if (event.event === 'error') {
-            throw new AskStreamError(event.detail, event.db_error, event.sql)
           }
-        }
-      }
+        },
+        { question, t0 },
+      )
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Something went wrong'
       const errorDetails = err instanceof AskStreamError

@@ -1,14 +1,52 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it, vi } from 'vitest'
 import { ChatInterface } from '@/components/ChatInterface'
-import type { AgentResponse, ChatMessage } from '@/hooks/useDatagentra'
+import {
+  consumeAskStream,
+  type AgentResponse,
+  type ChatMessage,
+  type QueryResult,
+} from '@/hooks/useDatagentra'
 
-vi.mock('@/components/charts/DynamicChart', () => ({ DynamicChart: () => null }))
+vi.mock('@/lib/logger', () => ({
+  logger: {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  },
+}))
+vi.mock('@/components/charts/DynamicChart', () => ({
+  DynamicChart: ({
+    response,
+  }: {
+    response: { chart_type: string | null; chart_title: string | null; rows: unknown[][] }
+  }) => (
+    <div data-testid="dynamic-chart" data-chart-type={response.chart_type ?? ''}>
+      {response.chart_title} ({response.rows.length})
+    </div>
+  ),
+}))
 vi.mock('@/components/SyntaxHighlighter', () => ({
   SyntaxHighlighter: ({ code, language }: { code: string; language: string }) => (
     <pre data-language={language}>{code}</pre>
   ),
 }))
+
+function renderChat(messages: ChatMessage[]) {
+  return renderToStaticMarkup(
+    <ChatInterface
+      messages={messages}
+      isLoading={false}
+      onAsk={() => {}}
+      onNew={() => {}}
+      llmInfo={null}
+      activeSourceName="Test"
+      suggestions={[]}
+      onFetchSuggestions={async () => {}}
+    />,
+  )
+}
 
 function renderError(error: Partial<ChatMessage>) {
   const message: ChatMessage = {
@@ -19,18 +57,36 @@ function renderError(error: Partial<ChatMessage>) {
     timestamp: new Date(0),
     ...error,
   }
-  return renderToStaticMarkup(
-    <ChatInterface
-      messages={[message]}
-      isLoading={false}
-      onAsk={() => {}}
-      onNew={() => {}}
-      llmInfo={null}
-      activeSourceName="Test"
-      suggestions={[]}
-      onFetchSuggestions={async () => {}}
-    />,
-  )
+  return renderChat([message])
+}
+
+function ndjsonStream(events: Record<string, unknown>[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder()
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const event of events) {
+        controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`))
+      }
+      controller.close()
+    },
+  })
+}
+
+const baseSingleResponse: AgentResponse = {
+  question: 'Top categories',
+  sql: 'SELECT category, revenue FROM sales',
+  columns: ['category', 'revenue'],
+  rows: [
+    ['Electronics', 1200],
+    ['Books', 450],
+  ],
+  summary: 'Electronics leads total revenue.',
+  chart_type: 'bar',
+  chart_config: { x_key: 'category', y_keys: ['revenue'] },
+  chart_title: 'Revenue by Category',
+  source: 'sqlite_default',
+  llm_provider: 'openai',
+  llm_model: 'gpt-4o-mini',
 }
 
 it('shows the driver text and the explicit failed SQL without expanding the error', () => {
@@ -53,4 +109,402 @@ it('does not expose previously streamed SQL for other errors', () => {
   expect(html).toContain('Summary failed.')
   expect(html).not.toContain('SELECT previously_streamed')
   expect(html).not.toContain('Copy SQL')
+})
+
+it('renders a single-query response without queries the same as before', () => {
+  const html = renderChat([
+    {
+      id: 'single-1',
+      type: 'agent',
+      content: baseSingleResponse.summary,
+      response: baseSingleResponse,
+      timestamp: new Date(0),
+    },
+  ])
+
+  expect(html).toContain('Electronics leads total revenue.')
+  expect(html).toContain('Revenue by Category (2)')
+  expect(html).toContain('SQL used')
+  expect(html).toContain('Raw data · 2 rows')
+  expect(html).toContain('aria-label="Export CSV"')
+  expect(html).not.toContain('Query 1')
+})
+
+it('renders two successful queries in order with one summary and each query data, skipping charts for table or null chart_type', () => {
+  const queries: QueryResult[] = [
+    {
+      title: 'Revenue by category',
+      sql: 'SELECT category, revenue FROM sales',
+      columns: ['category', 'revenue'],
+      rows: [
+        ['Electronics', 1200],
+        ['Books', 450],
+      ],
+      chart_type: 'bar',
+      chart_config: { x_key: 'category', y_keys: ['revenue'] },
+      chart_title: 'Category Revenue Chart',
+      status: 'ok',
+      error: null,
+    },
+    {
+      title: 'Recent orders listing',
+      sql: 'SELECT id, customer FROM orders LIMIT 3',
+      columns: ['id', 'customer'],
+      rows: [
+        [1, 'Alice'],
+        [2, 'Bob'],
+        [3, 'Carol'],
+      ],
+      chart_type: 'table',
+      chart_config: { x_key: 'id', y_keys: ['customer'] },
+      chart_title: 'Orders Table',
+      status: 'ok',
+      error: null,
+    },
+  ]
+
+  const html = renderChat([
+    {
+      id: 'multi-ok',
+      type: 'agent',
+      content: 'Combined overview of revenue and orders.',
+      response: {
+        ...baseSingleResponse,
+        summary: 'Combined overview of revenue and orders.',
+        queries,
+      },
+      timestamp: new Date(0),
+    },
+  ])
+
+  const summaryPos = html.indexOf('Combined overview of revenue and orders.')
+  const q1Pos = html.indexOf('Revenue by category')
+  const q2Pos = html.indexOf('Recent orders listing')
+
+  expect(summaryPos).toBeGreaterThan(-1)
+  expect(q1Pos).toBeGreaterThan(summaryPos)
+  expect(q2Pos).toBeGreaterThan(q1Pos)
+
+  expect(html).toContain('Query 1')
+  expect(html).toContain('Query 2')
+  expect(html).toContain('Category Revenue Chart (2)')
+  expect(html).toContain('Raw data · 2 rows')
+  expect(html).toContain('Raw data · 3 rows')
+  // chart_type === 'table' must not draw DynamicChart, only the table
+  expect(html).not.toContain('Orders Table (3)')
+  expect(html).toContain('Alice')
+  expect(html).toContain('Carol')
+  // Top-level fallback fields must not duplicate Query 1
+  expect(html).not.toContain('Revenue by Category (2)')
+})
+
+it('renders a failed query with its notice, database error, and SQL without hiding sibling queries', () => {
+  const queries: QueryResult[] = [
+    {
+      title: 'Broken inventory query',
+      sql: 'SELECT missing_col FROM inventory',
+      columns: [],
+      rows: [],
+      chart_type: null,
+      chart_config: null,
+      chart_title: null,
+      status: 'error',
+      error: 'no such column: missing_col',
+    },
+    {
+      title: 'Active customers',
+      sql: 'SELECT name, spend FROM customers',
+      columns: ['name', 'spend'],
+      rows: [['Acme', 900]],
+      chart_type: null,
+      chart_config: null,
+      chart_title: null,
+      status: 'ok',
+      error: null,
+    },
+  ]
+
+  const html = renderChat([
+    {
+      id: 'multi-mixed',
+      type: 'agent',
+      content: 'Inventory failed, showing active customers.',
+      response: {
+        ...baseSingleResponse,
+        sql: 'SELECT name, spend FROM customers',
+        columns: ['name', 'spend'],
+        rows: [['Acme', 900]],
+        summary: 'Inventory failed, showing active customers.',
+        queries,
+      },
+      timestamp: new Date(0),
+    },
+  ])
+
+  expect(html).toContain('Query 1')
+  expect(html).toContain('Broken inventory query')
+  expect(html).toContain('no such column: missing_col')
+  expect(html).toContain('<pre data-language="sql">SELECT missing_col FROM inventory</pre>')
+
+  expect(html).toContain('Query 2')
+  expect(html).toContain('Active customers')
+  expect(html).toContain('Raw data · 1 rows')
+  expect(html).toContain('Acme')
+  // chart_type === null must not draw DynamicChart
+  expect(html).not.toContain('data-testid="dynamic-chart"')
+})
+
+it('streams indexed queries as they arrive, indicates active query, and replaces SQL while clearing prior error on retry', async () => {
+  let message: ChatMessage = {
+    id: 'stream-1',
+    type: 'agent',
+    content: '',
+    isStreaming: true,
+    streamingStep: 'Planning query...',
+    timestamp: new Date(0),
+  }
+  const snapshots: { step?: string; html: string; sql0?: string; err0?: string | null }[] = []
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'sql', query_index: 0, query_title: 'Sales by region', sql: 'SELECT bad_region FROM sales' },
+      {
+        event: 'query_error',
+        query_index: 0,
+        query_title: 'Sales by region',
+        db_error: 'no such column: bad_region',
+        sql: 'SELECT bad_region FROM sales',
+      },
+      { event: 'sql', query_index: 0, query_title: 'Sales by region', sql: 'SELECT region, total FROM sales' },
+      {
+        event: 'data',
+        query_index: 0,
+        query_title: 'Sales by region',
+        columns: ['region', 'total'],
+        rows: [['North', 500]],
+      },
+      {
+        event: 'chart',
+        query_index: 0,
+        query_title: 'Sales by region',
+        chart_type: 'bar',
+        chart_config: { x_key: 'region', y_keys: ['total'] },
+        chart_title: 'Regional Sales',
+      },
+      { event: 'sql', query_index: 1, query_title: 'Top customer', sql: 'SELECT customer FROM orders LIMIT 1' },
+      {
+        event: 'data',
+        query_index: 1,
+        query_title: 'Top customer',
+        columns: ['customer'],
+        rows: [['Alice']],
+      },
+      { event: 'summary_chunk', chunk: 'North leads regional sales.' },
+    ]),
+    (patch) => {
+      message = { ...message, ...patch }
+      snapshots.push({
+        step: message.streamingStep,
+        html: renderChat([message]),
+        sql0: message.response?.queries?.[0]?.sql,
+        err0: message.response?.queries?.[0]?.error,
+      })
+    },
+  )
+
+  // Step 0: first SQL for query 1 arrives with query indicator
+  expect(snapshots[0].step).toMatch(/query 1/i)
+  expect(snapshots[0].html).toContain('Query 1')
+  expect(snapshots[0].html).toContain('Sales by region')
+
+  // Step 1: query_error marks query 1 as failed with error and failed SQL
+  expect(snapshots[1].err0).toBe('no such column: bad_region')
+  expect(snapshots[1].html).toContain('no such column: bad_region')
+  expect(snapshots[1].html).toContain('SELECT bad_region FROM sales')
+
+  // Step 2: second sql with same query_index replaces SQL and clears the error
+  expect(snapshots[2].sql0).toBe('SELECT region, total FROM sales')
+  expect(snapshots[2].err0).toBeNull()
+  expect(snapshots[2].html).not.toContain('no such column: bad_region')
+  expect(snapshots[2].html).not.toContain('SELECT bad_region FROM sales')
+
+  // Step 5: second query arrives while streaming and indicator moves to query 2
+  expect(snapshots[5].step).toMatch(/query 2/i)
+  expect(snapshots[5].html).toContain('Query 1')
+  expect(snapshots[5].html).toContain('Query 2')
+  expect(snapshots[5].html).toContain('Top customer')
+})
+
+it('renders multi-query blocks from done.queries when a multi-query stream finishes', async () => {
+  let message: ChatMessage = {
+    id: 'stream-multi-done',
+    type: 'agent',
+    content: '',
+    isStreaming: true,
+    streamingStep: 'Planning query...',
+    timestamp: new Date(0),
+  }
+  let finishedConversationId: string | undefined
+
+  const doneQueries: QueryResult[] = [
+    {
+      title: 'Sales by region',
+      sql: 'SELECT region, total FROM sales',
+      columns: ['region', 'total'],
+      rows: [['North', 500]],
+      chart_type: 'bar',
+      chart_config: { x_key: 'region', y_keys: ['total'] },
+      chart_title: 'Regional Sales',
+      status: 'ok',
+      error: null,
+    },
+    {
+      title: 'Top customer',
+      sql: 'SELECT customer FROM orders LIMIT 1',
+      columns: ['customer'],
+      rows: [['Alice']],
+      chart_type: null,
+      chart_config: null,
+      chart_title: null,
+      status: 'ok',
+      error: null,
+    },
+  ]
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'sql', query_index: 0, query_title: 'Sales by region', sql: 'SELECT region, total FROM sales' },
+      {
+        event: 'data',
+        query_index: 0,
+        query_title: 'Sales by region',
+        columns: ['region', 'total'],
+        rows: [['North', 500]],
+      },
+      { event: 'sql', query_index: 1, query_title: 'Draft title', sql: 'SELECT customer FROM orders LIMIT 1' },
+      {
+        event: 'data',
+        query_index: 1,
+        query_title: 'Draft title',
+        columns: ['customer'],
+        rows: [['Alice']],
+      },
+      { event: 'summary_chunk', chunk: 'North leads regional sales and Alice tops orders.' },
+      {
+        event: 'done',
+        question: 'Regional sales and top customer',
+        sql: 'SELECT region, total FROM sales',
+        columns: ['region', 'total'],
+        rows: [['North', 500]],
+        summary: 'North leads regional sales and Alice tops orders.',
+        chart_type: 'bar',
+        chart_config: { x_key: 'region', y_keys: ['total'] },
+        chart_title: 'Regional Sales',
+        queries: doneQueries,
+        source: 'sqlite_default',
+        llm_provider: 'openai',
+        llm_model: 'gpt-4o-mini',
+        conversation_id: 'conv-multi',
+      },
+    ]),
+    (patch, convId) => {
+      message = { ...message, ...patch }
+      if (convId !== undefined) finishedConversationId = convId
+    },
+  )
+
+  const finalHtml = renderChat([message])
+  expect(finishedConversationId).toBe('conv-multi')
+  expect(message.isStreaming).toBe(false)
+  expect(message.streamingStep).toBeUndefined()
+  expect(message.response?.queries).toEqual(doneQueries)
+
+  const summaryPos = finalHtml.indexOf('North leads regional sales and Alice tops orders.')
+  const q1Pos = finalHtml.indexOf('Sales by region')
+  const q2Pos = finalHtml.indexOf('Top customer')
+  expect(summaryPos).toBeGreaterThan(-1)
+  expect(q1Pos).toBeGreaterThan(summaryPos)
+  expect(q2Pos).toBeGreaterThan(q1Pos)
+  expect(finalHtml).toContain('Query 1')
+  expect(finalHtml).toContain('Regional Sales (1)')
+  expect(finalHtml).toContain('Query 2')
+  expect(finalHtml).toContain('Alice')
+  expect(finalHtml).not.toContain('Draft title')
+})
+
+it('renders as a single-query response when done arrives without queries after indexed stream events', async () => {
+  let message: ChatMessage = {
+    id: 'stream-fallback',
+    type: 'agent',
+    content: '',
+    isStreaming: true,
+    streamingStep: 'Planning query...',
+    timestamp: new Date(0),
+  }
+  const htmlSnapshots: string[] = []
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'sql', query_index: 0, query_title: 'Temporary indexed query', sql: 'SELECT 1' },
+      { event: 'data', query_index: 0, columns: ['n'], rows: [[1]] },
+      {
+        event: 'done',
+        ...baseSingleResponse,
+        conversation_id: 'conv-1',
+      },
+    ]),
+    (patch) => {
+      message = { ...message, ...patch }
+      htmlSnapshots.push(renderChat([message]))
+    },
+  )
+
+  // During streaming it showed the indexed block
+  expect(htmlSnapshots[0]).toContain('Query 1')
+  expect(htmlSnapshots[0]).toContain('Temporary indexed query')
+
+  // After done without queries, it renders as a single-query response
+  const finalHtml = htmlSnapshots[htmlSnapshots.length - 1]
+  expect(message.isStreaming).toBe(false)
+  expect(message.response?.queries).toBeUndefined()
+  expect(finalHtml).toContain('Electronics leads total revenue.')
+  expect(finalHtml).toContain('Revenue by Category (2)')
+  expect(finalHtml).not.toContain('Query 1')
+  expect(finalHtml).not.toContain('Temporary indexed query')
+})
+
+it('handles unindexed stream events the same as before', async () => {
+  let message: ChatMessage = {
+    id: 'stream-legacy',
+    type: 'agent',
+    content: '',
+    isStreaming: true,
+    streamingStep: 'Planning query...',
+    timestamp: new Date(0),
+  }
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'sql', sql: baseSingleResponse.sql },
+      { event: 'data', columns: baseSingleResponse.columns, rows: baseSingleResponse.rows },
+      {
+        event: 'chart',
+        chart_type: baseSingleResponse.chart_type,
+        chart_config: baseSingleResponse.chart_config,
+        chart_title: baseSingleResponse.chart_title,
+      },
+      { event: 'summary_chunk', chunk: baseSingleResponse.summary },
+      { event: 'done', ...baseSingleResponse, conversation_id: 'conv-legacy' },
+    ]),
+    (patch) => {
+      message = { ...message, ...patch }
+    },
+  )
+
+  const html = renderChat([message])
+  expect(message.isStreaming).toBe(false)
+  expect(message.response?.queries).toBeUndefined()
+  expect(html).toContain('Electronics leads total revenue.')
+  expect(html).toContain('Revenue by Category (2)')
+  expect(html).not.toContain('Query 1')
 })

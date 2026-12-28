@@ -7,7 +7,7 @@ import {
 import logoUrl from '../../statics/logo.png'
 import { SyntaxHighlighter } from './SyntaxHighlighter'
 import { DynamicChart } from './charts/DynamicChart'
-import type { AgentResponse, ChatMessage, LLMInfo } from '@/hooks/useDatagentra'
+import type { AgentResponse, ChatMessage, LLMInfo, QueryResult } from '@/hooks/useDatagentra'
 import { cn } from '@/lib/utils'
 
 interface ChatInterfaceProps {
@@ -127,12 +127,37 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-function AgentMessage({ message }: { message: ChatMessage }) {
+interface QueryResultBlockProps {
+  sql?: string
+  columns?: string[]
+  rows?: (string | number | null)[][]
+  chart_type?: AgentResponse['chart_type']
+  chart_config?: AgentResponse['chart_config']
+  chart_title?: string | null
+  isMultiQuery?: boolean
+  isStreaming?: boolean
+  csvFilename?: string
+}
+
+function QueryResultBlock({
+  sql,
+  columns,
+  rows,
+  chart_type,
+  chart_config,
+  chart_title,
+  isMultiQuery,
+  isStreaming,
+  csvFilename,
+}: QueryResultBlockProps) {
   const [showSql, setShowSql] = useState(false)
-  const [showTable, setShowTable] = useState(false)
+  const defaultTableOpen = Boolean(
+    isMultiQuery && (chart_type === 'table' || (!chart_type && !isStreaming)),
+  )
+  const [userShowTable, setUserShowTable] = useState<boolean | null>(null)
+  const showTable = userShowTable ?? defaultTableOpen
   const [downloadingChart, setDownloadingChart] = useState(false)
   const chartRef = useRef<HTMLDivElement>(null)
-  const r = message.response
 
   const handleDownloadChart = async () => {
     if (!chartRef.current) return
@@ -158,6 +183,199 @@ function AgentMessage({ message }: { message: ChatMessage }) {
       setDownloadingChart(false)
     }
   }
+
+  const hasRows = Boolean(rows && rows.length > 0)
+  const showChart = isMultiQuery
+    ? hasRows && Boolean(chart_type) && chart_type !== 'table' && Boolean(chart_config || chart_type === 'metric')
+    : hasRows && Boolean(chart_type) && Boolean(chart_config)
+
+  return (
+    <>
+      {/* Chart */}
+      {showChart && rows && (
+        <div className="rounded-xl border border-border bg-card overflow-hidden">
+          <div className="flex items-center justify-end px-3 pt-2">
+            <button
+              onClick={handleDownloadChart}
+              disabled={downloadingChart}
+              title="Download chart as PNG"
+              aria-label="Download chart as PNG"
+              className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
+            >
+              {downloadingChart
+                ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                : <ImageDown className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+          <div ref={chartRef} className="p-4 pt-1 bg-card">
+            <DynamicChart
+              response={{
+                columns: columns ?? [],
+                rows,
+                chart_type: chart_type ?? null,
+                chart_config: chart_config ?? null,
+                chart_title: chart_title ?? null,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* SQL accordion */}
+      {sql && (
+        <div className="rounded-lg border border-border overflow-hidden">
+          <div className="flex items-center bg-muted/60">
+            <button
+              onClick={() => setShowSql(!showSql)}
+              className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
+            >
+              <span className="font-mono text-[11px] text-muted-foreground">SQL used</span>
+              {showSql ? <ChevronUp className="w-3.5 h-3.5 text-muted-foreground" /> : <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />}
+            </button>
+            <div className="px-2">
+              <CopyButton text={sql} />
+            </div>
+          </div>
+          {showSql && (
+            <div className="text-xs">
+              <SyntaxHighlighter code={sql} language="sql" />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Data table */}
+      {rows && rows.length > 0 && columns && (
+        <div className="rounded-lg border border-border overflow-hidden">
+          <div className="flex items-center bg-muted/60">
+            <button
+              onClick={() => setUserShowTable(!showTable)}
+              className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
+            >
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                Raw data · {rows.length} rows
+              </span>
+              {showTable ? <ChevronUp className="w-3.5 h-3.5 text-muted-foreground" /> : <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />}
+            </button>
+            <button
+              onClick={() => exportCsv(columns, rows, csvFilename)}
+              title="Export CSV"
+              aria-label="Export CSV"
+              className="px-2 py-2 hover:bg-muted/80 transition-colors text-muted-foreground hover:text-foreground"
+            >
+              <Download className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {showTable && (
+            <div className="overflow-auto max-h-64">
+              <table className="w-full text-xs font-mono tabular-nums">
+                <thead className="bg-muted sticky top-0">
+                  <tr>
+                    {columns.map((col) => (
+                      <th key={col} className="px-3 py-2 text-left font-medium text-muted-foreground whitespace-nowrap">
+                        {col}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.slice(0, 100).map((row, ri) => (
+                    <tr key={ri} className="border-t border-border hover:bg-muted/30">
+                      {row.map((cell, ci) => (
+                        <td key={ci} className="px-3 py-2 text-muted-foreground whitespace-nowrap">
+                          {cell === null ? <span className="italic opacity-50">null</span> : String(cell)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  )
+}
+
+function MultiQueryItem({
+  query,
+  index,
+  isStreaming,
+}: {
+  query: QueryResult
+  index: number
+  isStreaming?: boolean
+}) {
+  const queryNumber = index + 1
+  const isError = query.status === 'error'
+
+  return (
+    <div
+      className={cn(
+        'rounded-xl border p-4 space-y-3',
+        isError ? 'border-destructive/25 bg-destructive/5' : 'border-border bg-card/40',
+      )}
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <span
+          className={cn(
+            'inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono font-medium flex-shrink-0',
+            isError ? 'bg-destructive/10 text-destructive' : 'bg-muted text-muted-foreground',
+          )}
+        >
+          Query {queryNumber}
+        </span>
+        {query.title && (
+          <h3 className="text-sm font-semibold text-foreground tracking-tight truncate">
+            {query.title}
+          </h3>
+        )}
+      </div>
+
+      {isError ? (
+        <div className="text-destructive text-sm leading-relaxed space-y-3 [overflow-wrap:anywhere]">
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            <span>Query execution failed</span>
+          </div>
+          {query.error && (
+            <div>
+              <p className="font-medium text-xs">Database error</p>
+              <p className="whitespace-pre-wrap text-xs mt-0.5">{query.error}</p>
+            </div>
+          )}
+          {query.sql && (
+            <div className="overflow-hidden rounded-lg border border-border">
+              <div className="flex items-center justify-between gap-2 bg-muted px-3 py-1">
+                <span className="font-medium text-xs text-foreground">Failed SQL</span>
+                <CopyButton text={query.sql} />
+              </div>
+              <div className="overflow-x-auto text-xs">
+                <SyntaxHighlighter code={query.sql} language="sql" />
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <QueryResultBlock
+          sql={query.sql}
+          columns={query.columns}
+          rows={query.rows}
+          chart_type={query.chart_type}
+          chart_config={query.chart_config}
+          chart_title={query.chart_title}
+          isMultiQuery
+          isStreaming={isStreaming}
+          csvFilename={`datagentra_query_${queryNumber}`}
+        />
+      )}
+    </div>
+  )
+}
+
+function AgentMessage({ message }: { message: ChatMessage }) {
+  const r = message.response
 
   if (message.type === 'error') {
     return (
@@ -188,6 +406,8 @@ function AgentMessage({ message }: { message: ChatMessage }) {
       </div>
     )
   }
+
+  const hasMultiQueries = Boolean(r?.queries && r.queries.length > 0)
 
   return (
     <div className="flex gap-3">
@@ -229,100 +449,28 @@ function AgentMessage({ message }: { message: ChatMessage }) {
           </div>
         )}
 
-        {/* Chart */}
-        {r?.rows && r.rows.length > 0 && r.chart_type && r.chart_config && (
-          <div className="rounded-xl border border-border bg-card overflow-hidden">
-            <div className="flex items-center justify-end px-3 pt-2">
-              <button
-                onClick={handleDownloadChart}
-                disabled={downloadingChart}
-                title="Download chart as PNG"
-                aria-label="Download chart as PNG"
-                className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
-              >
-                {downloadingChart
-                  ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  : <ImageDown className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-            <div ref={chartRef} className="p-4 pt-1 bg-card">
-              <DynamicChart response={r as AgentResponse} />
-            </div>
+        {hasMultiQueries ? (
+          <div className="space-y-4">
+            {r!.queries!.map((query, index) => (
+              <MultiQueryItem
+                key={index}
+                query={query}
+                index={index}
+                isStreaming={message.isStreaming}
+              />
+            ))}
           </div>
-        )}
-
-        {/* SQL accordion */}
-        {r?.sql && (
-          <div className="rounded-lg border border-border overflow-hidden">
-            <div className="flex items-center bg-muted/60">
-              <button
-                onClick={() => setShowSql(!showSql)}
-                className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
-              >
-                <span className="font-mono text-[11px] text-muted-foreground">SQL used</span>
-                {showSql ? <ChevronUp className="w-3.5 h-3.5 text-muted-foreground" /> : <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />}
-              </button>
-              <div className="px-2">
-                <CopyButton text={r.sql} />
-              </div>
-            </div>
-            {showSql && (
-              <div className="text-xs">
-                <SyntaxHighlighter code={r.sql} language="sql" />
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Data table */}
-        {r?.rows && r.rows.length > 0 && r.columns && (
-          <div className="rounded-lg border border-border overflow-hidden">
-            <div className="flex items-center bg-muted/60">
-              <button
-                onClick={() => setShowTable(!showTable)}
-                className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
-              >
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  Raw data · {r.rows.length} rows
-                </span>
-                {showTable ? <ChevronUp className="w-3.5 h-3.5 text-muted-foreground" /> : <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />}
-              </button>
-              <button
-                onClick={() => exportCsv(r.columns!, r.rows)}
-                title="Export CSV"
-                aria-label="Export CSV"
-                className="px-2 py-2 hover:bg-muted/80 transition-colors text-muted-foreground hover:text-foreground"
-              >
-                <Download className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            {showTable && (
-              <div className="overflow-auto max-h-64">
-                <table className="w-full text-xs font-mono tabular-nums">
-                  <thead className="bg-muted sticky top-0">
-                    <tr>
-                      {r.columns.map((col) => (
-                        <th key={col} className="px-3 py-2 text-left font-medium text-muted-foreground whitespace-nowrap">
-                          {col}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {r.rows.slice(0, 100).map((row, ri) => (
-                      <tr key={ri} className="border-t border-border hover:bg-muted/30">
-                        {row.map((cell, ci) => (
-                          <td key={ci} className="px-3 py-2 text-muted-foreground whitespace-nowrap">
-                            {cell === null ? <span className="italic opacity-50">null</span> : String(cell)}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+        ) : (
+          r && (
+            <QueryResultBlock
+              sql={r.sql}
+              columns={r.columns}
+              rows={r.rows}
+              chart_type={r.chart_type}
+              chart_config={r.chart_config}
+              chart_title={r.chart_title}
+            />
+          )
         )}
       </div>
     </div>
