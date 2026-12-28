@@ -166,6 +166,7 @@ _MYSQL_COMMENT = r"(?:--(?=\s)|\#)[^\n]*|/\*(?s:.*?)\*/"
 _POSTGRESQL_COMMENT = r"--[^\r\n]*|/\*(?s:.*?)\*/"
 # A PostgreSQL value such as $$...$$ or $tag$...$tag$. The number keeps the group name unique in a pattern.
 _DOLLAR_QUOTED = r"(?<![\w$])\$(?P<tag{0}>(?:[^\W\d]\w*)?)\$(?s:.*?)\$(?-i:(?P=tag{0}))\$"
+_INTO_BOUNDARY = r"(?<![\w$.])"
 # The shape of a statement that is not a read, not just its verb, which prose also uses.
 _WRITE = rf"""\b(?:
     (?:create|drop|alter|rename|reindex)\s+(?:(?:or\s+replace|temp|temporary|unique|materialized|virtual|unlogged|global
@@ -181,7 +182,9 @@ _WRITE = rf"""\b(?:
     |truncate\s+(?:(?:table|only)\b|{_NAME}(?:\s*,\s*{_NAME})*\s+(?:cascade|restart|continue)\b
         |{_NAME}(?:\s*,\s*{_NAME})+\s*(?:$|[.;](?!\w)))
     # Told to run it, with the keyword written as SQL. Refusals are not instructions to run it.
-    |(?<!\bcannot\s)(?<!\bcan't\s)(?<!\bcan’t\s)(?<!\bnot\s)\b(?:run|execute):?\s+(?-i:TRUNCATE)\s+
+    |(?:\bwhy\s+not\s+|(?<!\bcannot\s)(?<!\bcan['’]t\s)(?<!\bwon['’]t\s)
+        (?<!\bnot\s)(?<!\bunable\sto\s)(?<!\bnot\sable\sto\s))
+        \b(?:run|execute):?\s+(?-i:TRUNCATE)\s+
         (?:(?!(?:operations?|statements?|commands?|queries|instructions?|on|or|and|for|in|against|because|since|as
             |without|here|with)(?![\w$]|\.\w)){_NAME}
             (?=[^\S\n]*(?:$|\n|,|[.;!:](?!\w))
@@ -206,7 +209,7 @@ _WRITE = rf"""\b(?:
     |(?:(?-i:(?P<sql_select>SELECT))|select)\b
         (?:(?>{_APOSTROPHE}|'[^']*'|"[^"]*"|{_COMMENT}|{_INTO_CHAR})*?
         |(?>{_APOSTROPHE}|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|{_COMMENT}|{_INTO_CHAR})*?)
-        (?<![\w$.])into\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
+        {_INTO_BOUNDARY}into\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
     |select\b[^;]*?\bfrom\b[^;]*?\bfor\s+(?:no\s+key\s+)?update\b
     # A verb and a single name that end a sentence.
     |(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename|replace|revoke
@@ -218,10 +221,12 @@ _WRITE_STATEMENT = re.compile(_WRITE, re.I | re.X)
 _MYSQL_WRITE_STATEMENT = re.compile(_WRITE.replace(_COMMENT, _MYSQL_COMMENT), re.I | re.X)
 # Only PostgreSQL has dollar-quoted values. They are skipped in both readings, next to the comments.
 _parts = _WRITE.split(_COMMENT)
-_POSTGRESQL_WRITE_STATEMENT = re.compile(
-    _parts[0] + "".join(f"{_POSTGRESQL_COMMENT}|{_DOLLAR_QUOTED.format(i)}{part}" for i, part in enumerate(_parts[1:])),
-    re.I | re.X,
+_postgresql_write = _parts[0] + "".join(
+    f"{_POSTGRESQL_COMMENT}|{_DOLLAR_QUOTED.format(i)}{part}" for i, part in enumerate(_parts[1:])
 )
+# A complete literal can delimit INTO even without whitespace; a qualified name cannot.
+_postgresql_into = rf"{_INTO_BOUNDARY}(?:(?>{_DOLLAR_QUOTED.format('into')})|[0-9](?:_?[0-9])*\.)?"
+_POSTGRESQL_WRITE_STATEMENT = re.compile(_postgresql_write.replace(_INTO_BOUNDARY, _postgresql_into), re.I | re.X)
 # "Select the rows..." is a sentence, as is one that leads into a write after a colon.
 _PROSE_SELECT = re.compile(
     rf"""select\s+(?:the|every|each|those|these|only\s+the|all\s+(?:the|rows|records))\s+(?!(?:from|as|where)\b)[^\W\d]
