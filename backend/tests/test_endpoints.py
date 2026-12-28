@@ -584,3 +584,110 @@ def test_csv_temp_database_is_written_outside_the_event_loop(monkeypatch, tmp_pa
                 resp = c.get(f"/api/{endpoint}")
     assert resp.status_code == 200, resp.text
     assert on_loop == [False]
+
+
+# ---------------------------------------------------------------------------
+# Chosen data source
+# ---------------------------------------------------------------------------
+
+def _use_default_source(monkeypatch, test_engine):
+    """Start on the default source, backed by the test engine; restored after the test."""
+    from app import agent, main
+
+    monkeypatch.setattr(main, "_active_source", {"id": "sqlite_default", "type": "sqlite"})
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    for module in (agent, main):
+        monkeypatch.setattr(module, "readonly_engine", test_engine)
+
+
+def _ask_rows(client, monkeypatch, path, sql, **body):
+    import json
+
+    llm = _make_mock_llm([_PLAN_DEFAULT, sql, "Summary.", "table"])
+    llm.stream.return_value = ["Summary."]
+    # run_pipeline imports get_llm inside its body, so patch the instance it returns.
+    monkeypatch.setattr("app.llm_provider._llm_instance", llm)
+    response = client.post(path, json={"question": "List planets", **body})
+    assert response.status_code == 200, response.text
+    data = json.loads(response.text.splitlines()[-1])
+    assert "rows" in data, data
+    return data["rows"], data["source"]
+
+
+@pytest.mark.parametrize("extension", ["db", "csv"])
+def test_confirmed_upload_is_the_source_everywhere(client, monkeypatch, test_engine, tmp_path, extension):
+    from app import data_loader as dl
+    from app import main
+
+    _use_default_source(monkeypatch, test_engine)
+    monkeypatch.setattr(main, "_suggest_cache", {})
+    monkeypatch.setattr(dl, "_sessions", {})
+    monkeypatch.setattr(dl, "gettempdir", lambda: str(tmp_path))
+    if extension == "db":
+        conn = sqlite3.connect(str(tmp_path / "planets.db"))
+        conn.execute("CREATE TABLE planets (name TEXT)")
+        conn.execute("INSERT INTO planets VALUES ('Mars'), ('Venus')")
+        conn.commit()
+        conn.close()
+        content = (tmp_path / "planets.db").read_bytes()
+    else:
+        content = b"name\nMars\nVenus\n"
+
+    upload = client.post("/api/upload", files={"file": (f"planets.{extension}", content)})
+    assert upload.status_code == 200, upload.text
+    session_id = upload.json()["session_id"]
+    assert client.post("/api/upload/confirm", json={"source_id": session_id}).status_code == 200
+
+    assert list(client.get("/api/schema").json()["tables"]) == ["planets"]
+
+    llm = _make_mock_llm(["Which planets are there?"])
+    monkeypatch.setattr(main, "get_llm", lambda: llm)
+    assert client.get("/api/suggest").status_code == 200
+    assert "TABLE planets" in llm.invoke.call_args.args[0]
+
+    for path in ("/api/ask", "/api/ask/stream"):
+        rows, source = _ask_rows(client, monkeypatch, path, "SELECT name FROM planets ORDER BY name")
+        assert rows == [["Mars"], ["Venus"]], path
+        assert source == session_id
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize("db_type", ["postgres", "mysql"])
+@pytest.mark.parametrize("sends_session_id", [False, True])
+def test_ask_queries_the_external_connection(client, monkeypatch, test_engine, path, db_type, sends_session_id):
+    from app import main
+
+    _use_default_source(monkeypatch, test_engine)
+    external = _make_test_engine()
+    with external.begin() as conn:
+        conn.execute(text("UPDATE products SET name = 'External ' || name"))
+    monkeypatch.setattr(main, "get_external_engine", lambda conn_id: external if conn_id == "ext_1" else None)
+    if sends_session_id:
+        body = {"session_id": "ext_1"}
+    else:
+        body = {}
+        main._active_source.update(id="ext_1", type=db_type)
+
+    rows, source = _ask_rows(client, monkeypatch, path, "SELECT name FROM products ORDER BY id", **body)
+
+    assert rows == [["External Prod A"], ["External Prod B"]]
+    assert source == "ext_1"
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+def test_ask_accepts_an_upload_id_while_an_external_source_is_active(
+    client, monkeypatch, test_engine, tmp_path, path
+):
+    from app import data_loader as dl
+    from app import main
+
+    _use_default_source(monkeypatch, test_engine)
+    monkeypatch.setattr(dl, "_sessions", {})
+    monkeypatch.setattr(dl, "gettempdir", lambda: str(tmp_path))
+    session_id = dl.load_csv(b"name\nMars\n", "planets.csv")["session_id"]
+    main._active_source.update(id="ext_1", type="postgres")
+
+    rows, source = _ask_rows(client, monkeypatch, path, "SELECT name FROM planets", session_id=session_id)
+
+    assert rows == [["Mars"]]
+    assert source == session_id
