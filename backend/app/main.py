@@ -418,7 +418,7 @@ async def ask_stream(request: Request, req: AskRequest):
                     engine = ext_engine
                 else:
                     from app.data_loader import get_engine_for_session
-                    engine = get_engine_for_session(session_id) or readonly_engine
+                    engine = await asyncio.to_thread(get_engine_for_session, session_id) or readonly_engine
             else:
                 engine = readonly_engine
 
@@ -567,7 +567,7 @@ async def suggest_questions(request: Request):
         engine = readonly_engine
     else:
         from app.data_loader import get_engine_for_session
-        engine = get_engine_for_session(source_id) or readonly_engine
+        engine = await asyncio.to_thread(get_engine_for_session, source_id) or readonly_engine
 
     try:
         ddl = await asyncio.to_thread(get_schema_ddl, engine)
@@ -739,7 +739,7 @@ async def get_schema():
             schema = get_schema_info(readonly_engine)
         else:
             from app.data_loader import get_engine_for_session
-            engine = get_engine_for_session(source_id)
+            engine = await asyncio.to_thread(get_engine_for_session, source_id)
             if engine is None:
                 raise HTTPException(status_code=404, detail="Session engine not found.")
             schema = get_schema_info(engine)

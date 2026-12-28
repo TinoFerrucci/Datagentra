@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -433,26 +434,37 @@ def drop_column(session_id: str, column_name: str) -> dict:
 
 
 def persist_csv_session(session_id: str) -> str:
-    """Write CSV/Excel dataframe to an in-memory SQLite and return the database URL."""
+    """Make sure the CSV/Excel data is in a temporary SQLite file and return the database URL."""
     session = get_session(session_id)
     if session is None:
         raise ValidationError(f"Session '{session_id}' not found.")
 
-    df: pd.DataFrame = session["df"]
     table_name: str = session["table_name"]
+    tmp_path = Path(gettempdir()) / f"datagentra_{session_id}.db"
+    db_url = f"sqlite:///{tmp_path}"
 
-    tmp_path = str(Path(gettempdir()) / f"datagentra_{session_id}.db")
-    engine = create_engine(f"sqlite:///{tmp_path}")
-    try:
-        df.to_sql(table_name, engine, if_exists="replace", index=False)
-    finally:
-        engine.dispose()
+    # One writer per session: callers can be in different threads.
+    with session.setdefault("persist_lock", threading.Lock()):
+        df: pd.DataFrame = session["df"]
+        # Changes assign a new DataFrame (never edit it in place), so identity tells if the file is current.
+        if session.get("persisted_df") is df and tmp_path.exists():
+            return db_url
 
-    session["db_path"] = tmp_path
-    session["tables"] = [table_name]
-    set_session(session_id, session)
+        session.pop("persisted_df", None)
+        engine = create_engine(db_url)
+        try:
+            with engine.begin() as conn:
+                # pysqlite opens no transaction before DROP/CREATE: without this, readers see a half-built table.
+                conn.exec_driver_sql("BEGIN")
+                df.to_sql(table_name, conn, if_exists="replace", index=False)
+        finally:
+            engine.dispose()
 
-    return f"sqlite:///{tmp_path}"
+        session["db_path"] = str(tmp_path)
+        session["tables"] = [table_name]
+        session["persisted_df"] = df
+
+    return db_url
 
 
 def get_engine_for_session(session_id: str):
