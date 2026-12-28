@@ -126,6 +126,7 @@ Docker Compose runs `db-init` (seeds `db/datagentra.db` if missing), `backend` o
 | `OLLAMA_MODEL` | `backend/.env` | `qwen2.5:7b` | Local Ollama model name. |
 | `MAX_UPLOAD_SIZE_MB` | `backend/.env` | `50` | Maximum allowed file upload size in MB. |
 | `MAX_ROWS` | `backend/.env` | `500` | Maximum rows returned by a query for non-extensive plans. |
+| `MAX_QUERIES` | `backend/.env` | `5` | Maximum queries per question, excluding SQL corrections. Invalid values or values below 1 default to 5. |
 | `SUGGEST_CACHE_TTL_SECONDS` | `backend/.env` | `600` | Cache lifetime in seconds for suggested questions (`0` disables caching). |
 | `VITE_API_URL` | `frontend/.env` | `http://localhost:8000` | Backend API base URL accessed from the browser. |
 
