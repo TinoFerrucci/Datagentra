@@ -1,7 +1,9 @@
 import json
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from openai import RateLimitError
 
 from app import agent, conversations
 
@@ -11,7 +13,14 @@ NEXT = '{"done": false, "title": "Price", "objective": "Price of Widget A"}'
 SECOND = "SELECT price FROM products WHERE name = 'Widget A'"
 STOP = '{"done": true}'
 BAD = "SELECT missing FROM products"
+BAD_FIX = "SELECT still_missing FROM products"
+FAILING = (BAD, BAD_FIX, "SELECT last_missing FROM products")  # A query and its two repairs.
+ALTERNATIVE = '{"done": false, "title": "Price from orders", "objective": "Calculate price using orders", "replace_failed": true}'
+CONTINUE = '{"done": false, "title": "Price", "objective": "Fetch the price", "replace_failed": false}'
 QUESTION = "Compare product and price"
+RATE_LIMIT = RateLimitError(
+    "Rate limited.", response=httpx.Response(429, request=httpx.Request("POST", "https://llm.test")), body=None
+)
 
 
 @pytest.fixture
@@ -24,11 +33,16 @@ def ask(test_app, test_engine, mock_llm, monkeypatch):
     for module in (main, agent, llm_provider):
         monkeypatch.setattr(module, "get_llm", lambda: mock_llm)
     monkeypatch.setattr(agent, "MAX_QUERIES", 5)
+    mock_llm.stream = Mock(side_effect=lambda prompt: iter([mock_llm.invoke(prompt)]))
 
     def post(*answers, stream=False):
-        mock_llm.invoke = Mock(side_effect=answers)
+        # The answers in order, or one function that answers according to the prompt.
+        mock_llm.invoke = Mock(side_effect=answers[0] if callable(answers[0]) else answers)
         url = "/api/ask/stream" if stream else "/api/ask"
         response = test_app.post(url, json={"question": QUESTION})
+        # A model can give the same answer to the same prompt, so asking twice would waste an attempt.
+        prompts = [call.args[0] for call in mock_llm.invoke.call_args_list]
+        assert len(prompts) == len(set(prompts))
         if stream:
             return [json.loads(line) for line in response.iter_lines()]
         return response
@@ -44,6 +58,7 @@ def test_single_query(ask, mock_llm):
     assert "queries" not in result
     events = ask(*answers, stream=True)
     assert mock_llm.invoke.call_count == 3
+    mock_llm.stream.assert_called_once()
     assert [e["event"] for e in events] == ["plan", "sql", "data", "summary_chunk", "chart", "done"]
     assert all("query_index" not in e and "queries" not in e for e in events)
 
@@ -103,35 +118,95 @@ def test_permission_error_discards_everything(ask, stream, before_write):
     assert conversations.list_conversations() == []
 
 
-def test_partial_failure(ask, mock_llm):
-    events = ask(PLAN, FIRST, NEXT, BAD, BAD, BAD, "Price unavailable", stream=True)
-    error = next(e for e in events if e["event"] == "query_error")
-    assert error["query_index"] == 1 and "missing" in error["db_error"]
+@pytest.mark.parametrize("decision", [(STOP,), ("invalid",), (ALTERNATIVE, BAD)], ids=["stop", "invalid", "repeated"])
+def test_partial_failure(ask, mock_llm, decision):
+    events = ask(PLAN, FIRST, NEXT, *FAILING, *decision, "Price unavailable", stream=True)
+    errors = [e for e in events if e["event"] == "query_error"]
+    assert len(errors) == 1
+    error = errors[0]
+    assert error["query_index"] == 1 and "last_missing" in error["db_error"]
+    assert [e["sql"] for e in events if e["event"] == "sql"] == [FIRST, *FAILING]
     result = events[-1]
     assert result["summary"] == "Price unavailable"
     assert "Price" in mock_llm.invoke.call_args.args[0]
     assert result["queries"][1] == {
-        "title": "Price", "sql": BAD, "columns": [], "rows": [],
+        "title": "Price", "sql": FAILING[-1], "columns": [], "rows": [],
         "chart_type": None, "chart_config": None, "chart_title": None,
         "status": "error", "error": error["db_error"],
     }
     assert conversations.get_recent_history(result["conversation_id"])[-1]["sql"] == FIRST
 
 
-def test_no_success(ask):
-    response = ask(PLAN, BAD, BAD, BAD)
-    assert response.status_code == 422
-    assert "Failed to execute SQL" in response.json()["detail"]
+def test_alternative_uses_own_repairs_and_replaces_failed_query(ask, mock_llm):
+    alternative = f"<think>Find another way.</think>\n```JSON\n{ALTERNATIVE}\n```\nTry the orders table."
+    repairs = ("SELECT missing FROM orders", "SELECT still_missing FROM orders", SECOND)
+    events = ask(PLAN, FIRST, NEXT, *FAILING, alternative, *repairs, STOP, "Combined", stream=True)
+    assert [e["query_index"] for e in events if e["event"] == "sql"] == [0, 1, 1, 1, 1, 1, 1]
+    assert not any(e["event"] == "query_error" for e in events)
+    prompt = mock_llm.invoke.call_args_list[6].args[0]
+    assert FAILING[-1] in prompt and "no such column: last_missing" in prompt
+    result = events[-1]
+    assert [q["sql"] for q in result["queries"]] == [FIRST, SECOND]
+    assert all(q["status"] == "ok" for q in result["queries"])
+    assert BAD not in conversations.get_recent_history(result["conversation_id"])[-1]["sql"]
+
+
+def test_alternative_counts_toward_limit(ask, monkeypatch):
+    monkeypatch.setattr(agent, "MAX_QUERIES", 3)
+    other = [f"SELECT {name} FROM orders" for name in ("a", "b", "c")]
+    events = ask(PLAN, FIRST, NEXT, *FAILING, ALTERNATIVE, *other, "Price unavailable", stream=True)
+    errors = [e for e in events if e["event"] == "query_error"]
+    assert len(errors) == 1 and errors[0]["query_index"] == 1
+    assert errors[0]["sql"] == events[-1]["queries"][1]["sql"] == other[-1]
+    assert events[-1]["summary"] == "Price unavailable"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_first_query_recovers_to_single_result(ask, stream):
+    response = ask(PLAN, *FAILING, ALTERNATIVE, SECOND, STOP, "Recovered", stream=stream)
+    if stream:
+        assert [e["query_index"] for e in response if e["event"] == "sql"] == [0, 0, 0, 0]
+        assert not any(e["event"] == "query_error" for e in response)
+        result = response[-1]
+    else:
+        assert response.status_code == 200
+        result = response.json()
+    assert result["sql"] == SECOND and result["rows"] == [[9.99]]
+    assert "queries" not in result
+
+
+def test_can_continue_with_different_data_after_first_failure(ask):
+    events = ask(PLAN, *FAILING, CONTINUE, SECOND, STOP, "Name unavailable", stream=True)
+    errors = [e for e in events if e["event"] == "query_error"]
+    assert len(errors) == 1 and errors[0]["query_index"] == 0 and errors[0]["sql"] == FAILING[-1]
+    assert [e["query_index"] for e in events if e["event"] == "data"] == [1]
+    assert events[-1]["sql"] == SECOND
+    assert [q["status"] for q in events[-1]["queries"]] == ["error", "ok"]
+    assert [q["title"] for q in events[-1]["queries"]] == ["Product name", "Price"]
+    assert events[-1]["summary"] == "Name unavailable"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_no_success(ask, stream):
+    response = ask(PLAN, *FAILING, ALTERNATIVE, "SELECT a FROM orders", "SELECT b FROM orders", BAD_FIX + " LIMIT 1", STOP,
+                   stream=stream)
+    if stream:
+        assert [e["event"] for e in response] == ["plan", *["sql"] * 6, "error"]
+        assert response[-1]["sql"] == BAD_FIX + " LIMIT 1" and "still_missing" in response[-1]["db_error"]
+    else:
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert "Failed to execute SQL" in detail and "still_missing" in detail and BAD_FIX in detail
     assert conversations.list_conversations() == []
 
 
 def test_no_success_stream(ask, mock_llm):
-    events = ask(PLAN, BAD, BAD, BAD, stream=True)
+    events = ask(PLAN, *FAILING, STOP, stream=True)
     assert [e["event"] for e in events] == ["plan", "sql", "sql", "sql", "error"]
     assert events[-1]["detail"] == "Query failed after 2 retries."
-    assert "missing" in events[-1]["db_error"]
-    assert events[-1]["sql"] == BAD
-    assert mock_llm.invoke.call_count == 4
+    assert "last_missing" in events[-1]["db_error"]
+    assert events[-1]["sql"] == FAILING[-1]
+    assert mock_llm.invoke.call_count == 5
     assert conversations.list_conversations() == []
 
 
@@ -154,6 +229,135 @@ def test_streamed_summary_and_model_charts(ask, mock_llm):
     assert result["summary"] == "Combined answer"
     assert [q["chart_type"] for q in result["queries"]] == ["table", "metric"]
     assert result["queries"][1]["chart_config"] == {"x_key": "price", "y_keys": []}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_permission_error_in_alternative_discards_everything(ask, mock_llm, stream):
+    response = ask(PLAN, FIRST, NEXT, *FAILING, ALTERNATIVE, "DELETE FROM products", stream=stream)
+    if stream:
+        assert response[-1]["event"] == "error"
+        assert not any(e["event"] in {"query_error", "done"} for e in response)
+    else:
+        assert response.status_code == 403
+    assert mock_llm.invoke.call_count == 8
+    assert conversations.list_conversations() == []
+
+
+@pytest.mark.parametrize("repairs", [(BAD,), (BAD_FIX, BAD)], ids=["latest", "earlier"])
+def test_repair_repeating_failed_sql_is_definitive(ask, mock_llm, repairs):
+    events = ask(PLAN, FIRST, NEXT, BAD, *repairs, "Price unavailable", stream=True)
+    executed = [FIRST, BAD, *repairs[:-1]]
+    assert [e["sql"] for e in events if e["event"] == "sql"] == executed
+    errors = [e for e in events if e["event"] == "query_error"]
+    assert len(errors) == 1 and errors[0]["sql"] == executed[-1]
+    assert events[-1]["summary"] == "Price unavailable"
+    assert mock_llm.invoke.call_count == 5 + len(repairs)
+
+
+def test_error_is_sent_before_the_next_query(ask):
+    stock = '{"done": false, "title": "Stock", "objective": "Units sold", "replace_failed": false}'
+    events = ask(PLAN, FIRST, NEXT, *FAILING, stock, "SELECT quantity FROM orders WHERE id = 1", STOP,
+                 "Price unavailable", stream=True)
+    steps = [(e["event"], e["query_index"]) for e in events if e["event"] in {"sql", "data", "query_error"}]
+    assert steps == [("sql", 0), ("data", 0), ("sql", 1), ("sql", 1), ("sql", 1),
+                     ("query_error", 1), ("sql", 2), ("data", 2)]
+    assert [q["status"] for q in events[-1]["queries"]] == ["ok", "error", "ok"]
+
+
+def test_decision_after_failure_requires_replace_failed(ask, mock_llm):
+    events = ask(PLAN, FIRST, NEXT, *FAILING, NEXT, "Price unavailable", stream=True)
+    assert [e["sql"] for e in events if e["event"] == "sql"] == [FIRST, *FAILING]
+    assert [e["query_index"] for e in events if e["event"] == "query_error"] == [1]
+    assert events[-1]["summary"] == "Price unavailable"
+    prompts = [call.args[0] for call in mock_llm.invoke.call_args_list]
+    assert "replace_failed" not in prompts[2]
+    examples = [json.loads(line) for line in prompts[-2].splitlines() if line.startswith("{")]
+    assert [(e["done"], e.get("replace_failed")) for e in examples] == [(False, True), (False, False), (True, None)]
+
+    response = ask(PLAN, *FAILING, NEXT)
+    assert response.status_code == 422 and FAILING[-1] in response.json()["detail"]
+
+
+def test_repair_repeating_successful_sql_keeps_repairing(ask):
+    events = ask(PLAN, FIRST, NEXT, BAD, FIRST, SECOND, STOP, "Combined", stream=True)
+    assert [e["sql"] for e in events if e["event"] == "sql"] == [FIRST, BAD, SECOND]
+    assert not any(e["event"] == "query_error" for e in events)
+    assert [q["sql"] for q in events[-1]["queries"]] == [FIRST, SECOND]
+
+
+def test_alternative_repeating_successful_sql_allows_another(ask):
+    events = ask(PLAN, FIRST, NEXT, *FAILING, ALTERNATIVE, FIRST, ALTERNATIVE, SECOND, STOP, "Combined", stream=True)
+    assert [e["sql"] for e in events if e["event"] == "sql"] == [FIRST, *FAILING, SECOND]
+    assert not any(e["event"] == "query_error" for e in events)
+    assert [q["sql"] for q in events[-1]["queries"]] == [FIRST, SECOND]
+
+
+def test_alternative_repeating_successful_sql_counts_toward_limit(ask, monkeypatch):
+    monkeypatch.setattr(agent, "MAX_QUERIES", 3)
+    events = ask(PLAN, FIRST, NEXT, *FAILING, ALTERNATIVE, FIRST, "Price unavailable", stream=True)
+    assert [e["sql"] for e in events if e["event"] == "sql"] == [FIRST, *FAILING]
+    assert [e["query_index"] for e in events if e["event"] == "query_error"] == [1]
+    assert events[-1]["summary"] == "Price unavailable"
+
+
+def test_discarded_proposals_reach_a_model_that_repeats_its_answers(ask):
+    def model(prompt):
+        """Answer only from the prompt: without new information, the answer is the same."""
+        if "planning brain" in prompt:
+            return PLAN
+        if "Generate only the first query" in prompt:
+            return FIRST
+        if "failed with this error" in prompt:
+            return BAD_FIX if "discarded" in prompt else FIRST
+        if "Generate SQL only for: Price from products" in prompt:
+            return FIRST
+        if "Generate SQL only for: Price from orders" in prompt:
+            return SECOND
+        if "Generate SQL only for:" in prompt:
+            return BAD
+        if "Combine the successful results" in prompt:
+            return "Combined"
+        if "Latest failed query" in prompt:
+            table = "orders" if "Price from products" in prompt else "products"
+            return ALTERNATIVE.replace("Calculate price using orders", f"Price from {table}")
+        return STOP if SECOND in prompt else NEXT
+
+    events = ask(model, stream=True)
+    assert [e["sql"] for e in events if e["event"] == "sql"] == [FIRST, BAD, BAD_FIX, SECOND]
+    assert not any(e["event"] == "query_error" for e in events)
+    assert [q["sql"] for q in events[-1]["queries"]] == [FIRST, SECOND]
+
+
+# The model can stop answering in a repair, in the next decision, or in the SQL of the alternative.
+PROVIDER_FAILURES = pytest.mark.parametrize("before, last_sql", [
+    ((BAD,), BAD), (FAILING, FAILING[-1]), ((*FAILING, ALTERNATIVE), FAILING[-1]),
+], ids=["repair", "decision", "alternative"])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@PROVIDER_FAILURES
+def test_provider_error_keeps_the_database_error(ask, before, last_sql, stream):
+    response = ask(PLAN, *before, RATE_LIMIT, stream=stream)
+    if stream:
+        assert [e["event"] for e in response] == ["plan", *["sql"] * before.index(last_sql), "sql", "error"]
+        assert response[-1]["sql"] == last_sql and "no such column" in response[-1]["db_error"]
+    else:
+        assert response.status_code == 422
+        assert "no such column" in response.json()["detail"] and last_sql in response.json()["detail"]
+    assert conversations.list_conversations() == []
+
+
+@PROVIDER_FAILURES
+def test_provider_error_keeps_the_partial_result(ask, before, last_sql):
+    events = ask(PLAN, FIRST, NEXT, *before, RATE_LIMIT, "Price unavailable", stream=True)
+    errors = [e for e in events if e["event"] == "query_error"]
+    assert [(e["query_index"], e["sql"]) for e in errors] == [(1, last_sql)]
+    assert events[-1]["event"] == "done" and events[-1]["summary"] == "Price unavailable"
+    assert [q["status"] for q in events[-1]["queries"]] == ["ok", "error"]
+
+
+def test_provider_error_without_a_pending_failure_is_reported(ask):
+    assert ask(PLAN, FIRST, RATE_LIMIT).status_code == 429
 
 
 @pytest.mark.parametrize("decision", [("invalid",), (STOP,), (NEXT, FIRST)])
