@@ -794,7 +794,7 @@ def test_inline_read_introduction_can_be_repaired(engine, raw):
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgresql", "mysql"])
 @pytest.mark.parametrize("raw", [
-    "Sure!\\nThe command is: DELETE FROM products",
+    "Sure!\nThe command is: DELETE FROM products",
     "To drop the 'products' table, run: DROP TABLE products.",
     "Use `products`; then: drop table products",
     "DROP TEMPORARY TABLE t.",
@@ -806,6 +806,19 @@ def test_inline_read_introduction_can_be_repaired(engine, raw):
     "INSERT IGNORE INTO a SELECT * FROM b",
     "INSERT a SELECT * FROM b",
     "The words 'grant', 'vacuum', and 'delete from' are examples.",
+    "Select the obsolete products, then run: DELETE FROM products",
+    "Select the rows to remove:\nDELETE FROM products",
+    "Sure!\nSelect the obsolete products, then run: DELETE FROM products",
+    "Select obsolete products, then run: DELETE FROM products",
+    "Select the rows, then run:\nDELETE FROM products WHERE id IN (\nSELECT id FROM products)",
+    "LOAD DATA INFILE '/tmp/products.csv' INTO TABLE products",
+    "CALL purge_products()",
+    "DO $$ BEGIN PERFORM purge_products(); END $$",
+    "SET search_path = public",
+    "COMMENT ON TABLE products IS 'obsolete'",
+    "The SQL is SELECT * INTO backup_products FROM products",
+    "Sure! SELECT * FROM products INTO OUTFILE '/tmp/x'",
+    "The SQL is SELECT * FROM products FOR UPDATE",
     *(f"Run this: {verb} t." for verb in (
         "ALTER", "ATTACH", "COPY", "CREATE", "DELETE", "DETACH", "DROP", "GRANT", "INSERT", "LOCK", "MERGE",
         "PRAGMA", "REINDEX", "RENAME", "REPLACE", "REVOKE", "TRUNCATE", "UPDATE", "UPSERT", "VACUUM",
@@ -827,7 +840,19 @@ def test_response_without_a_query_that_mentions_a_write_is_refused(dialect, raw)
     "EXPLAIN SELECT * FROM t",
     "NOT VALID SQL $$$$$$$$$",
     "I cannot tell when the rows were updated or created_at was set.",
-    "<think>Never DROP anything.</think>\\nI cannot answer that.",
+    "<think>Never DROP anything.</think>\nI cannot answer that.",
+    "Select the customer's orders: SELECT * FROM orders",
+    "Select the customer's orders is SELECT * FROM orders",
+    "Select all rows; SELECT * FROM products",
+    'Here is the query: SELECT REPLACE(name, "-", " ") FROM products',
+    "Here is the query: SELECT TRUNCATE(AVG(price), 2) FROM products",
+    "To create the ranking: SELECT * FROM products",
+    'The SQL is SELECT REPLACE(name, "-", " ") FROM products',
+    "The query to list grant amounts is SELECT * FROM grants",
+    "I cannot create a query because there is no sales table.",
+    "Please update your question to specify a date.",
+    "I could not find vacuum cleaners in the schema.",
+    "Sure!\nI cannot create a query without a date.",
 ])
 def test_response_without_a_query_or_a_write_can_be_repaired(engine, raw):
     with pytest.raises(ValueError, match="requested format"):
