@@ -901,6 +901,7 @@ def test_response_without_a_query_that_mentions_a_write_is_refused(dialect, raw)
     "I cannot run truncate operations on this data.",
     "I cannot run TRUNCATE operations on this data.",
     "I won't run TRUNCATE products, but I can list them.",
+    "I won’t run TRUNCATE products, but I can list them.",
     "I'm unable to run TRUNCATE products, but I can list them.",
     "I'm not able to run TRUNCATE products, but I can list them.",
     "I can’t run TRUNCATE products, but I can list them.",
@@ -945,6 +946,7 @@ def test_response_without_a_query_or_a_write_can_be_repaired(engine, raw):
     ("postgresql", "Here is the query: SELECT $$x$$INTO backup FROM products"),
     ("postgresql", "Here is the query: SELECT $tag$x$tag$INTO backup FROM products"),
     ("postgresql", "Here is the query: SELECT 1.INTO backup FROM products"),
+    ("postgresql", "Here is the query: SELECT 10.INTO backup FROM products"),
     # A $ inside a name opens no value.
     ("postgresql", "Here is the query: SELECT a$$ INTO backup FROM products WHERE s = $$x$$"),
 ])
