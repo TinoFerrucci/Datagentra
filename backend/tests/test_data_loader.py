@@ -3,17 +3,25 @@ from __future__ import annotations
 
 import io
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import text
 
 from app.data_loader import (
     ValidationError,
     apply_correction,
+    drop_column,
+    get_engine_for_session,
     get_session,
     load_csv,
     load_sqlite,
+    rename_column,
 )
 
 # ---------------------------------------------------------------------------
@@ -145,3 +153,101 @@ def test_correction_drop_column():
     with patch("app.llm_provider._llm_instance", llm):
         result2 = apply_correction(session_id, "elimina columna unnamed_0")
     assert "unnamed_0" not in result2["columns_info"]
+
+
+# ---------------------------------------------------------------------------
+# Temporary database reuse
+# ---------------------------------------------------------------------------
+
+_TO_SQL = pd.DataFrame.to_sql
+
+
+@pytest.fixture
+def csv_session(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.data_loader.gettempdir", lambda: str(tmp_path))
+    return _make_rename_session()
+
+
+def _spy_to_sql(side_effect=_TO_SQL):
+    return patch.object(pd.DataFrame, "to_sql", autospec=True, side_effect=side_effect)
+
+
+def _columns(session_id: str) -> list[str]:
+    engine = get_engine_for_session(session_id)
+    try:
+        return [c["name"] for c in sa_inspect(engine).get_columns("rename_test")]
+    finally:
+        engine.dispose()
+
+
+def test_temp_database_is_written_once(csv_session):
+    with _spy_to_sql() as to_sql:
+        assert _columns(csv_session) == ["col1", "col2"]
+        assert _columns(csv_session) == ["col1", "col2"]
+    assert to_sql.call_count == 1
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    (lambda s: rename_column(s, "col1", "revenue"), ["revenue", "col2"]),
+    (lambda s: drop_column(s, "col1"), ["col2"]),
+    (lambda s: apply_correction(s, "rename col1 to total"), ["total", "col2"]),
+], ids=["rename_column", "drop_column", "apply_correction"])
+def test_temp_database_is_rewritten_after_a_change(csv_session, change, expected):
+    assert _columns(csv_session) == ["col1", "col2"]
+    llm = _mock_llm('{"action": "rename", "old_name": "col1", "new_name": "total"}')
+    with patch("app.llm_provider._llm_instance", llm):
+        change(csv_session)
+    assert _columns(csv_session) == expected
+
+
+def test_temp_database_is_recreated_when_the_file_is_gone(csv_session):
+    _columns(csv_session)
+    Path(get_session(csv_session)["db_path"]).unlink()
+    assert _columns(csv_session) == ["col1", "col2"]
+
+
+def test_failed_write_is_retried(csv_session):
+    _columns(csv_session)
+    Path(get_session(csv_session)["db_path"]).unlink()
+    with _spy_to_sql(side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            get_engine_for_session(csv_session)
+    assert _columns(csv_session) == ["col1", "col2"]
+
+
+def test_simultaneous_calls_write_once(csv_session):
+    writes = []
+    overlapped = threading.Event()
+
+    def slow_to_sql(df, *args, **kwargs):
+        writes.append(1)
+        if len(writes) == 1:
+            # Gives the other thread the chance to start a second write.
+            overlapped.wait(timeout=0.5)
+        else:
+            overlapped.set()
+        return _TO_SQL(df, *args, **kwargs)
+
+    with _spy_to_sql(side_effect=slow_to_sql), ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_columns, [csv_session, csv_session]))
+    assert results == [["col1", "col2"]] * 2
+    assert len(writes) == 1
+
+
+def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
+    reader = get_engine_for_session(csv_session)
+    seen = []
+
+    def read_then_insert(table, conn, keys, data_iter):
+        with reader.connect() as other:
+            seen.extend(tuple(r) for r in other.execute(text("SELECT * FROM rename_test")))
+        conn.execute(table.table.insert(), [dict(zip(keys, row, strict=True)) for row in data_iter])
+
+    def probing_to_sql(df, *args, **kwargs):
+        return _TO_SQL(df, *args, method=read_then_insert, **kwargs)
+
+    rename_column(csv_session, "col1", "revenue")
+    with _spy_to_sql(side_effect=probing_to_sql):
+        get_engine_for_session(csv_session).dispose()
+    reader.dispose()
+    assert seen == [(1, "a"), (2, "b")]

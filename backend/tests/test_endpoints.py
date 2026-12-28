@@ -1,6 +1,7 @@
 """Integration tests for FastAPI endpoints."""
 from __future__ import annotations
 
+import asyncio
 import io
 import sqlite3
 from unittest.mock import MagicMock, patch
@@ -547,3 +548,39 @@ def test_stream_reports_driver_error_and_last_attempted_sql(client, monkeypatch,
         "db_error": "no such column: missing_final",
         "sql": queries[-1],
     }
+
+
+@pytest.mark.parametrize("endpoint", ["schema", "suggest", "stream"])
+def test_csv_temp_database_is_written_outside_the_event_loop(monkeypatch, tmp_path, endpoint):
+    from app import main
+    from app.data_loader import load_csv
+
+    monkeypatch.setattr("app.data_loader.gettempdir", lambda: str(tmp_path))
+    session_id = load_csv(b"a,b\n1,x\n", "loop.csv")["session_id"]
+    monkeypatch.setattr(main, "_active_source", {"type": "csv", "id": session_id})
+    monkeypatch.setattr(main, "_suggest_cache", {})
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    to_sql = pd.DataFrame.to_sql
+    on_loop = []
+
+    def record_thread(df, *args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return to_sql(df, *args, **kwargs)
+
+    mock_llm = _make_mock_llm([_PLAN_DEFAULT, "SELECT a FROM loop", "Summary.", "none"])
+    mock_llm.stream.return_value = iter(["Summary."])
+    with patch.object(pd.DataFrame, "to_sql", autospec=True, side_effect=record_thread), \
+         patch("app.main.get_llm", return_value=mock_llm), \
+         patch("app.agent.get_llm", return_value=mock_llm):
+        with TestClient(main.app) as c:
+            if endpoint == "stream":
+                resp = c.post("/api/ask/stream", json={"question": "a?", "session_id": session_id})
+                assert '"event": "done"' in resp.text, resp.text
+            else:
+                resp = c.get(f"/api/{endpoint}")
+    assert resp.status_code == 200, resp.text
+    assert on_loop == [False]
