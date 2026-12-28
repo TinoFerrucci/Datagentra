@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -885,8 +886,21 @@ def test_schema_reads_in_select(engine, sql, expected):
     assert _execute_sql(sql, engine)[1] == expected
 
 
+def test_fts5_match_is_read_only(tmp_path):
+    path = tmp_path / "search.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
+        db.execute("INSERT INTO docs VALUES ('x marks the spot'), ('other')")
+    engine = _make_readonly_engine(f"sqlite:///{path}")
+    try:
+        assert _execute_sql("SELECT * FROM docs WHERE docs MATCH 'x'", engine)[1] == [["x marks the spot"]]
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("sql", [
     "PRAGMA table_info('t')",
+    "PRAGMA data_version",
     "SELECT * FROM pragma_user_version",
     "SELECT * FROM pragma_journal_mode",
 ])
