@@ -110,6 +110,14 @@ async def on_shutdown():
 _active_source: dict = {"id": "sqlite_default", "type": "sqlite"}
 
 
+def _chosen_source_id(requested: str | None) -> str | None:
+    """The source to query: the requested one, else the active one (None means default)."""
+    if requested:
+        return requested
+    active_id = _active_source["id"]
+    return None if active_id == "sqlite_default" else active_id
+
+
 # ---------------------------------------------------------------------------
 # LLM error detection
 # ---------------------------------------------------------------------------
@@ -328,28 +336,17 @@ async def ask(request: Request, req: AskRequest):
     """Main pipeline: natural language → SQL → results → chart."""
     try:
         source_type = _active_source.get("type", "sqlite")
-        if req.session_id:
-            session_id = req.session_id
-        elif source_type in ("postgres", "mysql"):
-            session_id = _active_source.get("id")
-        else:
-            session_id = None
+        session_id = _chosen_source_id(req.session_id)
         # Fetch conversation history for context-aware SQL generation
         history = conv.get_recent_history(req.conversation_id) if req.conversation_id else []
 
-        if session_id and source_type in ("postgres", "mysql"):
-            ext_engine = await asyncio.to_thread(get_external_engine, session_id)
-            if ext_engine:
-                result = await asyncio.to_thread(
-                    run_pipeline, question=req.question, session_id=session_id, history=history
-                )
-                result["source"] = session_id
-            else:
-                raise HTTPException(status_code=404, detail="External connection not found.")
-        else:
-            result = await asyncio.to_thread(
-                run_pipeline, question=req.question, session_id=session_id, history=history
-            )
+        ext_engine = await asyncio.to_thread(get_external_engine, session_id) if session_id else None
+        if (session_id and ext_engine is None and source_type in ("postgres", "mysql")
+                and dl.get_session(session_id) is None):
+            raise HTTPException(status_code=404, detail="External connection not found.")
+        result = await asyncio.to_thread(
+            run_pipeline, question=req.question, engine=ext_engine, session_id=session_id, history=history
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -405,11 +402,7 @@ async def ask_stream(request: Request, req: AskRequest):
     """
     async def generate():
         try:
-            session_id = req.session_id
-            if not session_id:
-                source_type = _active_source.get("type", "sqlite")
-                if source_type in ("postgres", "mysql"):
-                    session_id = _active_source.get("id")
+            session_id = _chosen_source_id(req.session_id)
             history = conv.get_recent_history(req.conversation_id) if req.conversation_id else []
 
             if session_id:
@@ -563,7 +556,7 @@ async def suggest_questions(request: Request):
         engine = await asyncio.to_thread(get_external_engine, source_id)
         if engine is None:
             raise HTTPException(status_code=404, detail="External connection not found.")
-    elif source_type == "sqlite":
+    elif source_id == "sqlite_default":
         engine = readonly_engine
     else:
         from app.data_loader import get_engine_for_session
@@ -735,7 +728,7 @@ async def get_schema():
             if ext_engine is None:
                 raise HTTPException(status_code=404, detail="External connection not found.")
             schema = get_schema_info(ext_engine)
-        elif source_type == "sqlite":
+        elif source_id == "sqlite_default":
             schema = get_schema_info(readonly_engine)
         else:
             from app.data_loader import get_engine_for_session
