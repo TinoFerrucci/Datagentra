@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it, vi } from 'vitest'
 import { ChatInterface } from '@/components/ChatInterface'
+import { TableComponent } from '@/components/charts/TableComponent'
 import {
   consumeAskStream,
   type AgentResponse,
@@ -574,4 +575,49 @@ it('handles unindexed stream events the same as before', async () => {
   expect(html).toContain('Electronics leads total revenue.')
   expect(html).toContain('Revenue by Category (2)')
   expect(html).not.toContain('Query 1')
+})
+
+it('pages through all the rows of an open raw data panel and shows exact values', () => {
+  const rows = Array.from({ length: 120 }, (_, i) => [12345 + i, '2024-01-15', i === 0 ? null : 'ok'])
+  const html = renderChat([
+    {
+      id: 'multi-long',
+      type: 'agent',
+      content: 'Every order.',
+      response: {
+        ...baseSingleResponse,
+        queries: [
+          {
+            title: 'All orders',
+            sql: 'SELECT id, created, note FROM orders',
+            columns: ['id', 'created', 'note'],
+            rows,
+            chart_type: 'table',
+            chart_config: null,
+            chart_title: null,
+            status: 'ok',
+            error: null,
+          },
+        ],
+      },
+      timestamp: new Date(0),
+    },
+  ])
+
+  expect(html).toContain('Raw data · 120 rows')
+  expect(html).toContain('1–25 of 120')
+  expect(html).toContain('1 / 5')
+  expect(html).toContain('title="Sort by id"')
+  expect(html).toContain('>12345</td>')
+  expect(html).toContain('>2024-01-15</td>')
+  expect(html).toContain('<span class="italic opacity-50">null</span>')
+  expect(html).not.toContain('12.3K')
+  expect(html).not.toContain('2.0K')
+})
+
+it('keeps the abbreviated format in a table used as a chart', () => {
+  const html = renderToStaticMarkup(<TableComponent columns={['id', 'note']} rows={[[12345, null]]} />)
+
+  expect(html).toContain('>12.3K</td>')
+  expect(html).toContain('>—</td>')
 })

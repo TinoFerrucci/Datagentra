@@ -67,3 +67,11 @@ describe('sortRows', () => {
     expect(sorted.map((row) => row[1])).toEqual([1, 2, 10, null])
   })
 })
+
+describe('sortRows with booleans', () => {
+  it('sorts the boolean values that the server can send', () => {
+    const rows = [[true], [null], [false]] as unknown as (string | number | null)[][]
+
+    expect(sortRows(rows, 0, 'asc')).toEqual([[false], [true], [null]])
+  })
+})
