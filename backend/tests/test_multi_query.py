@@ -258,7 +258,11 @@ def test_repair_repeating_failed_sql_is_definitive(ask, mock_llm, repairs):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("before", [(BAD, FIRST), (FIRST, NEXT, *FAILING)], ids=["recovered", "pending"])
+@pytest.mark.parametrize("before", [
+    (BAD, FIRST),
+    (FIRST, NEXT, *FAILING),
+    (FIRST, NEXT, *FAILING[1:], BAD, CONTINUE, SECOND),  # A later success leaves the failed query in the results.
+], ids=["recovered", "pending", "stored"])
 def test_new_query_repeating_failed_sql_is_kept_as_failed(ask, mock_llm, before, stream):
     stock = '{"done": false, "title": "Stock", "objective": "Units sold", "replace_failed": false}'
     response = ask(PLAN, *before, stock, BAD, STOP, "Stock unavailable", stream=stream)
