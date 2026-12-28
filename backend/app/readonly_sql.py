@@ -163,8 +163,9 @@ _INTO_CHAR = (
 _APOSTROPHE = r"(?<=\w)['’](?=(?:s|t|re|ve|ll)\b)"
 _COMMENT = r"--[^\n]*|/\*(?s:.*?)\*/"
 _MYSQL_COMMENT = r"(?:--(?=\s)|\#)[^\n]*|/\*(?s:.*?)\*/"
+_POSTGRESQL_COMMENT = r"--[^\r\n]*|/\*(?s:.*?)\*/"
 # A PostgreSQL value such as $$...$$ or $tag$...$tag$. The number keeps the group name unique in a pattern.
-_DOLLAR_QUOTED = r"(?<![\w$])\$(?P<tag{0}>(?:[^\W\d]\w*)?)\$(?s:.*?)\$(?P=tag{0})\$"
+_DOLLAR_QUOTED = r"(?<![\w$])\$(?P<tag{0}>(?:[^\W\d]\w*)?)\$(?s:.*?)\$(?-i:(?P=tag{0}))\$"
 # The shape of a statement that is not a read, not just its verb, which prose also uses.
 _WRITE = rf"""\b(?:
     (?:create|drop|alter|rename|reindex)\s+(?:(?:or\s+replace|temp|temporary|unique|materialized|virtual|unlogged|global
@@ -179,8 +180,8 @@ _WRITE = rf"""\b(?:
     |merge\s+(?:into\b|{_NAME}(?:\s+(?:as\s+)?\w+)?\s+using\b)
     |truncate\s+(?:(?:table|only)\b|{_NAME}(?:\s*,\s*{_NAME})*\s+(?:cascade|restart|continue)\b
         |{_NAME}(?:\s*,\s*{_NAME})+\s*(?:$|[.;](?!\w)))
-    # Told to run it, with the keyword written as SQL. "run TRUNCATE operations to..." is a sentence.
-    |(?:run|execute):?\s+(?-i:TRUNCATE)\s+
+    # Told to run it, with the keyword written as SQL. Refusals are not instructions to run it.
+    |(?<!\bcannot\s)(?<!\bcan't\s)(?<!\bcan’t\s)(?<!\bnot\s)\b(?:run|execute):?\s+(?-i:TRUNCATE)\s+
         (?:(?!(?:operations?|statements?|commands?|queries|instructions?|on|or|and|for|in|against|because|since|as
             |without|here|with)(?![\w$]|\.\w)){_NAME}
             (?=[^\S\n]*(?:$|\n|,|[.;!:](?!\w))
@@ -205,7 +206,7 @@ _WRITE = rf"""\b(?:
     |(?:(?-i:(?P<sql_select>SELECT))|select)\b
         (?:(?>{_APOSTROPHE}|'[^']*'|"[^"]*"|{_COMMENT}|{_INTO_CHAR})*?
         |(?>{_APOSTROPHE}|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|{_COMMENT}|{_INTO_CHAR})*?)
-        \binto\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
+        (?<![\w$.])into\s+(?:(?:outfile|dumpfile)\b|(?:(?:temp|temporary|unlogged)\s+)?(?:table\s+)?{_NAME}\s+from\b)
     |select\b[^;]*?\bfrom\b[^;]*?\bfor\s+(?:no\s+key\s+)?update\b
     # A verb and a single name that end a sentence.
     |(?:alter|attach|copy|create|delete|detach|drop|grant|insert|lock|merge|pragma|reindex|rename|replace|revoke
@@ -218,7 +219,7 @@ _MYSQL_WRITE_STATEMENT = re.compile(_WRITE.replace(_COMMENT, _MYSQL_COMMENT), re
 # Only PostgreSQL has dollar-quoted values. They are skipped in both readings, next to the comments.
 _parts = _WRITE.split(_COMMENT)
 _POSTGRESQL_WRITE_STATEMENT = re.compile(
-    _parts[0] + "".join(f"{_COMMENT}|{_DOLLAR_QUOTED.format(i)}{part}" for i, part in enumerate(_parts[1:])),
+    _parts[0] + "".join(f"{_POSTGRESQL_COMMENT}|{_DOLLAR_QUOTED.format(i)}{part}" for i, part in enumerate(_parts[1:])),
     re.I | re.X,
 )
 # "Select the rows..." is a sentence, as is one that leads into a write after a colon.

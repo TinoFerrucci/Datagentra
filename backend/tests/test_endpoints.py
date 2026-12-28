@@ -417,6 +417,7 @@ def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
     ("CALL purge_products()", False),
     ("DELETE t1, t2 FROM t1 JOIN t2 ON t1.id = t2.id", False),
     ("Run TRUNCATE products to clear it", False),
+    ("Run TRUNCATE products, then reload.", False),
     ("Run TRUNCATE queries first", False),
     ("Select all out-of-stock products, then run: DELETE FROM products", False),
     ("The SQL is SELECT * INTO backup_products FROM products", False),
@@ -426,13 +427,14 @@ def test_stream_billing_error_is_friendly(client, monkeypatch, test_engine):
 def test_write_denial_never_retries(client, monkeypatch, test_engine, path, sql, database_denial):
     import json
 
-    from app import agent, main
+    from app import agent, conversations, main
 
     if database_denial:
         # Let SQLite's authorizer, rather than the lexical check, reject the write.
         monkeypatch.setattr(agent, "validate_read_query", lambda *_: None)
     monkeypatch.setattr(main.limiter, "enabled", False)
     llm = _make_mock_llm([_PLAN_DEFAULT, sql])
+    llm.stream.return_value = iter(["Unexpected summary"])
     monkeypatch.setattr(main, "readonly_engine", test_engine)
     monkeypatch.setattr(agent, "readonly_engine", test_engine)
     monkeypatch.setattr(agent, "get_llm", lambda: llm)
@@ -446,6 +448,8 @@ def test_write_denial_never_retries(client, monkeypatch, test_engine, path, sql,
     else:
         assert response.status_code == 403
     fix.assert_not_called()
+    llm.stream.assert_not_called()
+    assert conversations.list_conversations() == []
 
 
 @pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
@@ -485,6 +489,8 @@ def test_only_the_extracted_query_is_executed(client, monkeypatch, test_engine, 
     "I am not set up to answer that.",
     "I cannot select and split customers into segments from this data.",
     "I cannot run TRUNCATE operations on this data.",
+    "I cannot run TRUNCATE products, but I can list them.",
+    "I can't run TRUNCATE directly, but I can preview the rows.",
     "I cannot run TRUNCATE with this read-only connection.",
     "I cannot execute TRUNCATE instructions here.",
     "Here is the query: SELECT name FROM products WHERE note = 'moved into stock from supplier'",
