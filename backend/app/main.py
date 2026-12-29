@@ -640,8 +640,8 @@ async def rename_conversation(conv_id: str, req: ConversationRename):
 # ------ Upload endpoints ------
 
 @app.post("/api/upload")
-async def upload_file(file: UploadFile):
-    """Upload a CSV, Excel or SQLite .db file."""
+async def upload_file(file: UploadFile, separator: dl.CsvSeparator | None = None, skip_blank_header: bool = False):
+    """Upload a CSV, Excel or SQLite file. Choose a separator to bypass CSV detection."""
     filename = file.filename or "upload"
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
@@ -650,12 +650,14 @@ async def upload_file(file: UploadFile):
             status_code=422,
             detail=f"Unsupported file type '.{ext}'. Accepted: .csv, .xlsx, .db",
         )
+    if ext != "csv" and (separator is not None or skip_blank_header):
+        raise HTTPException(status_code=422, detail="CSV format options only apply to .csv uploads.")
 
     content = await file.read()
 
     try:
         if ext == "csv":
-            result = dl.load_csv(content, filename)
+            result = dl.load_csv(content, filename, separator=separator, skip_blank_header=skip_blank_header)
         elif ext in ("xlsx", "xls"):
             result = dl.load_excel(content, filename)
         else:

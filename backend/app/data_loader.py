@@ -11,7 +11,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 from tempfile import gettempdir
-from typing import Any
+from typing import Any, Literal
 from unicodedata import decimal
 
 import pandas as pd
@@ -105,10 +105,9 @@ def _analyze_dataframe(df: pd.DataFrame) -> dict:
 # CSV loader
 # ---------------------------------------------------------------------------
 
-# A quote opens a quoted field only at the start of the field.
-# Possessive repeats (*+) keep no backtracking state: an unclosed quote can span the whole file.
-_QUOTED_FIELD = r'(?<![^,;\t\r\n])"(?:[^"]|"")*+"'
-_HEADER_RECORD = re.compile(rf"(?:{_QUOTED_FIELD}|[^\r\n])*+")
+CsvSeparator = Literal["comma", "semicolon", "tab"]
+_CSV_SEPARATORS = {"comma": ",", "semicolon": ";", "tab": "\t"}
+_CSV_SAMPLE_LINES = 32
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
@@ -126,38 +125,90 @@ def _decode_csv(content: bytes) -> str:
         return content.decode("cp1252")
 
 
-def _detect_separator(text: str) -> str:
-    """Use the header to propose separators and the first data row to break ambiguity."""
-    header = _HEADER_RECORD.match(text.lstrip(" ")).group()
-    unquoted = re.sub(_QUOTED_FIELD, "", header)
-    separators = (",", ";", "\t")
-    preferred = next((sep for sep in separators if sep in unquoted), ",")
-    if "," in unquoted or not any(sep != preferred and sep in header for sep in separators):
-        return preferred
-
-    # Quote boundaries depend on the separator being tested, not on every candidate.
-    with io.StringIO(text, newline="") as stream:
-        for separator in (preferred, *(sep for sep in separators if sep != preferred)):
-            if separator not in header:
-                continue
-            stream.seek(0)
-            rows = csv.reader(stream, delimiter=separator)
-            width = len(next(rows, []))
-            first_row = next((row for row in rows if row), [])
-            if width > 1 and len(first_row) >= width and not any(first_row[width:]):
-                return separator
-    return preferred
+def _line_start(text: str, offset: int) -> int:
+    return max(text.rfind("\r", 0, offset), text.rfind("\n", 0, offset)) + 1
 
 
-def _reject_extra_fields(text: str, separator: str, expected: int) -> None:
+def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, bool]:
+    """Compare header-supported separators on the same window of source lines."""
+    evidence: dict[str, set[int]] = {}
+    header_ends: dict[str, int] = {}
+    for separator in _CSV_SEPARATORS.values():
+        stream.seek(start)
+        rows = csv.reader(stream, delimiter=separator)
+        if len(next(rows, [])) < 2:
+            continue
+        header_ends[separator] = stream.tell()
+        support = evidence[separator] = set()
+        while rows.line_num < _CSV_SAMPLE_LINES:
+            line = rows.line_num + 1
+            row = next(rows, None)
+            if row is None:
+                break
+            # A short row is not evidence against a separator; extra fields still count.
+            if len(row) > 1:
+                support.add(line)
+
+    if len(evidence) < 2:
+        winner = next(iter(evidence), ",")
+        return winner, bool(evidence.get(winner))
+
+    candidates = set(evidence)
+    has_support = any(evidence.values())
+    for separator, support in evidence.items():
+        if has_support and not support:
+            continue
+        # A competing character found only inside properly quoted header fields
+        # is not a header separator. Only let a supported dialect explain it away.
+        sep = re.escape(separator)
+        header = text[start:header_ends[separator]]
+        unquoted = re.sub(rf'(?:^|(?<={sep}))"(?:[^"]|"")*+"(?=[{sep}\r\n]|$)', "", header)
+        candidates.difference_update(other for other in evidence if other in header and other not in unquoted)
+
+    # Prefer a separator only if it explains all the rows its rival does and more.
+    # Equal or independent evidence cannot be resolved from the sample.
+    winners = [sep for sep in candidates if not any(evidence[sep] < evidence[other] for other in candidates)]
+    if len(winners) != 1:
+        raise ValidationError("Ambiguous CSV separator. Retry with separator=comma, separator=semicolon, or separator=tab.")
+    winner = winners[0]
+    return winner, bool(evidence[winner])
+
+
+def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, skip_blank_header: bool) -> tuple[str, int]:
+    first_value = re.search(r"[^ \t\r\n]", text)
+    start = _line_start(text, first_value.start()) if first_value else len(text)
+    tab = text.find("\t", 0, start)
+
+    if separator is not None:
+        delimiter = _CSV_SEPARATORS[separator]
+        if delimiter == "\t" and tab != -1 and not skip_blank_header:
+            start = _line_start(text, tab)
+        return delimiter, start
+
+    if tab != -1 and start == len(text):
+        return "\t", _line_start(text, tab)
+
+    delimiter, supported = _detect_separator(text, stream, start)
+    if tab != -1 and (delimiter == "\t" or not supported):
+        raise ValidationError(
+            "Ambiguous CSV header: a leading blank line contains tabs. Retry with separator=tab to keep it, "
+            "separator=tab&skip_blank_header=true to skip it in TSV, or separator=comma or separator=semicolon for CSV."
+        )
+    return delimiter, start
+
+
+def _reject_extra_fields(stream: io.StringIO, separator: str, expected: int, skipped: int) -> None:
     """Reject rows with more values than the header: pandas would drop them or use them as index."""
-    rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
-    for number, row in enumerate(rows, start=1):
+    rows = csv.reader(stream, delimiter=separator)
+    next(rows, None)  # header
+    number = skipped + rows.line_num + 1
+    for row in rows:
         if any(row[expected:]):
             raise ValidationError(
                 f"CSV row {number} has {len(row)} fields but the header has {expected}; "
                 "check the separator and the quotes."
             )
+        number = skipped + rows.line_num + 1
 
 
 def _apply_decimal_comma(df: pd.DataFrame, text_df: pd.DataFrame) -> None:
@@ -175,31 +226,36 @@ def _apply_decimal_comma(df: pd.DataFrame, text_df: pd.DataFrame) -> None:
             df[column] = numbers
 
 
-def load_csv(content: bytes, filename: str) -> dict:
+def load_csv(
+    content: bytes, filename: str, *, separator: CsvSeparator | None = None, skip_blank_header: bool = False
+) -> dict:
     """Load, validate, and analyze a CSV file. Returns session data."""
     size_mb = len(content) / (1024 * 1024)
     logger.info("CSV upload | filename=%s | size=%.2fMB", filename, size_mb)
     if size_mb > MAX_FILE_SIZE_MB:
         logger.warning("CSV rejected: size %.2fMB exceeds limit %dMB", size_mb, MAX_FILE_SIZE_MB)
         raise ValidationError(f"File exceeds maximum size of {MAX_FILE_SIZE_MB}MB (got {size_mb:.1f}MB).")
+    if separator is not None and separator not in _CSV_SEPARATORS:
+        raise ValidationError("Choose separator=comma, separator=semicolon, or separator=tab.")
+    if skip_blank_header and separator != "tab":
+        raise ValidationError("skip_blank_header requires separator=tab.")
 
     try:
-        decoded = _decode_csv(content)
-        blank_prefix = re.match(r"(?:[ \t]*(?:\r\n|\r|\n))*", decoded)
-        text = decoded[blank_prefix.end():]
-        separator = _detect_separator(text)
-        if separator == "\t":
-            # A tab-only line is a header with empty fields in TSV, not a blank line.
-            empty_header = re.search(r"(?<![^\r\n])\t+(?=[\r\n])", blank_prefix.group())
-            if empty_header:
-                text = decoded[empty_header.start():]
-        # index_col=False: no column of the file ever becomes the index, which is not persisted.
-        options: dict[str, Any] = {"sep": separator, "index_col": False}
-        header = pd.read_csv(io.StringIO(text), nrows=0, **options)  # the header as pandas reads it
-        _reject_extra_fields(text, separator, len(header.columns))
-        df = pd.read_csv(io.StringIO(text), **options)
-        if separator == ";":
-            _apply_decimal_comma(df, pd.read_csv(io.StringIO(text), dtype=str, **options))
+        text = _decode_csv(content)
+        with io.StringIO(text, newline="") as stream:
+            delimiter, start = _csv_format(text, stream, separator, skip_blank_header)
+            skipped = text.count("\n", 0, start) + text.count("\r", 0, start) - text.count("\r\n", 0, start)
+            # index_col=False: no column of the file ever becomes the index, which is not persisted.
+            options: dict[str, Any] = {"sep": delimiter, "index_col": False}
+            stream.seek(start)
+            header = pd.read_csv(stream, nrows=0, **options)  # the header as pandas reads it
+            stream.seek(start)
+            _reject_extra_fields(stream, delimiter, len(header.columns), skipped)
+            stream.seek(start)
+            df = pd.read_csv(stream, **options)
+            if delimiter == ";":
+                stream.seek(start)
+                _apply_decimal_comma(df, pd.read_csv(stream, dtype=str, **options))
     except ValidationError:
         raise
     except Exception as exc:

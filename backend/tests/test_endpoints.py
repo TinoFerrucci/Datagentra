@@ -262,6 +262,57 @@ def test_upload_valid_csv_returns_200(client):
     assert "session_id" in data
 
 
+def test_upload_resolves_ambiguous_tab_prefix_without_renaming_file(client):
+    from app.data_loader import get_session, list_sessions
+
+    files = {"file": ("datos.csv", b"\t\nA\nB\n", "text/csv")}
+    before = set(list_sessions())
+
+    response = client.post("/api/upload", files=files)
+    assert response.status_code == 422
+    assert "separator=tab" in response.json()["detail"]
+    assert set(list_sessions()) == before
+
+    for separator, expected in (
+        ("tab", [{"Unnamed: 0": "A", "Unnamed: 1": ""}, {"Unnamed: 0": "B", "Unnamed: 1": ""}]),
+        ("comma", [{"A": "B"}]),
+    ):
+        response = client.post("/api/upload", params={"separator": separator}, files=files)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["preview_rows"] == expected
+        assert get_session(result["session_id"])["df"].fillna("").to_dict("records") == expected
+
+
+def test_upload_can_skip_a_blank_tab_header_explicitly(client):
+    response = client.post(
+        "/api/upload?separator=tab&skip_blank_header=true",
+        files={"file": ("datos.csv", b" \t \ncity\tprice\nA\t10\n", "text/csv")},
+    )
+    assert response.status_code == 200
+    assert response.json()["preview_rows"] == [{"city": "A", "price": 10}]
+
+
+def test_upload_can_select_semicolon_when_comma_also_fits(client):
+    response = client.post(
+        "/api/upload?separator=semicolon",
+        files={"file": ("data.csv", b"a,b;c\n1,2;3\n", "text/csv")},
+    )
+    assert response.status_code == 200
+    assert response.json()["preview_rows"] == [{"a,b": 1.2, "c": 3}]
+
+
+@pytest.mark.parametrize("params", [{"separator": "pipe"}, {"skip_blank_header": "true"}])
+def test_upload_rejects_invalid_csv_format_options(client, params):
+    from app.data_loader import list_sessions
+
+    before = set(list_sessions())
+    response = client.post("/api/upload", params=params, files={"file": ("data.csv", b"a,b\n1,2\n")})
+    assert response.status_code == 422
+    assert "separator" in str(response.json()["detail"])
+    assert set(list_sessions()) == before
+
+
 def test_upload_invalid_extension_returns_422(client):
     resp = client.post(
         "/api/upload",
@@ -289,6 +340,10 @@ def test_upload_valid_sqlite(client, tmp_path):
     conn.commit()
     conn.close()
     with open(db_path, "rb") as f:
+        invalid = client.post("/api/upload?separator=tab", files={"file": ("test.db", f, "application/octet-stream")})
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"] == "CSV format options only apply to .csv uploads."
+        f.seek(0)
         resp = client.post("/api/upload", files={"file": ("test.db", f, "application/octet-stream")})
     assert resp.status_code == 200
     assert resp.json()["source_type"] == "sqlite"
