@@ -267,8 +267,12 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
                     exact[other] <= decimal_comma and not partial[other] and not excess[other]
                 ):
                     losers.add(other)
-                elif other in spaced[separator] and separator not in spaced[other] and not excess[other] and (
-                    not partial[other] and exact[other] <= exact[separator]
+                elif other in spaced[separator] and separator not in spaced[other] and (
+                    # Short rows fill a narrower header by chance: it cannot beat a wider one.
+                    headers[separator][0] >= headers[other][0]
+                    and partial[other] | excess[other].keys() <= exact[separator]
+                    # A comma is common inside a value: one row of advantage is not enough for it.
+                    and (separator == ";" or len(exact[separator] - exact[other]) > 1)
                 ):
                     losers.add(other)
 
@@ -286,8 +290,8 @@ def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, 
     blank_header = _line_start(text, tab) if tab != -1 else start
     if tab != -1:
         # A blank tab line too narrow for the first row is a data row below the header.
-        _, first = next(_sample_records(stream, "\t", start), (start, []))
-        needed = max((index for index, value in enumerate(first) if value), default=0)
+        widest = max((len(row) for _, row in _sample_records(stream, "\t", start)), default=0)
+        needed = widest - 1
         for line in re.compile(r"[^\r\n]+").finditer(text, 0, start):
             if line[0].count("\t") >= max(needed, 1):
                 blank_header = line.start()
