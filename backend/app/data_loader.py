@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 from tempfile import gettempdir
@@ -107,7 +108,8 @@ def _analyze_dataframe(df: pd.DataFrame) -> dict:
 
 CsvSeparator = Literal["comma", "semicolon", "tab"]
 _CSV_SEPARATORS = {"comma": ",", "semicolon": ";", "tab": "\t"}
-_CSV_SAMPLE_LINES = 32
+_CSV_SAMPLE_ROWS = 32
+_CSV_SAMPLE_RECORD_CHARS = 256 * 1024
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
@@ -129,72 +131,178 @@ def _line_start(text: str, offset: int) -> int:
     return max(text.rfind("\r", 0, offset), text.rfind("\n", 0, offset)) + 1
 
 
+class _SampleLimit(Exception):
+    pass
+
+
+def _sample_records(stream: io.StringIO, separator: str, start: int, *, header: bool = False) -> Iterator[tuple[int, list[str]]]:
+    """Bound what a speculative reader can consume before it returns a record."""
+    stream.seek(start)
+    remaining: int | None = None
+    reached_eof = False
+
+    def read_line() -> str:
+        nonlocal remaining, reached_eof
+        if remaining is None:
+            # A single physical line can be a valid large record.
+            line = stream.readline()
+            remaining = max(0, _CSV_SAMPLE_RECORD_CHARS - len(line))
+        else:
+            continuation = stream.tell()
+            line = stream.readline(remaining + 1)
+            remaining -= len(line)
+            if remaining < 0:
+                raise _SampleLimit(continuation)
+        reached_eof = not line
+        return line
+
+    rows = csv.reader(iter(read_line, ""), delimiter=separator)
+    for _ in range(_CSV_SAMPLE_ROWS):
+        try:
+            while True:
+                offset = stream.tell()
+                remaining = None
+                row = next(rows, None)
+                if row is None or reached_eof:
+                    return
+                if row and (len(row) > 1 or row[0].strip()):
+                    break
+        except _SampleLimit:
+            if header:
+                raise
+            return
+        yield offset, row
+
+
 def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, bool]:
-    """Compare header-supported separators on the same window of source lines."""
-    evidence: dict[str, set[int]] = {}
-    header_ends: dict[str, int] = {}
+    """Compare widths on data records and use header quotes to resolve ties."""
+    headers: dict[str, tuple[int, int, set[str]]] = {}
     for separator in _CSV_SEPARATORS.values():
-        stream.seek(start)
-        rows = csv.reader(stream, delimiter=separator)
-        if len(next(rows, [])) < 2:
+        try:
+            _, header = next(_sample_records(stream, separator, start, header=True), (start, []))
+        except _SampleLimit as exc:
+            # A dialect that cannot close its quote is not a candidate. If it might
+            # close beyond the sample, require an explicit separator instead of guessing.
+            if text.find('"', exc.args[0]) != -1:
+                raise ValidationError(
+                    "Ambiguous CSV separator: a multiline header exceeds the sampling limit. "
+                    "Retry with separator=comma, separator=semicolon, or separator=tab."
+                ) from None
             continue
-        header_ends[separator] = stream.tell()
-        support = evidence[separator] = set()
-        while rows.line_num < _CSV_SAMPLE_LINES:
-            line = rows.line_num + 1
-            row = next(rows, None)
-            if row is None:
-                break
-            # A short row is not evidence against a separator; extra fields still count.
-            if len(row) > 1:
-                support.add(line)
-
-    if len(evidence) < 2:
-        winner = next(iter(evidence), ",")
-        return winner, bool(evidence.get(winner))
-
-    candidates = set(evidence)
-    has_support = any(evidence.values())
-    for separator, support in evidence.items():
-        if has_support and not support:
+        if len(header) < 2:
             continue
-        # A competing character found only inside properly quoted header fields
-        # is not a header separator. Only let a supported dialect explain it away.
+        end = stream.tell()
+        raw = text[start:end]
         sep = re.escape(separator)
-        header = text[start:header_ends[separator]]
-        unquoted = re.sub(rf'(?:^|(?<={sep}))"(?:[^"]|"")*+"(?=[{sep}\r\n]|$)', "", header)
-        candidates.difference_update(other for other in evidence if other in header and other not in unquoted)
+        unquoted = re.sub(rf'(?:^|(?<={sep})) *"(?:[^"]|"")*+"', "", raw)
+        hidden = {other for other in _CSV_SEPARATORS.values() if other in raw and other not in unquoted}
+        headers[separator] = (len(header), end, hidden)
 
-    # Prefer a separator only if it explains all the rows its rival does and more.
-    # Equal or independent evidence cannot be resolved from the sample.
-    winners = [sep for sep in candidates if not any(evidence[sep] < evidence[other] for other in candidates)]
+    if not headers:
+        return ",", False
+
+    exact: dict[str, set[int]] = {}
+    partial: dict[str, set[int]] = {}
+    excess: dict[str, dict[int, set[str]]] = {}
+    decimal_comma: set[int] = set()
+    numeric_comma: set[int] = set()
+    for separator, (width, end, _) in headers.items():
+        exact[separator], partial[separator], excess[separator] = set(), set(), {}
+        for offset, row in _sample_records(stream, separator, end):
+            surplus = row[width:]
+            if any(surplus):
+                excess[separator][offset] = {
+                    other for other in headers if any(other in field for field in surplus)
+                }
+            elif len(row) >= width:
+                exact[separator].add(offset)
+                if separator == "," and re.fullmatch(_EUROPEAN_NUMBER, row[-1].strip()):
+                    numeric_comma.add(offset)
+            elif len(row) > 1:
+                partial[separator].add(offset)
+            if separator == ";" and any(
+                "," in cell and re.fullmatch(_EUROPEAN_NUMBER, cell.strip()) for cell in row[:width]
+            ):
+                decimal_comma.add(offset)
+
+    backed = {sep for sep in headers if exact[sep] or partial[sep] or excess[sep]}
+    candidates = backed or set(headers)
+    losers = set()
+    for separator in candidates:
+        for other in candidates - {separator}:
+            if other in headers[separator][2]:
+                # A quote only explains rival records inside the header when the
+                # quoted interpretation also has evidence in its own data.
+                end = headers[separator][1]
+                rival = {offset for offset in exact[other] if offset >= end or separator not in backed}
+                # A full comma row with its own numeric value is evidence
+                # independent of the decimal commas shared by both candidates.
+                if separator == ";" and other == "," and not (rival - exact[separator]) & numeric_comma:
+                    rival -= decimal_comma
+                independent_excess = any(other not in delimiters for delimiters in excess[separator].values())
+                if (independent_excess and rival <= exact[separator] | excess[separator].keys()) or (
+                    len(rival) <= len(exact[separator])
+                    and (not excess[other] or excess[other].keys() <= exact[separator])
+                ):
+                    losers.add(other)
+                elif not independent_excess and exact[separator] | partial[separator] | excess[separator].keys() <= rival:
+                    losers.add(separator)
+            elif not excess[separator] and exact[separator] > exact[other]:
+                if separator == "\t" and (
+                    not excess[other] or (
+                        other == ";" and not exact[other]
+                        and all("\t" in delimiters for delimiters in excess[other].values())
+                    )
+                ) and exact[other] | partial[other] | excess[other].keys() <= exact[separator]:
+                    losers.add(other)
+                elif separator == ";" and other == "," and (
+                    exact[other] <= decimal_comma and not partial[other] and not excess[other]
+                ):
+                    losers.add(other)
+
+    winners = candidates - losers
     if len(winners) != 1:
         raise ValidationError("Ambiguous CSV separator. Retry with separator=comma, separator=semicolon, or separator=tab.")
-    winner = winners[0]
-    return winner, bool(evidence[winner])
+    winner = winners.pop()
+    return winner, winner in backed
 
 
 def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, skip_blank_header: bool) -> tuple[str, int]:
     first_value = re.search(r"[^ \t\r\n]", text)
     start = _line_start(text, first_value.start()) if first_value else len(text)
-    tab = text.find("\t", 0, start)
+    tab = text.rfind("\t", 0, start)
+    blank_header = _line_start(text, tab) if tab != -1 else start
 
     if separator is not None:
         delimiter = _CSV_SEPARATORS[separator]
-        if delimiter == "\t" and tab != -1 and not skip_blank_header:
-            start = _line_start(text, tab)
-        return delimiter, start
+        return delimiter, blank_header if delimiter == "\t" and not skip_blank_header else start
 
     if tab != -1 and start == len(text):
-        return "\t", _line_start(text, tab)
+        return "\t", blank_header
 
     delimiter, supported = _detect_separator(text, stream, start)
-    if tab != -1 and (delimiter == "\t" or not supported):
-        raise ValidationError(
-            "Ambiguous CSV header: a leading blank line contains tabs. Retry with separator=tab to keep it, "
-            "separator=tab&skip_blank_header=true to skip it in TSV, or separator=comma or separator=semicolon for CSV."
-        )
-    return delimiter, start
+    if tab == -1 or (delimiter != "\t" and supported):
+        return delimiter, start
+
+    if delimiter == "\t":
+        rows = _sample_records(stream, delimiter, start)
+        _, first = next(rows)
+        _, second = next(rows, (start, []))
+        # Numeric cells can distinguish data from a named header after padding.
+        first_is_numeric = any(re.fullmatch(_EUROPEAN_NUMBER, cell.strip().replace(".", ",", 1)) for cell in first)
+        if first_is_numeric:
+            return delimiter, blank_header
+        if second and len(second) < len(first) and any(
+            len(row) == len(first)
+            and any(re.fullmatch(_EUROPEAN_NUMBER, cell.strip().replace(".", ",", 1)) for cell in row)
+            for _, row in rows
+        ):
+            return delimiter, start
+
+    raise ValidationError(
+        "Ambiguous CSV header: a leading blank line contains tabs. Retry with separator=tab to keep it, "
+        "separator=tab&skip_blank_header=true to skip it in TSV, or separator=comma or separator=semicolon for CSV."
+    )
 
 
 def _reject_extra_fields(stream: io.StringIO, separator: str, expected: int, skipped: int) -> None:

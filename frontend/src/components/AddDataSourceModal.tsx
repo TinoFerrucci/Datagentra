@@ -144,8 +144,11 @@ function LocalTab({
         setStep('editing')
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed')
-      if (/\.csv$/i.test(file.name)) setFailedCsv(file)
+      const message = err instanceof Error ? err.message : 'Upload failed'
+      setError(message)
+      if (!options && /\.csv$/i.test(file.name) && /^Ambiguous CSV (separator|header)\b/.test(message)) {
+        setFailedCsv(file)
+      }
       setStep('drop')
     }
   }, [onUpload, onConfirm])
