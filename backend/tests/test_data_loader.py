@@ -277,6 +277,18 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"id, tag;code, qty\n1, a;b, 5\n2, c;d\n",
         # Nothing in the header tells the names apart from the separator.
         b"producto;precio,EUR\nTornillo,M4;10\nTuerca;20\n",
+        # The semicolon explains one row completely and the others in part: the comma cannot discard it.
+        b"ref; medidas,alto,ancho; precio\nA1; 10,20,30; 5\nA2; 11,21,31\nA3; 12,22,32\n",
+        # A comma first in the header does not make one short row enough.
+        "producto,código; precio\nTornillo,M4; 10\nTuerca,M5\n".encode(),
+        b"id, notes\tstatus\n1,note\topen\n2,other\tclosed,extra\n",
+        # Row numbers do not count when the semicolon reading shows decimal commas.
+        b"largo,cm; precio\n1,5; 10\n2,5\n",
+        # A wider header is not discarded when it splits every row, or for a winner other than the semicolon.
+        b"producto; precio,EUR; stock\nA; 10,50\nB; 20,50\n",
+        "nombre, notas, precio;EUR\nAna, liquidación; 10\nLuis, oferta; 20\n".encode(),
+        b"codigo, producto\tvariante, precio\nA, Tornillo\tM4\nB, Tuerca\tM5, 10, EUR\n",
+        b"codigo, producto;variante, precio\nA, Tornillo;M4\nB, Tuerca;M5, 10, EUR\n",
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
@@ -918,6 +930,15 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
             "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Eva,30\n",
             ["id", "name; surname; alias", "price"], 3,
         ),
+        # The rival is wider than the real header, but explains no row completely.
+        (
+            "id;nombre, apellido, alias, apodo;precio\n1;Ana;10\n2;Pérez, Juan;20\n3;Eva;30\n",
+            ["id", "nombre, apellido, alias, apodo", "precio"], 3,
+        ),
+        ("producto;precio, EUR, IVA\nTornillo, M4, zinc, inox;10\nTuerca;20\n", ["producto", "precio, EUR, IVA"], 2),
+        # The first name is plain, so the comma after it needs only one row of advantage.
+        ("id,notes; comments\n1,ok\n2,late; call back\n", ["id", "notes; comments"], 2),
+        ("id,description; details\n1,a; b\n2,c; d\n3,plain\n", ["id", "description; details"], 3),
     ],
 )
 def test_csv_prefers_the_separator_that_explains_more_rows(content, columns, rows):
