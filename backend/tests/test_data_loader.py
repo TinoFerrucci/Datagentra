@@ -227,7 +227,7 @@ def test_csv_separator_preserves_columns_and_values(content, expected):
         ),
         (
             "\t\nA\t10\nB\t20\n",
-            None,
+            "tab",
             [{"Unnamed: 0": "A", "Unnamed: 1": 10}, {"Unnamed: 0": "B", "Unnamed: 1": 20}],
             {"Unnamed: 0": "VARCHAR", "Unnamed: 1": "INT"},
         ),
@@ -260,6 +260,12 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"a,b;c\n1,2;3\n4,5;6\n", b"a,b;c\n1,2\n3;4\n", b"a,b;c\n3;4\n1,2\n",
         b"name,city\tregion\nAna,Paris\tNorth\nBob,NY,EXTRA\tEast\n",
         b"name,city,region;area\nLyon,South;France\nParis,North;France\n",
+        # A space after both separators does not tell which one belongs to the names.
+        b"id; nombre; precio, EUR\n1; Tornillo, M4; 10\n2; Tuerca, M4\n",
+        b"id, nombre; alias, ciudad\n1, Ana; Anita, Madrid\n2, Roberto; Beto\n",
+        b"id; nombre; precio, EUR\n1; Tornillo, M4; 10\nTuerca, M4\n",
+        # The rival has a short row of its own.
+        b"id; nombre; precio,EUR\n1; Tornillo,M4; 10\n2; Tuerca,M4\n",
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
@@ -409,7 +415,11 @@ def test_csv_compares_row_widths_and_preserves_records(content, expected):
      (b" \t \n\t\t\n", ["Unnamed: 0", "Unnamed: 1", "Unnamed: 2"])],
 )
 def test_tsv_keeps_last_blank_tab_header(prefix, columns, options):
-    result = load_csv(prefix + b"A\t10\nB\t20\n", "data.tsv", **options)
+    content = prefix + b"A\t10\nB\t20\n"
+    if not options:
+        with pytest.raises(ValidationError, match=r"Ambiguous CSV header.*separator=tab"):
+            load_csv(content, "data.tsv")
+    result = load_csv(content, "data.tsv", separator="tab")
     assert list(result["columns_info"]) == columns
     assert get_session(result["session_id"])["df"].fillna("").values.tolist() == [
         ["A", 10] + [""] * (len(columns) - 2), ["B", 20] + [""] * (len(columns) - 2),
@@ -693,3 +703,48 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         get_engine_for_session(csv_session).dispose()
     reader.dispose()
     assert seen == [(1, "a"), (2, "b")]
+
+
+@pytest.mark.parametrize(
+    ("content", "columns", "rows"),
+    [
+        ("nombre;ciudad, país;precio\nAna;París;10\nBob;Lyon, Francia;20\n", ["nombre", "ciudad, país", "precio"], 2),
+        ("producto;precio, EUR\nTornillo, M4;10\nTuerca;20\n", ["producto", "precio, EUR"], 2),
+        ("id,notes; comments\n1,ok\n2,late; call back\n3,fine\n", ["id", "notes; comments"], 3),
+    ],
+)
+def test_csv_prefers_the_separator_that_explains_more_rows(content, columns, rows):
+    result = load_csv(content.encode(), "data.csv")
+    assert list(result["columns_info"]) == columns
+    assert len(result["preview_rows"]) == rows
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"\t\t\ncountry\t2023\t2024\nSpain\t10\t11\nPeru\t12\t13\n",
+        b"\t\nname\t2024\nAna\t5\n",
+        b"\t\t\ncountry\t1\t2\nSpain\t10\t11\nPeru\t12\t13\n",
+        b"\t\nname\t1\nAna\t5\n",
+        # A shorter second row must not make the numeric names skip the question.
+        b"\t\t\ncountry\t1\t2\nSpain\t10\nPeru\t12\t13\n",
+        # Thousands separators are numbers too.
+        b"\t\t\nA\t1.234,50\t2.000,00\nB\nC\t1\t2\n",
+        b"\t\t\nA\t1,234.50\t2,000.00\nB\nC\t1\t2\n",
+    ],
+)
+def test_csv_numbers_after_a_blank_tab_line_are_ambiguous(content):
+    with pytest.raises(ValidationError, match=r"Ambiguous CSV header.*skip_blank_header=true"):
+        load_csv(content, "years.csv")
+
+
+def test_csv_quoted_empty_header_is_not_a_blank_line():
+    result = load_csv(b'""\na;b\nc;d\n', "data.csv")
+    assert result["preview_rows"] == [{"Unnamed: 0": "a;b"}, {"Unnamed: 0": "c;d"}]
+
+
+def test_tsv_keeps_a_wider_blank_header_above_a_blank_row():
+    result = load_csv(b"\t\t\n\t\nA\t10\t20\n", "data.tsv", separator="tab")
+    df = get_session(result["session_id"])["df"]
+    assert list(df.columns) == ["Unnamed: 0", "Unnamed: 1", "Unnamed: 2"]
+    assert df.fillna("").values.tolist() == [["", "", ""], ["A", 10, 20]]

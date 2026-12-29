@@ -112,6 +112,8 @@ _CSV_SAMPLE_ROWS = 32
 _CSV_SAMPLE_RECORD_CHARS = 256 * 1024
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
+# Any digits with dots or commas, whichever of the two marks the decimals.
+_ANY_NUMBER = r"[+-]?\d[\d.,]*(?:[eE][+-]?\d+)?"
 
 # The standard library stops at 128KB per field; the upload size limit already bounds it.
 csv.field_size_limit(2**31 - 1)
@@ -165,7 +167,8 @@ def _sample_records(stream: io.StringIO, separator: str, start: int, *, header: 
                 row = next(rows, None)
                 if row is None or reached_eof:
                     return
-                if row and (len(row) > 1 or row[0].strip()):
+                # A header written as "" is a column, not a blank line.
+                if row and (len(row) > 1 or row[0].strip() or (header and row == [""])):
                     break
         except _SampleLimit:
             if header:
@@ -177,6 +180,7 @@ def _sample_records(stream: io.StringIO, separator: str, start: int, *, header: 
 def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, bool]:
     """Compare widths on data records and use header quotes to resolve ties."""
     headers: dict[str, tuple[int, int, set[str]]] = {}
+    spaced: dict[str, set[str]] = {}
     for separator in _CSV_SEPARATORS.values():
         try:
             _, header = next(_sample_records(stream, separator, start, header=True), (start, []))
@@ -197,6 +201,10 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
         unquoted = re.sub(rf'(?:^|(?<={sep})) *"(?:[^"]|"")*+"', "", raw)
         hidden = {other for other in _CSV_SEPARATORS.values() if other in raw and other not in unquoted}
         headers[separator] = (len(header), end, hidden)
+        # A comma or semicolon always followed by a space reads as part of a column name.
+        spaced[separator] = {
+            other for other in ",;" if other in unquoted and not re.search(f"{other}(?! )", unquoted)
+        }
 
     if not headers:
         return ",", False
@@ -259,6 +267,10 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
                     exact[other] <= decimal_comma and not partial[other] and not excess[other]
                 ):
                     losers.add(other)
+                elif other in spaced[separator] and separator not in spaced[other] and not excess[other] and (
+                    not partial[other] and exact[other] <= exact[separator]
+                ):
+                    losers.add(other)
 
     winners = candidates - losers
     if len(winners) != 1:
@@ -272,6 +284,13 @@ def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, 
     start = _line_start(text, first_value.start()) if first_value else len(text)
     tab = text.rfind("\t", 0, start)
     blank_header = _line_start(text, tab) if tab != -1 else start
+    if tab != -1:
+        # A blank tab line too narrow for the first row is a data row below the header.
+        _, first = next(_sample_records(stream, "\t", start), (start, []))
+        needed = max((index for index, value in enumerate(first) if value), default=0)
+        for line in re.compile(r"[^\r\n]+").finditer(text, 0, start):
+            if line[0].count("\t") >= max(needed, 1):
+                blank_header = line.start()
 
     if separator is not None:
         delimiter = _CSV_SEPARATORS[separator]
@@ -288,13 +307,13 @@ def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, 
         rows = _sample_records(stream, delimiter, start)
         _, first = next(rows)
         _, second = next(rows, (start, []))
-        # Numeric cells can distinguish data from a named header after padding.
-        first_is_numeric = any(re.fullmatch(_EUROPEAN_NUMBER, cell.strip().replace(".", ",", 1)) for cell in first)
-        if first_is_numeric:
-            return delimiter, blank_header
-        if second and len(second) < len(first) and any(
+        # Numbers may be data below an unnamed header or the column names: only the user can tell.
+        first_has_numbers = any(
+            re.fullmatch(_ANY_NUMBER, cell.strip()) for cell in first
+        )
+        if not first_has_numbers and second and len(second) < len(first) and any(
             len(row) == len(first)
-            and any(re.fullmatch(_EUROPEAN_NUMBER, cell.strip().replace(".", ",", 1)) for cell in row)
+            and any(re.fullmatch(_ANY_NUMBER, cell.strip()) for cell in row)
             for _, row in rows
         ):
             return delimiter, start

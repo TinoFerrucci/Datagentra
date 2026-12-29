@@ -117,6 +117,38 @@ it.each([
   expect(vi.getTimerCount()).toBe(0)
 })
 
+it('keeps the separator options after a retry fails', async () => {
+  const file = new File(['a,b;c\n1,2;3\n4,5,6;7\n'], 'data.csv')
+  const rowError = 'CSV row 3 has 3 fields but the header has 2; check the separator and the quotes.'
+  const fetchUpload = vi.fn(async (url: string) => {
+    if (new URL(url).pathname !== '/api/upload') return Response.json({ sources: [], active: null })
+    const query = new URL(url).search
+    if (query === '?separator=semicolon') {
+      return Response.json({
+        session_id: 'csv-preview', source_type: 'csv', filename: file.name,
+        columns_info: { c: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ c: 3 }],
+      })
+    }
+    return Response.json({ detail: query ? rowError : 'Ambiguous CSV separator.' }, { status: 422 })
+  })
+  vi.stubGlobal('fetch', fetchUpload)
+  vi.useFakeTimers()
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([file])
+  render()
+  await clicks.get('Comma')!()
+
+  const error = render()
+  expect(error).toContain(rowError)
+  expect(error).toContain('Retry with a CSV separator')
+
+  await clicks.get('Semicolon')!()
+  expect(render()).toContain('Use this source')
+  clicks.get('Cancel')!()
+  expect(render()).not.toContain('Retry with a CSV separator')
+})
+
 it('keeps CSV format options off other file types after a rejection', async () => {
   const file = new File(['invalid'], 'data.xlsx')
   const fetchUpload = vi.fn(async (url: string) => {

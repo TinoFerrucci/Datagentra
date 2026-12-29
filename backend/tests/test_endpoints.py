@@ -284,10 +284,17 @@ def test_upload_resolves_ambiguous_tab_prefix_without_renaming_file(client):
         assert get_session(result["session_id"])["df"].fillna("").to_dict("records") == expected
 
 
-def test_upload_automatically_keeps_unnamed_tab_header(client):
-    from app.data_loader import get_session
+def test_upload_asks_before_keeping_an_unnamed_tab_header_over_numbers(client):
+    from app.data_loader import get_session, list_sessions
 
-    response = client.post("/api/upload", files={"file": ("data.csv", b"\t\nA\t10\nB\t20\n", "text/csv")})
+    before = set(list_sessions())
+    files = {"file": ("data.csv", b"\t\nA\t10\nB\t20\n", "text/csv")}
+    response = client.post("/api/upload", files=files)
+    assert response.status_code == 422
+    assert "separator=tab" in response.json()["detail"]
+    assert set(list_sessions()) == before
+
+    response = client.post("/api/upload", params={"separator": "tab"}, files=files)
     assert response.status_code == 200
     result = response.json()
     expected = [{"Unnamed: 0": "A", "Unnamed: 1": 10}, {"Unnamed: 0": "B", "Unnamed: 1": 20}]

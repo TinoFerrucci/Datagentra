@@ -129,13 +129,15 @@ function LocalTab({
   const upload = useCallback(async (file: File, options?: CsvUploadOptions) => {
     setStep('uploading')
     setError(null)
-    setFailedCsv(null)
+    // A retry keeps the options on screen until one of them loads the file.
+    if (!options) setFailedCsv(null)
     setProgress(20)
     try {
       const fakeProgress = setInterval(() => setProgress((p) => Math.min(p + 15, 85)), 300)
       const data = await onUpload(file, options).finally(() => clearInterval(fakeProgress))
       setProgress(100)
       setResult(data)
+      setFailedCsv(null)
 
       if (data.source_type === 'sqlite') {
         await onConfirm(data.session_id)
