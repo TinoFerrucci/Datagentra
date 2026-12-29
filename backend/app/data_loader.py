@@ -239,6 +239,7 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
     excess: dict[str, dict[int, set[str]]] = {}
     decimal_comma: set[int] = set()
     numeric_comma: set[int] = set()
+    numbered_comma: set[int] = set()
     for separator, (width, end, _) in headers.items():
         exact[separator], partial[separator], excess[separator] = set(), set(), {}
         for offset, row in _sample_records(stream, separator, end):
@@ -251,6 +252,8 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
                 exact[separator].add(offset)
                 if separator == "," and re.fullmatch(_EUROPEAN_NUMBER, row[-1].strip()):
                     numeric_comma.add(offset)
+                if separator == "," and row[0].strip().isdecimal():
+                    numbered_comma.add(offset)
             elif len(row) > 1:
                 partial[separator].add(offset)
             if separator == ";" and any(
@@ -293,11 +296,21 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
                 ):
                     losers.add(other)
                 elif other in spaced[separator] and separator not in spaced[other] and (
-                    # Short rows fill a narrower header by chance: it cannot beat a wider one.
-                    headers[separator][0] >= headers[other][0]
+                    # Short rows fill a narrower header by chance: it cannot beat a wider one. Only a semicolon
+                    # can, if that one has no full row and does not even split some of the semicolon's rows.
+                    (headers[separator][0] >= headers[other][0] or (
+                        separator == ";" and not exact[other]
+                        and exact[separator] - partial[other] - excess[other].keys()
+                    ))
                     and partial[other] | excess[other].keys() <= exact[separator]
-                    # A comma is common inside a value: one row of advantage is not enough for it.
-                    and (separator == ";" or len(exact[separator] - exact[other]) > 1)
+                    # A comma is common inside a value: it cannot discard a semicolon that has both full and
+                    # partial rows, and needs two rows of advantage unless its rows start with a row number.
+                    and (separator == ";" or (
+                        not (exact[other] and partial[other])
+                        and (len(exact[separator] - exact[other]) > 1 or (
+                            separator == "," and exact[separator] <= numbered_comma and not decimal_comma
+                        ))
+                    ))
                 ):
                     losers.add(other)
 
