@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,7 +23,9 @@ from app.data_loader import (
     get_engine_for_session,
     get_session,
     load_csv,
+    load_excel,
     load_sqlite,
+    persist_csv_session,
     rename_column,
 )
 
@@ -581,9 +584,10 @@ def _mock_llm(response: str) -> MagicMock:
     return mock
 
 
-def test_correction_rename_column():
+@pytest.mark.parametrize("template", ["{}", "Here's the rename.\n```javascript\n{}\n```\nRename complete."])
+def test_correction_rename_column(template):
     session_id = _make_rename_session()
-    llm = _mock_llm('{"action": "rename", "old_name": "col1", "new_name": "revenue"}')
+    llm = _mock_llm(template.format('{"action": "rename", "old_name": "col1", "new_name": "revenue"}'))
     with patch("app.llm_provider._llm_instance", llm):
         result = apply_correction(session_id, "rename col1 to revenue")
     assert "revenue" in result["columns_info"]
@@ -613,6 +617,149 @@ def test_correction_drop_column():
     with patch("app.llm_provider._llm_instance", llm):
         result2 = apply_correction(session_id, "elimina columna unnamed_0")
     assert "unnamed_0" not in result2["columns_info"]
+
+
+# ---------------------------------------------------------------------------
+# Editable file sources
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def read_edited_table(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.data_loader.gettempdir", lambda: str(tmp_path))
+
+    def read(session_id):
+        url = persist_csv_session(session_id)
+        with closing(sqlite3.connect(url.removeprefix("sqlite:///"))) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute('SELECT * FROM "editable"')]
+
+    return read
+
+
+@pytest.mark.parametrize("new_name", ["a", "A"])
+@pytest.mark.parametrize("correction", [False, True], ids=["direct", "correction"])
+def test_rename_collision_preserves_the_original_data(read_edited_table, correction, new_name):
+    upload = load_csv(b"a,b\n1,2\n", "editable.csv")
+    session_id = upload["session_id"]
+    llm = _mock_llm(f'{{"action": "rename", "old_name": "B", "new_name": "{new_name}"}}')
+
+    with patch("app.llm_provider._llm_instance", llm):
+        with pytest.raises(ValidationError, match="already exists"):
+            if correction:
+                apply_correction(session_id, "Rename b")
+            else:
+                rename_column(session_id, "b", new_name)
+
+    assert read_edited_table(session_id) == upload["preview_rows"] == [{"a": 1, "b": 2}]
+
+
+def test_rename_collision_returns_422_with_a_reason(test_app, read_edited_table):
+    upload = load_csv(b"a,b\n1,2\n", "editable.csv")
+    session_id = upload["session_id"]
+
+    response = test_app.post("/api/upload/rename-column", json={
+        "session_id": session_id, "old_name": "b", "new_name": "A",
+    })
+
+    assert response.status_code == 422
+    assert "already exists" in response.json()["detail"]
+    assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+def test_rename_allows_case_changes_and_distinct_non_ascii_names(read_edited_table):
+    upload = load_csv("id,É,b\n1,2,3\n".encode(), "editable.csv")
+    session_id = upload["session_id"]
+    rename_column(session_id, "id", "ID")
+    rename_column(session_id, "b", "é")
+
+    assert read_edited_table(session_id) == [{"ID": 1, "É": 2, "é": 3}]
+
+
+def test_correction_prefers_the_exact_non_ascii_name(read_edited_table):
+    session_id = load_csv("É,é\n1,2\n".encode(), "editable.csv")["session_id"]
+    llm = _mock_llm('{"action": "rename", "old_name": "é", "new_name": "other"}')
+
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Rename é to other")
+
+    assert read_edited_table(session_id) == [{"É": 1, "other": 2}]
+
+
+@pytest.mark.parametrize("source_type", ["csv", "xlsx"])
+def test_upload_disambiguates_colliding_headers_without_taking_a_suffix(read_edited_table, source_type):
+    if source_type == "csv":
+        upload = load_csv("ID,id,ID.1,É,é\n1,2,3,4,5\n".encode(), "editable.csv")
+    else:
+        workbook = io.BytesIO()
+        pd.DataFrame([[1, 2, 3, 4, 5]], columns=["ID", "id", "ID.1", "É", "é"]).to_excel(workbook, index=False)
+        upload = load_excel(workbook.getvalue(), "editable.xlsx")
+    assert list(upload["columns_info"]) == ["ID", "id.2", "ID.1", "É", "é"]
+    assert read_edited_table(upload["session_id"]) == [{"ID": 1, "id.2": 2, "ID.1": 3, "É": 4, "é": 5}]
+
+
+@pytest.mark.parametrize("operation", ["rename", "drop", "correction"])
+def test_excel_headers_are_text_and_editable(read_edited_table, operation):
+    workbook = io.BytesIO()
+    pd.DataFrame([[1, 2]], columns=[2023, 2024]).to_excel(workbook, index=False)
+    upload = load_excel(workbook.getvalue(), "editable.xlsx")
+    session_id = upload["session_id"]
+    assert list(upload["columns_info"]) == ["2023", "2024"]
+
+    expected = {"2024": 2}
+    if operation == "rename":
+        result = rename_column(session_id, "2023", "prior")
+        expected["prior"] = 1
+    elif operation == "drop":
+        result = drop_column(session_id, "2023")
+    else:
+        llm = _mock_llm(
+            '<think>Consider {"action": "drop"}.</think>\n'
+            'Here is the correction:\n```json\n'
+            '{"action": "rename", "old_name": "2023", "new_name": "prior"}\n```\n'
+            'This preserves the data.'
+        )
+        with patch("app.llm_provider._llm_instance", llm):
+            result = apply_correction(session_id, "Rename 2023 to prior")
+        expected["prior"] = 1
+
+    assert result["preview_rows"] == read_edited_table(session_id) == [expected]
+
+
+@pytest.mark.parametrize("new_name", ["", "a\0b"])
+def test_rename_to_an_invalid_name_preserves_the_original_data(read_edited_table, new_name):
+    session_id = load_csv(b"a\n1\n", "editable.csv")["session_id"]
+
+    with pytest.raises(ValidationError, match="Choose a non-empty column name"):
+        rename_column(session_id, "a", new_name)
+
+    assert read_edited_table(session_id) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("correction", [False, True], ids=["direct", "correction"])
+def test_drop_last_column_preserves_the_original_data(read_edited_table, correction):
+    session_id = load_csv(b"a\n1\n", "editable.csv")["session_id"]
+    llm = _mock_llm('{"action": "drop", "column": "a"}')
+
+    with patch("app.llm_provider._llm_instance", llm):
+        with pytest.raises(ValidationError, match="last column"):
+            if correction:
+                apply_correction(session_id, "Drop a")
+            else:
+                drop_column(session_id, "a")
+
+    assert read_edited_table(session_id) == [{"a": 1}]
+
+
+def test_failed_preview_preserves_the_original_data(read_edited_table):
+    upload = load_csv(b"a,b\n1,2\n", "editable.csv")
+    session_id = upload["session_id"]
+    with patch.object(pd.DataFrame, "to_dict", side_effect=ValueError("preview failed")):
+        with pytest.raises(ValueError, match="preview failed"):
+            rename_column(session_id, "b", "c")
+
+    session = get_session(session_id)
+    assert list(session["columns_info"]) == ["a", "b"]
+    assert session["preview_rows"] == read_edited_table(session_id) == [{"a": 1, "b": 2}]
 
 
 # ---------------------------------------------------------------------------

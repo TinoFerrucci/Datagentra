@@ -286,9 +286,9 @@ function LocalTab({
       </div>
 
       {error && (
-        <div className="flex gap-2 items-start p-3 rounded-lg bg-destructive/5 border border-destructive/25 text-xs text-destructive">
+        <div role="alert" className="flex gap-2 items-start p-3 rounded-lg bg-destructive/5 border border-destructive/25 text-xs text-destructive">
           <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-          <span>{error}</span>
+          <span className="min-w-0 break-words">{error}</span>
         </div>
       )}
 
@@ -305,10 +305,12 @@ function LocalTab({
                 name={colName}
                 info={info}
                 onRename={async (oldName, newName) => {
+                  setError(null)
                   const updated = await onRenameColumn(result!.session_id, oldName, newName)
                   setResult(updated)
                 }}
                 onDrop={async (col) => {
+                  setError(null)
                   const updated = await onDropColumn(result!.session_id, col)
                   setResult(updated)
                 }}
@@ -373,8 +375,8 @@ function ColumnRow({
     try {
       await onRename(name, trimmed)
       setEditing(false)
-    } catch {
-      onError(`Failed to rename "${name}"`)
+    } catch (err) {
+      onError(err instanceof Error ? err.message : `Failed to rename "${name}"`)
       setDraft(name)
     } finally {
       setLoading(false)
@@ -385,8 +387,8 @@ function ColumnRow({
     setLoading(true)
     try {
       await onDrop(name)
-    } catch {
-      onError(`Failed to drop "${name}"`)
+    } catch (err) {
+      onError(err instanceof Error ? err.message : `Failed to drop "${name}"`)
     } finally {
       setLoading(false)
     }
