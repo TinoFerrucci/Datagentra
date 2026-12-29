@@ -65,6 +65,121 @@ _PLAN_DEFAULT = (
 )
 
 
+@pytest.fixture
+def ask_model(monkeypatch, test_engine):
+    from app import agent, llm_provider, main
+
+    llm = _make_mock_llm([_PLAN_DEFAULT, "SELECT name FROM products ORDER BY id", "Summary.", "table"])
+    llm.stream.return_value = ["Summary."]
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    monkeypatch.setattr(main, "_active_source", {"id": "sqlite_default", "type": "sqlite"})
+    for module in (agent, main):
+        monkeypatch.setattr(module, "readonly_engine", test_engine)
+    # run_pipeline imports get_llm from llm_provider when it is called.
+    llm.factory = MagicMock(return_value=llm)
+    for module in (agent, llm_provider, main):
+        monkeypatch.setattr(module, "get_llm", llm.factory)
+    return llm
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize("continue_conversation", [False, True])
+@pytest.mark.parametrize("sends_session_id", [False, True])
+def test_ask_rejects_unavailable_source(
+    client, ask_model, monkeypatch, path, continue_conversation, sends_session_id
+):
+    import json
+
+    from app import main
+
+    payload = {"question": "List products"}
+    if sends_session_id:
+        payload["session_id"] = "unavailable-source"
+    else:
+        main._active_source.update(id="unavailable-source", type="postgres")
+    if continue_conversation:
+        conversation_id = client.post("/api/conversations").json()["id"]
+        payload["conversation_id"] = conversation_id
+        conversation_path = f"/api/conversations/{conversation_id}"
+        previous_conversation = client.get(conversation_path).json()
+    previous_conversations = client.get("/api/conversations").json()
+    # The lost source must be reported even when the history cannot be read.
+    history = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+    monkeypatch.setattr(main.conv, "get_recent_history", history)
+
+    response = client.post(path, json=payload)
+
+    detail = "This data source is no longer available. Upload it again or reconnect it."
+    if path == "/api/ask":
+        assert response.status_code == 404, response.text
+        assert response.json() == {"detail": detail}
+    else:
+        assert response.status_code == 200, response.text
+        assert [json.loads(line) for line in response.text.splitlines()] == [
+            {"event": "error", "code": "source_unavailable", "detail": detail},
+        ]
+    history.assert_not_called()
+    ask_model.factory.assert_not_called()
+    ask_model.invoke.assert_not_called()
+    ask_model.stream.assert_not_called()
+    assert client.get("/api/conversations").json() == previous_conversations
+    if continue_conversation:
+        assert client.get(conversation_path).json() == previous_conversation
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize("source", ["sqlite_default", "external-source", None, "csv", "db"])
+def test_ask_queries_selected_source(client, ask_model, monkeypatch, tmp_path, path, source):
+    import json
+
+    from app import data_loader, database, main
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+    session_id = source
+    if source in ("csv", "db"):
+        content = b"id,name\n1,Uploaded product\n2,Uploaded product\n"
+        if source == "db":
+            db_path = tmp_path / "upload.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT)")
+            conn.execute("INSERT INTO products VALUES (1,'Uploaded product'),(2,'Uploaded product')")
+            conn.commit()
+            conn.close()
+            content = db_path.read_bytes()
+        upload = client.post("/api/upload", files={"file": (f"products.{source}", content)})
+        assert upload.status_code == 200, upload.text
+        session_id = upload.json()["session_id"]
+
+    external_engine = _make_test_engine()
+    with external_engine.begin() as conn:
+        conn.execute(text("UPDATE products SET name = 'External product'"))
+    monkeypatch.setitem(database._external_connections, "external-source", {"engine": external_engine})
+    # An explicit default must win over an active external source. When omitted,
+    # keep the existing convention of using the active source.
+    if source != "external-source":
+        monkeypatch.setattr(main, "_active_source", {"id": "external-source", "type": "postgres"})
+
+    payload = {"question": "List products"}
+    if session_id is not None:
+        payload["session_id"] = session_id
+    response = client.post(path, json=payload)
+
+    assert response.status_code == 200, response.text
+    if path == "/api/ask":
+        result = response.json()
+    else:
+        result = json.loads(response.text.splitlines()[-1])
+        assert result["event"] == "done", response.text
+    expected_source = session_id or "external-source"
+    assert result["source"] == expected_source
+    expected_rows = {
+        "sqlite_default": [["Prod A"], ["Prod B"]],
+        "csv": [["Uploaded product"]] * 2,
+        "db": [["Uploaded product"]] * 2,
+    }.get(source, [["External product"]] * 2)
+    assert result["rows"] == expected_rows
+
+
 def test_ask_returns_required_fields(test_engine):
     mock_llm = _make_mock_llm([
         _PLAN_DEFAULT,
@@ -655,13 +770,13 @@ def test_confirmed_upload_is_the_source_everywhere(client, monkeypatch, test_eng
 @pytest.mark.parametrize("db_type", ["postgres", "mysql"])
 @pytest.mark.parametrize("sends_session_id", [False, True])
 def test_ask_queries_the_external_connection(client, monkeypatch, test_engine, path, db_type, sends_session_id):
-    from app import main
+    from app import database, main
 
     _use_default_source(monkeypatch, test_engine)
     external = _make_test_engine()
     with external.begin() as conn:
         conn.execute(text("UPDATE products SET name = 'External ' || name"))
-    monkeypatch.setattr(main, "get_external_engine", lambda conn_id: external if conn_id == "ext_1" else None)
+    monkeypatch.setitem(database._external_connections, "ext_1", {"engine": external})
     if sends_session_id:
         body = {"session_id": "ext_1"}
     else:

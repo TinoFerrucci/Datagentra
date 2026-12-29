@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { logger } from '@/lib/logger'
 import { parseNdjsonChunk } from '@/lib/ndjson'
 
@@ -195,12 +195,13 @@ export type StreamEvent =
   | {
       event: 'error'
       detail: string
+      code?: 'source_unavailable'
       db_error?: string
       sql?: string
     }
 
 class AskStreamError extends Error {
-  constructor(detail: string, readonly dbError?: string, readonly failedSql?: string) {
+  constructor(detail: string, readonly dbError?: string, readonly failedSql?: string, readonly code?: string) {
     super(detail)
   }
 }
@@ -384,7 +385,7 @@ export async function consumeAskStream(
           event.conversation_id,
         )
       } else if (event.event === 'error') {
-        throw new AskStreamError(event.detail, event.db_error, event.sql)
+        throw new AskStreamError(event.detail, event.db_error, event.sql, event.code)
       }
     }
   }
@@ -497,10 +498,23 @@ export function useDatagentra() {
   // Data sources / schema
   // ---------------------------------------------------------------------------
 
+  // Only the latest request may write: a slow reload must not undo a newer selection.
+  const sourcesRequest = useRef(0)
+  const schemaRequest = useRef(0)
+
+  const selectSource = useCallback((source: { id: string; type: string }) => {
+    sourcesRequest.current++
+    schemaRequest.current++
+    setActiveSourceState(source)
+  }, [])
+
   const fetchDataSources = useCallback(async () => {
+    const request = ++sourcesRequest.current
     try {
       const res = await fetch(`${API_URL}/api/datasource`)
+      if (!res.ok) throw new Error(`Request failed (${res.status})`)
       const data = await res.json()
+      if (request !== sourcesRequest.current) return
       setDataSources(data.sources)
       setActiveSourceState(data.active)
     } catch (err) {
@@ -509,9 +523,11 @@ export function useDatagentra() {
   }, [])
 
   const fetchSchema = useCallback(async () => {
+    const request = ++schemaRequest.current
     try {
       const res = await fetch(`${API_URL}/api/schema`)
       const data = await res.json()
+      if (request !== schemaRequest.current) return
       setSchema(data.tables || {})
     } catch {
       // ignore
@@ -605,10 +621,12 @@ export function useDatagentra() {
     const t0 = performance.now()
     logger.info('Ask started', { question, convId: activeConversationId, source: activeSource?.id })
 
+    const sessionId = activeSource?.id !== 'sqlite_default' ? activeSource?.id : undefined
+
     try {
       const body: Record<string, unknown> = { question }
-      if (activeSource && activeSource.type !== 'sqlite' && activeSource.type !== 'postgres') {
-        body.session_id = activeSource.id
+      if (sessionId) {
+        body.session_id = sessionId
       }
       if (activeConversationId) {
         body.conversation_id = activeConversationId
@@ -653,6 +671,14 @@ export function useDatagentra() {
         ? { dbError: err.dbError, failedSql: err.failedSql }
         : {}
       logger.error('Ask failed', { question, error: msg, durationMs: performance.now() - t0 })
+      if (err instanceof AskStreamError && err.code === 'source_unavailable') {
+        // The server lost that source (e.g. it restarted). Forget it first, in case reloading fails.
+        setDataSources((prev) => prev.filter((s) => s.id !== sessionId))
+        setActiveSourceState((prev) => (prev?.id === sessionId ? { id: 'sqlite_default', type: 'sqlite' } : prev))
+        setSchema({})
+        fetchDataSources()
+        fetchSchema()
+      }
       setMessages((prev) => {
         const hasPlaceholder = prev.some((m) => m.id === agentId)
         if (hasPlaceholder) {
@@ -671,7 +697,7 @@ export function useDatagentra() {
     } finally {
       setIsLoading(false)
     }
-  }, [activeSource, activeConversationId, fetchConversations])
+  }, [activeSource, activeConversationId, fetchConversations, fetchDataSources, fetchSchema])
 
   // ---------------------------------------------------------------------------
   // File uploads
@@ -714,10 +740,10 @@ export function useDatagentra() {
     })
     if (!res.ok) throw new Error('Confirm failed')
     const data = await res.json()
-    setActiveSourceState(data.active_source)
+    selectSource(data.active_source)
     await fetchDataSources()
     await fetchSchema()
-  }, [fetchDataSources, fetchSchema])
+  }, [selectSource, fetchDataSources, fetchSchema])
 
   const renameColumn = useCallback(async (sessionId: string, oldName: string, newName: string): Promise<UploadResult> => {
     const res = await fetch(`${API_URL}/api/upload/rename-column`, {
@@ -761,10 +787,10 @@ export function useDatagentra() {
       throw new Error('Switch failed')
     }
     const data = await res.json()
-    setActiveSourceState(data.active_source)
+    selectSource(data.active_source)
     await fetchSchema()
     await fetchDataSources()
-  }, [fetchSchema, fetchDataSources])
+  }, [selectSource, fetchSchema, fetchDataSources])
 
   const connectDatabase = useCallback(async (params: {
     db_type: string
