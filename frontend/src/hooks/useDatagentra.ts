@@ -107,6 +107,11 @@ export interface UploadResult {
   columns_info: Record<string, unknown>
 }
 
+export interface CsvUploadOptions {
+  separator: 'comma' | 'semicolon' | 'tab'
+  skipBlankHeader?: boolean
+}
+
 export interface SchemaColumn {
   name: string
   type: string
@@ -716,11 +721,17 @@ export function useDatagentra() {
   // File uploads
   // ---------------------------------------------------------------------------
 
-  const uploadFile = useCallback(async (file: File): Promise<UploadResult> => {
+  const uploadFile = useCallback(async (file: File, options?: CsvUploadOptions): Promise<UploadResult> => {
     logger.info('File upload started', { filename: file.name, sizeMB: (file.size / 1024 / 1024).toFixed(2) })
     const formData = new FormData()
     formData.append('file', file)
-    const res = await fetch(`${API_URL}/api/upload`, { method: 'POST', body: formData })
+    const params = new URLSearchParams()
+    if (options) {
+      params.set('separator', options.separator)
+      if (options.skipBlankHeader) params.set('skip_blank_header', 'true')
+    }
+    const query = params.toString()
+    const res = await fetch(`${API_URL}/api/upload${query ? `?${query}` : ''}`, { method: 'POST', body: formData })
     if (!res.ok) {
       const err = await res.json()
       logger.error('File upload failed', { filename: file.name, error: err.detail })

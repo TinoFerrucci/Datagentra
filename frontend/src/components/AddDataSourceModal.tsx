@@ -6,7 +6,7 @@ import {
   ChevronDown, ChevronUp, HardDrive,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import type { ExternalConnection, UploadResult } from '@/hooks/useDatagentra'
+import type { CsvUploadOptions, ExternalConnection, UploadResult } from '@/hooks/useDatagentra'
 
 interface AddDataSourceModalProps {
   onClose: () => void
@@ -20,7 +20,7 @@ interface AddDataSourceModalProps {
     name?: string
   }) => Promise<ExternalConnection>
   onSwitchSource: (sourceId: string) => Promise<void>
-  onUpload: (file: File) => Promise<UploadResult>
+  onUpload: (file: File, options?: CsvUploadOptions) => Promise<UploadResult>
   onConfirm: (sessionId: string) => Promise<void>
   onRenameColumn: (sessionId: string, oldName: string, newName: string) => Promise<UploadResult>
   onDropColumn: (sessionId: string, columnName: string) => Promise<UploadResult>
@@ -100,13 +100,20 @@ export function AddDataSourceModal({
 
 type LocalStep = 'drop' | 'uploading' | 'editing' | 'confirming' | 'done'
 
+const CSV_RETRY_OPTIONS: [string, CsvUploadOptions][] = [
+  ['Comma', { separator: 'comma' }],
+  ['Semicolon', { separator: 'semicolon' }],
+  ['Tab (keep blank header)', { separator: 'tab' }],
+  ['Tab (skip blank header)', { separator: 'tab', skipBlankHeader: true }],
+]
+
 function LocalTab({
   onUpload,
   onConfirm,
   onRenameColumn,
   onDropColumn,
 }: {
-  onUpload: (file: File) => Promise<UploadResult>
+  onUpload: AddDataSourceModalProps['onUpload']
   onConfirm: (sessionId: string) => Promise<void>
   onRenameColumn: (sessionId: string, oldName: string, newName: string) => Promise<UploadResult>
   onDropColumn: (sessionId: string, columnName: string) => Promise<UploadResult>
@@ -115,19 +122,18 @@ function LocalTab({
   const [progress, setProgress] = useState(0)
   const [result, setResult] = useState<UploadResult | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [failedCsv, setFailedCsv] = useState<File | null>(null)
 
   const isEditable = result?.source_type === 'csv' || result?.source_type === 'xlsx'
 
-  const onDrop = useCallback(async (accepted: File[]) => {
-    const file = accepted[0]
-    if (!file) return
+  const upload = useCallback(async (file: File, options?: CsvUploadOptions) => {
     setStep('uploading')
     setError(null)
+    setFailedCsv(null)
     setProgress(20)
     try {
       const fakeProgress = setInterval(() => setProgress((p) => Math.min(p + 15, 85)), 300)
-      const data = await onUpload(file)
-      clearInterval(fakeProgress)
+      const data = await onUpload(file, options).finally(() => clearInterval(fakeProgress))
       setProgress(100)
       setResult(data)
 
@@ -139,9 +145,14 @@ function LocalTab({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed')
+      if (/\.csv$/i.test(file.name)) setFailedCsv(file)
       setStep('drop')
     }
   }, [onUpload, onConfirm])
+
+  const onDrop = useCallback((accepted: File[]) => {
+    if (accepted[0]) return upload(accepted[0])
+  }, [upload])
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
@@ -200,10 +211,28 @@ function LocalTab({
           <p className="text-[11px] text-muted-foreground mt-1">Max 50 MB</p>
         </div>
         {error && (
-          <div className="flex gap-2 items-start p-3 rounded-lg bg-destructive/5 border border-destructive/25 text-sm text-destructive">
+          <div role="alert" className="flex gap-2 items-start p-3 rounded-lg bg-destructive/5 border border-destructive/25 text-sm text-destructive">
             <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
             <span>{error}</span>
           </div>
+        )}
+        {failedCsv && (
+          <fieldset className="min-w-0 space-y-2">
+            <legend className="text-sm font-medium">Retry with a CSV separator</legend>
+            <p className="truncate text-xs text-muted-foreground" title={failedCsv.name}>{failedCsv.name}</p>
+            <div className="grid grid-cols-2 gap-2">
+              {CSV_RETRY_OPTIONS.map(([label, options]) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => upload(failedCsv, options)}
+                  className="px-2 py-2 rounded-lg border border-border text-sm font-medium hover:bg-muted focus-visible:ring-2 focus-visible:ring-accent transition-colors"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </fieldset>
         )}
       </div>
     )

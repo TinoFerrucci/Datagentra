@@ -204,6 +204,7 @@ def test_csv_tab_separated():
         ('status;"not,available"\n1,2\n', {'status;"not': 1, 'available"': 2}),
         ("ciudad;regi\u00f3n\tprecio\nA\t10\n", {"ciudad;regi\u00f3n": "A", "precio": 10}),
         ('name;"price, EUR"\nA;1,50\n', {"name": "A", "price, EUR": 1.5}),
+        ('name; "price, EUR"\nA;10\n', {"name": "A", ' "price, EUR"': 10}),
         ("\tfirst\tsecond\nA\tB\tC\n", {"Unnamed: 0": "A", "first": "B", "second": "C"}),
     ],
 )
@@ -215,27 +216,138 @@ def test_csv_separator_preserves_columns_and_values(content, expected):
 
 
 @pytest.mark.parametrize(
-    ("content", "expected", "types"),
+    ("content", "separator", "expected", "types"),
     [
         (
             'nombre;"precio, EUR"\nA;1,50;\nB;2,75\n',
+            None,
             [{"nombre": "A", "precio, EUR": 1.5}, {"nombre": "B", "precio, EUR": 2.75}],
             {"nombre": "VARCHAR", "precio, EUR": "FLOAT"},
         ),
         (
             "\t\nA\t10\nB\t20\n",
+            "tab",
             [{"Unnamed: 0": "A", "Unnamed: 1": 10}, {"Unnamed: 0": "B", "Unnamed: 1": 20}],
             {"Unnamed: 0": "VARCHAR", "Unnamed: 1": "INT"},
         ),
     ],
 )
-def test_csv_separator_preserves_empty_fields(content, expected, types):
-    result = load_csv(content.encode(), "empty_fields.csv")
+def test_csv_separator_preserves_empty_fields(content, separator, expected, types):
+    result = load_csv(content.encode(), "empty_fields.csv", separator=separator)
     columns = result["columns_info"]
     assert list(columns) == list(types)
     assert {name: info["dtype"] for name, info in columns.items()} == types
     assert result["preview_rows"] == expected
     assert get_session(result["session_id"])["df"].to_dict("records") == expected
+
+
+def test_csv_ambiguous_header_preserves_short_first_row():
+    content = 'nombre;"precio, EUR"\nP\u00e9rez, Ana\nB;2,75\n'
+    result = load_csv(content.encode(), "short.csv")
+    df = get_session(result["session_id"])["df"]
+    expected = [
+        {"nombre": "P\u00e9rez, Ana", "precio, EUR": ""},
+        {"nombre": "B", "precio, EUR": 2.75},
+    ]
+    assert result["preview_rows"] == expected
+    assert df.fillna("").to_dict("records") == expected
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"a,b;c\n1,2;3\n4,5;6\n", b"a,b;c\n1,2\n3;4\n", b"a,b;c\n3;4\n1,2\n"],
+)
+def test_csv_rejects_competing_separators_instead_of_guessing(content):
+    with pytest.raises(ValidationError, match=r"Ambiguous CSV separator.*separator=comma.*semicolon"):
+        load_csv(content, "data.csv")
+
+
+@pytest.mark.parametrize("filename", ["data.csv", "data.tsv"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"\t\nA\nB\n",
+        b" \t \nA\t10\n",
+        b" \t \ncity\tprice\nA\t10\n",
+        b"\t\nA\t10\nB\t20\n",
+        b"\t\nLast, First\nAlice\nBob\n",
+    ],
+)
+def test_csv_rejects_an_ambiguous_tab_header_regardless_of_filename(content, filename):
+    with pytest.raises(ValidationError, match=r"Ambiguous.*separator=tab.*skip_blank_header=true"):
+        load_csv(content, filename)
+
+
+@pytest.mark.parametrize(
+    ("content", "row"),
+    [
+        (b'nombre;"precio, EUR"\nA;1,50;EXTRA\nB;2,75\n', 2),
+        (b"\n\nnombre;precio\nA;10;valor\n", 4),
+        (b'\r\n"product\nname";price\r\nA;10;extra\r\n', 4),
+    ],
+)
+def test_csv_reports_extra_fields_without_changing_separator_or_row_number(content, row):
+    with pytest.raises(ValidationError, match=rf"CSV row {row} has 3 fields but the header has 2"):
+        load_csv(content, "extra.csv")
+
+
+@pytest.mark.parametrize(
+    ("content", "columns", "expected"),
+    [
+        (b"\t\nA\nB\n", ["Unnamed: 0", "Unnamed: 1"], [["A", ""], ["B", ""]]),
+        (b" \t \nA\t10\n", [" ", " .1"], [["A", 10]]),
+    ],
+)
+def test_tsv_preserves_whitespace_header(content, columns, expected):
+    result = load_csv(content, "blank-header.csv", separator="tab")
+    df = get_session(result["session_id"])["df"]
+    assert list(df.columns) == columns
+    assert df.fillna("").values.tolist() == expected
+    assert result["preview_rows"] == [dict(zip(columns, row, strict=True)) for row in expected]
+
+
+def test_csv_tab_only_file_preserves_unnamed_columns():
+    result = load_csv(b"\t\n", "datos.csv")
+    df = get_session(result["session_id"])["df"]
+    assert list(df.columns) == ["Unnamed: 0", "Unnamed: 1"]
+    assert df.empty
+    assert result["preview_rows"] == []
+
+
+@pytest.mark.parametrize(
+    ("content", "options", "expected"),
+    [
+        (
+            b"city;region\tprice\nA\t10\nB;C\t20\n",
+            {},
+            [{"city;region": "A", "price": 10}, {"city;region": "B;C", "price": 20}],
+        ),
+        (b"\t\nname\nAlice\nBob\n", {"separator": "comma"}, [{"name": "Alice"}, {"name": "Bob"}]),
+        (b" \t \ncity\tprice\nA\t10\n", {"separator": "tab", "skip_blank_header": True}, [{"city": "A", "price": 10}]),
+    ],
+)
+def test_csv_preserves_named_header_and_rows(content, options, expected):
+    result = load_csv(content, "named.csv", **options)
+    assert list(result["columns_info"]) == list(expected[0])
+    assert result["preview_rows"] == expected
+    assert get_session(result["session_id"])["df"].to_dict("records") == expected
+
+
+def test_tsv_extra_fields_after_ignored_prefix_report_original_row():
+    with pytest.raises(ValidationError, match=r"CSV row 3 has 3 fields but the header has 2"):
+        load_csv(b" \t \r\ncity\tprice\r\nA\t10\tEXTRA\r\n", "extra.csv", separator="tab", skip_blank_header=True)
+
+
+def test_csv_large_blank_prefix_does_not_exhaust_memory():
+    content = b"\n" * 250_000 + b"a,b\n1,2\n"
+    tracemalloc.start()
+    try:
+        result = load_csv(content, "blank-prefix.csv")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert result["preview_rows"] == [{"a": 1, "b": 2}]
+    assert peak < 20 * len(content)
 
 
 def test_csv_decimal_comma_with_unicode_digits():

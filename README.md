@@ -178,7 +178,7 @@ flowchart LR
 | `GET` | `/api/openai/models/current` | List OpenAI GPT models using the stored key |
 | `POST` | `/api/openai/models` | Validate an OpenAI API key and list available GPT models |
 | `GET` | `/api/ollama/models` | List models available in the local Ollama instance |
-| `POST` | `/api/upload` | Upload a CSV, Excel (`.xlsx`/`.xls`), or SQLite `.db` file |
+| `POST` | `/api/upload` | Upload a CSV, Excel (`.xlsx`/`.xls`), or SQLite `.db` file; optional CSV query parameters: `separator` and `skip_blank_header` |
 | `POST` | `/api/upload/fix` | Apply a natural-language correction to an uploaded CSV |
 | `POST` | `/api/upload/rename-column` | Rename a column in the upload preview |
 | `POST` | `/api/upload/drop-column` | Drop a column from the upload preview |
@@ -192,6 +192,11 @@ flowchart LR
 | `DELETE` | `/api/conversations/{conv_id}` | Delete a conversation |
 | `PATCH` | `/api/conversations/{conv_id}` | Rename a conversation |
 | `POST` | `/api/logs` | Receive browser log entries for unified backend logging |
+
+### Ambiguous CSV uploads
+
+Send the file as the multipart `file` field. If automatic detection returns HTTP 422 for ambiguous CSV, retry the same `.csv` file with `?separator=comma`, `?separator=semicolon`, or `?separator=tab` on `/api/upload`.
+`separator=tab` keeps a leading line with tabs as the header, even if its columns have no names. Use `?separator=tab&skip_blank_header=true` if the tab-separated file instead has a named header after the blank lines.
 
 </details>
 
