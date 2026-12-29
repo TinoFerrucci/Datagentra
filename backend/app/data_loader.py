@@ -1,8 +1,10 @@
 """Data loader: handles CSV, Excel and SQLite file uploads, validation, analysis, and correction."""
 from __future__ import annotations
 
+import csv
 import io
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -102,6 +104,63 @@ def _analyze_dataframe(df: pd.DataFrame) -> dict:
 # CSV loader
 # ---------------------------------------------------------------------------
 
+# A quote opens a quoted field only at the start of the field.
+# Possessive repeats (*+) keep no backtracking state: an unclosed quote can span the whole file.
+_QUOTED_FIELD = r'(?<![^,;\t\r\n])"(?:[^"]|"")*+"'
+_HEADER_RECORD = re.compile(rf"(?:{_QUOTED_FIELD}|[^\r\n])*+")
+# '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
+_EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
+
+# The standard library stops at 128KB per field; the upload size limit already bounds it.
+csv.field_size_limit(2**31 - 1)
+
+
+def _decode_csv(content: bytes) -> str:
+    """Decode CSV bytes: UTF-8 (with or without BOM) first, cp1252 as fallback."""
+    try:
+        return content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if b"\0" in content:  # UTF-16: cp1252 would turn it into garbage
+            raise ValidationError("Could not parse CSV: save the file as UTF-8.") from None
+        return content.decode("cp1252")
+
+
+def _detect_separator(text: str) -> str:
+    """Use ';' or tab only when the header has it outside quotes and has no comma there."""
+    header = _HEADER_RECORD.match(text.lstrip(" \r\n")).group()
+    header = re.sub(_QUOTED_FIELD, "", header)
+    if "," not in header:
+        for candidate in (";", "\t"):
+            if candidate in header:
+                return candidate
+    return ","
+
+
+def _reject_extra_fields(text: str, separator: str, expected: int) -> None:
+    """Reject rows with more values than the header: pandas would drop them or use them as index."""
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
+    for number, row in enumerate(rows, start=1):
+        if any(row[expected:]):
+            raise ValidationError(
+                f"CSV row {number} has {len(row)} fields but the header has {expected}; "
+                "check the separator and the quotes."
+            )
+
+
+def _apply_decimal_comma(df: pd.DataFrame, text_df: pd.DataFrame) -> None:
+    """Convert in df the columns of numbers where text_df shows a decimal comma."""
+    for column in text_df.columns:
+        values = text_df[column].dropna().str.strip()
+        values = values[values != ""]
+        if not values.str.contains(",").any():
+            continue  # a comma in another column says nothing about the dots of this one
+        plain = values.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+        # A cell such as '1.5' is not European: it keeps its dot.
+        numbers = pd.to_numeric(values.mask(values.str.fullmatch(_EUROPEAN_NUMBER), plain), errors="coerce")
+        if numbers.notna().all():
+            df[column] = numbers
+
+
 def load_csv(content: bytes, filename: str) -> dict:
     """Load, validate, and analyze a CSV file. Returns session data."""
     size_mb = len(content) / (1024 * 1024)
@@ -111,7 +170,17 @@ def load_csv(content: bytes, filename: str) -> dict:
         raise ValidationError(f"File exceeds maximum size of {MAX_FILE_SIZE_MB}MB (got {size_mb:.1f}MB).")
 
     try:
-        df = pd.read_csv(io.BytesIO(content))
+        text = _decode_csv(content)
+        separator = _detect_separator(text)
+        # index_col=False: no column of the file ever becomes the index, which is not persisted.
+        options: dict[str, Any] = {"sep": separator, "index_col": False}
+        header = pd.read_csv(io.StringIO(text), nrows=0, **options)  # the header as pandas reads it
+        _reject_extra_fields(text, separator, len(header.columns))
+        df = pd.read_csv(io.StringIO(text), **options)
+        if separator == ";":
+            _apply_decimal_comma(df, pd.read_csv(io.StringIO(text), dtype=str, **options))
+    except ValidationError:
+        raise
     except Exception as exc:
         logger.error("CSV parse error | filename=%s | error=%s", filename, exc)
         raise ValidationError(f"Could not parse CSV: {exc}") from exc

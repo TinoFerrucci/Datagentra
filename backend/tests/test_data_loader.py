@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import sqlite3
 import threading
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -74,6 +75,180 @@ def test_csv_dtype_inference():
     assert cols["age"]["dtype"] in ("INT", "FLOAT")
     assert cols["score"]["dtype"] == "FLOAT"
     assert cols["name"]["dtype"] == "VARCHAR"
+
+
+def test_csv_semicolon_with_decimal_comma():
+    """CSV exported by Excel in Spanish: ';' separator and decimal comma."""
+    result = load_csv(b"nombre;precio\nA;1,50\nB;2,75\n", "spanish.csv")
+    assert list(result["columns_info"]) == ["nombre", "precio"]
+    assert result["columns_info"]["nombre"]["dtype"] == "VARCHAR"
+    assert result["columns_info"]["precio"]["dtype"] == "FLOAT"
+    assert result["preview_rows"] == [
+        {"nombre": "A", "precio": 1.5},
+        {"nombre": "B", "precio": 2.75},
+    ]
+
+
+def test_csv_semicolon_without_decimals():
+    result = load_csv(b"nombre;precio\nA;10\nB;20\n", "spanish.csv")
+    assert list(result["columns_info"]) == ["nombre", "precio"]
+    assert result["columns_info"]["nombre"]["dtype"] == "VARCHAR"
+    assert result["columns_info"]["precio"]["dtype"] == "INT"
+    assert result["preview_rows"] == [
+        {"nombre": "A", "precio": 10},
+        {"nombre": "B", "precio": 20},
+    ]
+
+
+def test_csv_semicolon_with_thousands_separator():
+    result = load_csv(b"nombre;precio\nA;1.234,56\nB;7,5\n", "spanish.csv")
+    assert result["preview_rows"] == [
+        {"nombre": "A", "precio": 1234.56},
+        {"nombre": "B", "precio": 7.5},
+    ]
+
+
+def test_csv_semicolon_keeps_dot_decimals():
+    """A value like '1.5' is not converted into 15."""
+    result = load_csv(b"nombre;precio\nA;1.5\nB;2.5\n", "spanish.csv")
+    assert result["columns_info"]["precio"]["dtype"] == "FLOAT"
+    assert result["preview_rows"] == [
+        {"nombre": "A", "precio": 1.5},
+        {"nombre": "B", "precio": 2.5},
+    ]
+
+
+def test_csv_blank_lines_are_ignored():
+    result = load_csv(b"\na;b\n\n1;2\n\n3;4\n", "blank.csv")
+    assert result["preview_rows"] == [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+
+
+def test_csv_cp1252_with_accents():
+    content = "nombre;precio\nCaña;1,50\nCafé;2,75\n".encode("cp1252")
+    result = load_csv(content, "spanish.csv")
+    assert list(result["columns_info"]) == ["nombre", "precio"]
+    assert result["columns_info"]["nombre"]["dtype"] == "VARCHAR"
+    assert result["columns_info"]["precio"]["dtype"] == "FLOAT"
+    assert result["preview_rows"] == [
+        {"nombre": "Caña", "precio": 1.5},
+        {"nombre": "Café", "precio": 2.75},
+    ]
+
+
+def test_csv_utf8_with_bom():
+    content = b"\xef\xbb\xbf" + b"a;b\n1;2\n"
+    result = load_csv(content, "bom.csv")
+    assert list(result["columns_info"]) == ["a", "b"]
+    assert result["preview_rows"] == [{"a": 1, "b": 2}]
+
+
+def test_csv_comma_keeps_quoted_semicolon():
+    """Comma-separated files read as before, even with ';' inside quoted fields."""
+    result = load_csv(b'a,b\n"x;y",z\n', "comma.csv")
+    assert list(result["columns_info"]) == ["a", "b"]
+    assert result["preview_rows"] == [{"a": "x;y", "b": "z"}]
+
+
+def test_csv_single_column():
+    result = load_csv(b"campo\nx\ny\n", "single.csv")
+    assert list(result["columns_info"]) == ["campo"]
+    assert result["preview_rows"] == [{"campo": "x"}, {"campo": "y"}]
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["a,b\n1,2,3\n", "a,b\n1,2\n3,4,5\n", "a,b\n1,2,\n3,4,5\n", "precio\n1,50\n", '""\na,b\nc,d\n'],
+)
+def test_csv_row_with_extra_fields_is_rejected(content):
+    with pytest.raises(ValidationError, match="fields"):
+        load_csv(content.encode(), "ragged.csv")
+
+
+def test_csv_short_row_and_trailing_comma_are_accepted():
+    result = load_csv(b"a,b\n1,2,\n3\n", "short.csv")
+    assert result["preview_rows"] == [{"a": 1, "b": 2.0}, {"a": 3, "b": ""}]
+
+
+@pytest.mark.parametrize("header", ['"a;b",c', 'c,"a;b"', '"x""y;z",c'])
+def test_csv_quoted_semicolon_in_header_keeps_comma(header):
+    result = load_csv(f"{header}\n1,2\n".encode(), "comma.csv")
+    assert len(result["columns_info"]) == 2
+
+
+def test_csv_stray_quote_in_header_keeps_semicolon():
+    result = load_csv(b'size 5";price\n"a";2\n', "inches.csv")
+    assert list(result["columns_info"]) == ['size 5"', "price"]
+
+
+def test_csv_unclosed_quote_does_not_exhaust_memory():
+    content = b'"' + b"a;b\n" * 500_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValidationError):
+            load_csv(content, "quote.csv")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 20 * len(content)
+
+
+def test_csv_tab_separated():
+    result = load_csv(b"a\tb\nx\t2\n", "tab.csv")
+    assert result["preview_rows"] == [{"a": "x", "b": 2}]
+
+
+def test_csv_decimal_comma_with_empty_cell():
+    result = load_csv(b"nombre;precio\nA;1,50\nB;\nC;-2,75\n", "gaps.csv")
+    assert result["columns_info"]["precio"]["dtype"] == "FLOAT"
+    assert [row["precio"] for row in result["preview_rows"]] == [1.5, "", -2.75]
+
+
+def test_csv_dot_decimal_cell_in_a_decimal_comma_column():
+    result = load_csv(b"nombre;precio\nA;1.234,56\nB;1.5\n", "mixed.csv")
+    assert [row["precio"] for row in result["preview_rows"]] == [1234.56, 1.5]
+
+
+def test_csv_exponent_in_a_decimal_comma_column():
+    content = b"nombre;precio\nA;1.234,56\nB;1,25E+08\nC;-2,5e-3\nD;1.250E+02\n"
+    result = load_csv(content, "exponent.csv")
+    assert result["columns_info"]["precio"]["dtype"] == "FLOAT"
+    assert [row["precio"] for row in result["preview_rows"]] == [1234.56, 125_000_000, -0.0025, 125]
+
+
+def test_csv_blank_cell_does_not_stop_the_decimal_comma():
+    result = load_csv(b"nombre;precio\nA;1,50\nB; \nC;2,75\n", "blank_cell.csv")
+    assert [row["precio"] for row in result["preview_rows"]] == [1.5, "", 2.75]
+
+
+def test_csv_decimal_comma_of_one_column_leaves_the_others():
+    result = load_csv(b"ratio;precio\n1.234;1,50\n2.500;2,75\n", "ratios.csv")
+    assert [row["ratio"] for row in result["preview_rows"]] == [1.234, 2.5]
+    assert [row["precio"] for row in result["preview_rows"]] == [1.5, 2.75]
+
+
+def test_csv_decimal_comma_column_with_text_stays_text():
+    result = load_csv(b"nombre;precio\nA;1,50\nB;pendiente\n", "text.csv")
+    assert [row["precio"] for row in result["preview_rows"]] == ["1,50", "pendiente"]
+
+
+def test_csv_dot_decimals_stay_without_any_decimal_comma():
+    result = load_csv(b"ratio;n\n1.234;1\n", "dots.csv")
+    assert result["preview_rows"] == [{"ratio": 1.234, "n": 1}]
+
+
+def test_csv_long_field():
+    result = load_csv(b'a,b\n"' + b"x" * 200_000 + b'",2\n', "long.csv")
+    assert result["preview_rows"][0]["b"] == 2
+
+
+def test_csv_cr_line_endings():
+    result = load_csv(b"a;b\r1;2\r", "mac.csv")
+    assert result["preview_rows"] == [{"a": 1, "b": 2}]
+
+
+def test_csv_utf16_is_rejected():
+    with pytest.raises(ValidationError, match="UTF-8"):
+        load_csv("a;b\n1;2\n".encode("utf-16"), "unicode.csv")
 
 
 # ---------------------------------------------------------------------------
