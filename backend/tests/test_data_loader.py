@@ -197,6 +197,56 @@ def test_csv_tab_separated():
     assert result["preview_rows"] == [{"a": "x", "b": 2}]
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("\t\na,b\n1,2\n", {"a": 1, "b": 2}),
+        ('status;"not,available"\n1,2\n', {'status;"not': 1, 'available"': 2}),
+        ("ciudad;regi\u00f3n\tprecio\nA\t10\n", {"ciudad;regi\u00f3n": "A", "precio": 10}),
+        ('name;"price, EUR"\nA;1,50\n', {"name": "A", "price, EUR": 1.5}),
+        ("\tfirst\tsecond\nA\tB\tC\n", {"Unnamed: 0": "A", "first": "B", "second": "C"}),
+    ],
+)
+def test_csv_separator_preserves_columns_and_values(content, expected):
+    result = load_csv(content.encode(), "separators.csv")
+    assert list(result["columns_info"]) == list(expected)
+    assert result["preview_rows"] == [expected]
+    assert get_session(result["session_id"])["df"].to_dict("records") == [expected]
+
+
+@pytest.mark.parametrize(
+    ("content", "expected", "types"),
+    [
+        (
+            'nombre;"precio, EUR"\nA;1,50;\nB;2,75\n',
+            [{"nombre": "A", "precio, EUR": 1.5}, {"nombre": "B", "precio, EUR": 2.75}],
+            {"nombre": "VARCHAR", "precio, EUR": "FLOAT"},
+        ),
+        (
+            "\t\nA\t10\nB\t20\n",
+            [{"Unnamed: 0": "A", "Unnamed: 1": 10}, {"Unnamed: 0": "B", "Unnamed: 1": 20}],
+            {"Unnamed: 0": "VARCHAR", "Unnamed: 1": "INT"},
+        ),
+    ],
+)
+def test_csv_separator_preserves_empty_fields(content, expected, types):
+    result = load_csv(content.encode(), "empty_fields.csv")
+    columns = result["columns_info"]
+    assert list(columns) == list(types)
+    assert {name: info["dtype"] for name, info in columns.items()} == types
+    assert result["preview_rows"] == expected
+    assert get_session(result["session_id"])["df"].to_dict("records") == expected
+
+
+def test_csv_decimal_comma_with_unicode_digits():
+    content = "nombre;precio\nA;1,50\nB;\u0661,\u0665\n"
+    result = load_csv(content.encode(), "unicode_digits.csv")
+    expected = [{"nombre": "A", "precio": 1.5}, {"nombre": "B", "precio": 1.5}]
+    assert result["preview_rows"] == expected
+    assert result["columns_info"]["precio"]["dtype"] == "FLOAT"
+    assert get_session(result["session_id"])["df"].to_dict("records") == expected
+
+
 def test_csv_decimal_comma_with_empty_cell():
     result = load_csv(b"nombre;precio\nA;1,50\nB;\nC;-2,75\n", "gaps.csv")
     assert result["columns_info"]["precio"]["dtype"] == "FLOAT"
