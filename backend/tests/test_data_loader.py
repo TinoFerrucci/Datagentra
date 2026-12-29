@@ -266,6 +266,14 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"id; nombre; precio, EUR\n1; Tornillo, M4; 10\nTuerca, M4\n",
         # The rival has a short row of its own.
         b"id; nombre; precio,EUR\n1; Tornillo,M4; 10\n2; Tuerca,M4\n",
+        # One short row without the rival separator is all that favours the comma.
+        b"id; nombre; precio,EUR\n1; Tornillo,M4; 10\nTuerca,M4\n",
+        b"producto; precio,EUR\nTornillo,M4; 10\nTuerca,M5\n",
+        # More short rows do not help a winner with fewer columns than the rival.
+        b"id; nombre; precio,EUR\n1; Tornillo,M4; 10\nTuerca,M4\nArandela,M5\n",
+        b"id, tag;code, qty\n1, a;b, 5\n2, c;d\n",
+        # Nothing in the header tells the names apart from the separator.
+        b"producto;precio,EUR\nTornillo,M4;10\nTuerca;20\n",
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
@@ -711,6 +719,17 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         ("nombre;ciudad, país;precio\nAna;París;10\nBob;Lyon, Francia;20\n", ["nombre", "ciudad, país", "precio"], 2),
         ("producto;precio, EUR\nTornillo, M4;10\nTuerca;20\n", ["producto", "precio, EUR"], 2),
         ("id,notes; comments\n1,ok\n2,late; call back\n3,fine\n", ["id", "notes; comments"], 3),
+        # The rival has rows with extra fields, or explains one only in part.
+        ("producto;precio, EUR\nTornillo, M4, zinc;10\nTuerca;20\n", ["producto", "precio, EUR"], 2),
+        ("id,notes; comments\n1,ok\n2,late; call; back\n3,fine\n", ["id", "notes; comments"], 3),
+        (
+            "id;nombre, apellido, alias;precio\n1;Ana;10\n2;Pérez, Juan;20\n3;Eva;30\n",
+            ["id", "nombre, apellido, alias", "precio"], 3,
+        ),
+        (
+            "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Eva,30\n",
+            ["id", "name; surname; alias", "price"], 3,
+        ),
     ],
 )
 def test_csv_prefers_the_separator_that_explains_more_rows(content, columns, rows):
@@ -748,3 +767,13 @@ def test_tsv_keeps_a_wider_blank_header_above_a_blank_row():
     df = get_session(result["session_id"])["df"]
     assert list(df.columns) == ["Unnamed: 0", "Unnamed: 1", "Unnamed: 2"]
     assert df.fillna("").values.tolist() == [["", "", ""], ["A", 10, 20]]
+
+
+@pytest.mark.parametrize("data", [
+    "A\t10\t\n",
+    "A\t10\t\nB\t20\t30\n",
+    "A\nB\t10\t20\n",
+])
+def test_tsv_blank_header_width_comes_from_all_sampled_rows(data):
+    result = load_csv(f"\t\t\n\t\n{data}".encode(), "data.tsv", separator="tab")
+    assert list(result["columns_info"]) == ["Unnamed: 0", "Unnamed: 1", "Unnamed: 2"]
