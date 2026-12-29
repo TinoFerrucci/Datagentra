@@ -538,7 +538,7 @@ export function ChatInterface({
                   <button
                     key={s}
                     onClick={() => { setInput(s); inputRef.current?.focus() }}
-                    className="rounded-xl border border-border bg-card hover:border-accent/50 hover:bg-card p-3.5 text-left text-xs leading-relaxed text-muted-foreground transition-all"
+                    className="rounded-xl border border-border bg-card hover:border-accent/50 hover:bg-card p-3.5 text-left text-xs leading-relaxed text-muted-foreground transition-all [overflow-wrap:anywhere]"
                   >
                     {s}
                   </button>
