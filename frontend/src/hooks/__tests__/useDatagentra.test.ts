@@ -65,7 +65,8 @@ beforeEach(() => {
       await streamReady
       return new Response(`${JSON.stringify(streamEvent)}\n`)
     }
-    const sources = serverSource === DEFAULT_SOURCE ? [DEFAULT_SOURCE] : [DEFAULT_SOURCE, serverSource]
+    const sources = (serverSource === DEFAULT_SOURCE ? [DEFAULT_SOURCE] : [DEFAULT_SOURCE, serverSource])
+      .map((s) => ({ ...s, active: s.id === serverSource.id }))
     const response = url.endsWith('/api/schema')
       ? json({ tables: { [serverSource.id]: {} } })
       : json({ sources, active: serverSource, active_source: serverSource })
@@ -116,7 +117,7 @@ it('reloads sources and schema when the source is no longer available', async ()
 
   await vi.waitFor(() => {
     expect(render().activeSource).toEqual(DEFAULT_SOURCE)
-    expect(render().dataSources).toEqual([DEFAULT_SOURCE])
+    expect(render().dataSources).toEqual([{ ...DEFAULT_SOURCE, active: true }])
     expect(Object.keys(render().schema)).toEqual(['sqlite_default'])
   })
   expect(render().messages.slice(-1)[0]).toMatchObject({ type: 'error', content: streamEvent.detail })
@@ -132,10 +133,10 @@ it.each(['network', 'http'] as const)('forgets the lost source even if reloading
   await flush()
 
   expect(render().activeSource).toEqual(DEFAULT_SOURCE)
-  expect(render().dataSources).toEqual([DEFAULT_SOURCE])
+  expect(render().dataSources).toEqual([{ ...DEFAULT_SOURCE, active: true }])
   expect(render().schema).toEqual({})
   await render().ask('List products')
-  expect(askBodies[1]).toEqual({ question: 'List products' })
+  expect(askBodies[1]).toEqual({ question: 'List products', session_id: 'sqlite_default' })
 })
 
 it.each([
@@ -166,7 +167,10 @@ it.each([
   held = null
   own.forEach((release) => release())
   await selection
-  expect(render().dataSources).toEqual([DEFAULT_SOURCE, serverSource])
+  expect(render().dataSources).toEqual([
+    { ...DEFAULT_SOURCE, active: false },
+    { ...serverSource, active: true },
+  ])
   expect(Object.keys(render().schema)).toEqual(['postgres_1234'])
 })
 
@@ -183,6 +187,11 @@ it('keeps a newer selection when the lost source is reported late', async () => 
   await asking
 
   expect(render().activeSource).toEqual({ id: 'postgres_1234', type: 'postgres' })
+  expect(Object.keys(render().schema)).toEqual(['postgres_1234'])
+  expect(render().dataSources).toEqual([
+    { ...DEFAULT_SOURCE, active: false },
+    { id: 'postgres_1234', type: 'postgres', active: true },
+  ])
 })
 
 it('keeps the source after any other error', async () => {

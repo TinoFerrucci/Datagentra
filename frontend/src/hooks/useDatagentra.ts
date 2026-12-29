@@ -501,12 +501,18 @@ export function useDatagentra() {
   // Only the latest request may write: a slow reload must not undo a newer selection.
   const sourcesRequest = useRef(0)
   const schemaRequest = useRef(0)
+  const activeSourceRef = useRef<{ id: string; type: string } | null>(null)
+
+  const setActiveSource = useCallback((source: { id: string; type: string } | null) => {
+    activeSourceRef.current = source
+    setActiveSourceState(source)
+  }, [])
 
   const selectSource = useCallback((source: { id: string; type: string }) => {
     sourcesRequest.current++
     schemaRequest.current++
-    setActiveSourceState(source)
-  }, [])
+    setActiveSource(source)
+  }, [setActiveSource])
 
   const fetchDataSources = useCallback(async () => {
     const request = ++sourcesRequest.current
@@ -516,11 +522,11 @@ export function useDatagentra() {
       const data = await res.json()
       if (request !== sourcesRequest.current) return
       setDataSources(data.sources)
-      setActiveSourceState(data.active)
+      setActiveSource(data.active)
     } catch (err) {
       logger.error('fetchDataSources failed', { error: String(err) })
     }
-  }, [])
+  }, [setActiveSource])
 
   const fetchSchema = useCallback(async () => {
     const request = ++schemaRequest.current
@@ -621,7 +627,7 @@ export function useDatagentra() {
     const t0 = performance.now()
     logger.info('Ask started', { question, convId: activeConversationId, source: activeSource?.id })
 
-    const sessionId = activeSource?.id !== 'sqlite_default' ? activeSource?.id : undefined
+    const sessionId = activeSource?.id
 
     try {
       const body: Record<string, unknown> = { question }
@@ -671,13 +677,20 @@ export function useDatagentra() {
         ? { dbError: err.dbError, failedSql: err.failedSql }
         : {}
       logger.error('Ask failed', { question, error: msg, durationMs: performance.now() - t0 })
-      if (err instanceof AskStreamError && err.code === 'source_unavailable') {
+      if (err instanceof AskStreamError && err.code === 'source_unavailable' && sessionId && sessionId !== 'sqlite_default') {
         // The server lost that source (e.g. it restarted). Forget it first, in case reloading fails.
-        setDataSources((prev) => prev.filter((s) => s.id !== sessionId))
-        setActiveSourceState((prev) => (prev?.id === sessionId ? { id: 'sqlite_default', type: 'sqlite' } : prev))
-        setSchema({})
+        const wasActive = activeSourceRef.current?.id === sessionId
+        setDataSources((prev) =>
+          prev
+            .filter((s) => s.id !== sessionId)
+            .map((s) => (wasActive ? { ...s, active: s.id === 'sqlite_default' } : s))
+        )
+        if (wasActive) {
+          setActiveSource({ id: 'sqlite_default', type: 'sqlite' })
+          setSchema({})
+          fetchSchema()
+        }
         fetchDataSources()
-        fetchSchema()
       }
       setMessages((prev) => {
         const hasPlaceholder = prev.some((m) => m.id === agentId)
@@ -697,7 +710,7 @@ export function useDatagentra() {
     } finally {
       setIsLoading(false)
     }
-  }, [activeSource, activeConversationId, fetchConversations, fetchDataSources, fetchSchema])
+  }, [activeSource, activeConversationId, fetchConversations, fetchDataSources, fetchSchema, setActiveSource])
 
   // ---------------------------------------------------------------------------
   // File uploads
