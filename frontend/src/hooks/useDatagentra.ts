@@ -410,6 +410,18 @@ function apiMessageToChat(m: Record<string, unknown>): ChatMessage {
   }
 }
 
+function schemaSuggestions(schema: Record<string, SchemaTable>): string[] {
+  return Object.entries(schema).slice(0, 2).flatMap(([table, { columns }]) => {
+    const questions = [
+      `Show 10 rows from "${table}"`,
+      `How many rows are in "${table}"?`,
+    ]
+    const column = columns.find((column) => !column.is_pk)
+    if (column) questions.push(`What are the most common values of "${column.name}" in "${table}"?`)
+    return questions
+  }).slice(0, 4)
+}
+
 // ---------------------------------------------------------------------------
 // Hook
 // ---------------------------------------------------------------------------
@@ -424,7 +436,10 @@ export function useDatagentra() {
   const [schema, setSchema] = useState<Record<string, SchemaTable>>({})
   const [llmInfo, setLlmInfo] = useState<LLMInfo | null>(null)
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null)
-  const [suggestions, setSuggestions] = useState<string[]>(DEFAULT_SUGGESTIONS)
+  const [generatedSuggestions, setGeneratedSuggestions] = useState<string[] | null>(null)
+  const suggestions = generatedSuggestions ?? (
+    activeSource?.id === 'sqlite_default' ? DEFAULT_SUGGESTIONS : schemaSuggestions(schema)
+  )
 
   // ---------------------------------------------------------------------------
   // Conversations
@@ -506,18 +521,41 @@ export function useDatagentra() {
   // Only the latest request may write: a slow reload must not undo a newer selection.
   const sourcesRequest = useRef(0)
   const schemaRequest = useRef(0)
+  const suggestionsRequest = useRef(0)
   const activeSourceRef = useRef<{ id: string; type: string } | null>(null)
 
   const setActiveSource = useCallback((source: { id: string; type: string } | null) => {
+    const changed = source?.id !== activeSourceRef.current?.id
+    if (changed) {
+      schemaRequest.current++
+      suggestionsRequest.current++
+      setSchema({})
+      setGeneratedSuggestions(null)
+    }
     activeSourceRef.current = source
     setActiveSourceState(source)
+    return changed
   }, [])
 
   const selectSource = useCallback((source: { id: string; type: string }) => {
     sourcesRequest.current++
-    schemaRequest.current++
-    setActiveSource(source)
+    if (!setActiveSource(source)) schemaRequest.current++
   }, [setActiveSource])
+
+  const fetchSchema = useCallback(async () => {
+    const sourceId = activeSourceRef.current?.id
+    if (!sourceId) return
+    const request = ++schemaRequest.current
+    try {
+      const res = await fetch(`${API_URL}/api/schema`)
+      if (!res.ok) return
+      const data: { source_id: string; tables?: Record<string, SchemaTable> } = await res.json()
+      if (request !== schemaRequest.current || data.source_id !== sourceId) return
+      setSchema(data.tables || {})
+    } catch {
+      // ignore
+    }
+  }, [])
 
   const fetchDataSources = useCallback(async () => {
     const request = ++sourcesRequest.current
@@ -527,23 +565,11 @@ export function useDatagentra() {
       const data = await res.json()
       if (request !== sourcesRequest.current) return
       setDataSources(data.sources)
-      setActiveSource(data.active)
+      if (setActiveSource(data.active)) await fetchSchema()
     } catch (err) {
       logger.error('fetchDataSources failed', { error: String(err) })
     }
-  }, [setActiveSource])
-
-  const fetchSchema = useCallback(async () => {
-    const request = ++schemaRequest.current
-    try {
-      const res = await fetch(`${API_URL}/api/schema`)
-      const data = await res.json()
-      if (request !== schemaRequest.current) return
-      setSchema(data.tables || {})
-    } catch {
-      // ignore
-    }
-  }, [])
+  }, [fetchSchema, setActiveSource])
 
   const fetchLLMInfo = useCallback(async () => {
     try {
@@ -566,6 +592,8 @@ export function useDatagentra() {
   }, [])
 
   const fetchSuggestions = useCallback(async () => {
+    const sourceId = activeSourceRef.current?.id
+    const request = ++suggestionsRequest.current
     try {
       const res = await fetch(`${API_URL}/api/suggest`)
       if (!res.ok) {
@@ -581,11 +609,13 @@ export function useDatagentra() {
           err.status = 401
           throw err
         }
-        logger.warn('fetchSuggestions non-OK, using defaults', { status: res.status, detail })
+        logger.warn('fetchSuggestions non-OK, keeping current suggestions', { status: res.status, detail })
         return
       }
       const data = await res.json()
-      if (data.questions?.length > 0) setSuggestions(data.questions)
+      if (sourceId && request === suggestionsRequest.current && data.questions?.length > 0) {
+        setGeneratedSuggestions(data.questions)
+      }
     } catch (err) {
       logger.warn('fetchSuggestions failed', { error: String(err) })
       throw err
@@ -605,14 +635,14 @@ export function useDatagentra() {
   // On mount: load everything, then open the most recent conversation
   useEffect(() => {
     fetchSetupStatus()
-    Promise.all([fetchDataSources(), fetchSchema(), fetchLLMInfo(), fetchConversations()]).then(
-      ([, , , convs]) => {
+    Promise.all([fetchDataSources(), fetchLLMInfo(), fetchConversations()]).then(
+      ([, , convs]) => {
         if (convs && convs.length > 0) {
           loadConversation(convs[0].id)
         }
       }
     )
-  }, [fetchDataSources, fetchSchema, fetchLLMInfo, fetchConversations, loadConversation, fetchSetupStatus])
+  }, [fetchDataSources, fetchLLMInfo, fetchConversations, loadConversation, fetchSetupStatus])
 
   // ---------------------------------------------------------------------------
   // Ask
@@ -691,8 +721,7 @@ export function useDatagentra() {
             .map((s) => (wasActive ? { ...s, active: s.id === 'sqlite_default' } : s))
         )
         if (wasActive) {
-          setActiveSource({ id: 'sqlite_default', type: 'sqlite' })
-          setSchema({})
+          selectSource({ id: 'sqlite_default', type: 'sqlite' })
           fetchSchema()
         }
         fetchDataSources()
@@ -715,7 +744,7 @@ export function useDatagentra() {
     } finally {
       setIsLoading(false)
     }
-  }, [activeSource, activeConversationId, fetchConversations, fetchDataSources, fetchSchema, setActiveSource])
+  }, [activeSource, activeConversationId, fetchConversations, fetchDataSources, fetchSchema, selectSource])
 
   // ---------------------------------------------------------------------------
   // File uploads

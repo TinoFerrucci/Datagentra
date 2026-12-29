@@ -51,7 +51,7 @@ vi.mock('@/components/SyntaxHighlighter', () => ({
   ),
 }))
 
-function renderChat(messages: ChatMessage[]) {
+function renderChat(messages: ChatMessage[], suggestions: string[] = []) {
   return renderToStaticMarkup(
     <ChatInterface
       messages={messages}
@@ -60,11 +60,22 @@ function renderChat(messages: ChatMessage[]) {
       onNew={() => {}}
       llmInfo={null}
       activeSourceName="Test"
-      suggestions={[]}
+      suggestions={suggestions}
       onFetchSuggestions={async () => {}}
     />,
   )
 }
+
+it('allows long table and column names to wrap inside a suggestion button', () => {
+  const table = 'ventas_por_sucursal_primer_semestre_2024'
+  const column = 'identificador_de_la_sucursal_que_realizo_la_venta'
+  const suggestion = `What are the most common values of "${column}" in "${table}"?`
+  const html = renderChat([], [suggestion])
+
+  const button = html.match(/<button[^>]*>What are the most common values of [^<]+<\/button>/)?.[0]
+  expect(button).toContain(suggestion.replace(/"/g, '&quot;'))
+  expect(button).toContain('[overflow-wrap:anywhere]')
+})
 
 function renderError(error: Partial<ChatMessage>) {
   const message: ChatMessage = {
