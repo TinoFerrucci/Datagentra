@@ -16,6 +16,7 @@ from sqlalchemy import text
 
 from app.data_loader import (
     ValidationError,
+    _detect_separator,
     apply_correction,
     drop_column,
     get_engine_for_session,
@@ -226,7 +227,7 @@ def test_csv_separator_preserves_columns_and_values(content, expected):
         ),
         (
             "\t\nA\t10\nB\t20\n",
-            "tab",
+            None,
             [{"Unnamed: 0": "A", "Unnamed: 1": 10}, {"Unnamed: 0": "B", "Unnamed: 1": 20}],
             {"Unnamed: 0": "VARCHAR", "Unnamed: 1": "INT"},
         ),
@@ -255,7 +256,11 @@ def test_csv_ambiguous_header_preserves_short_first_row():
 
 @pytest.mark.parametrize(
     "content",
-    [b"a,b;c\n1,2;3\n4,5;6\n", b"a,b;c\n1,2\n3;4\n", b"a,b;c\n3;4\n1,2\n"],
+    [
+        b"a,b;c\n1,2;3\n4,5;6\n", b"a,b;c\n1,2\n3;4\n", b"a,b;c\n3;4\n1,2\n",
+        b"name,city\tregion\nAna,Paris\tNorth\nBob,NY,EXTRA\tEast\n",
+        b"name,city,region;area\nLyon,South;France\nParis,North;France\n",
+    ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
     with pytest.raises(ValidationError, match=r"Ambiguous CSV separator.*separator=comma.*semicolon"):
@@ -267,10 +272,11 @@ def test_csv_rejects_competing_separators_instead_of_guessing(content):
     "content",
     [
         b"\t\nA\nB\n",
-        b" \t \nA\t10\n",
         b" \t \ncity\tprice\nA\t10\n",
-        b"\t\nA\t10\nB\t20\n",
         b"\t\nLast, First\nAlice\nBob\n",
+        b"\t\ncity\tcolor\nParis\tred\nLyon\tblue\n",
+        b"\t\nA\tred\nB\nC\tblue\n",
+        b"\t\nA\tred\nB\tblue\n",
     ],
 )
 def test_csv_rejects_an_ambiguous_tab_header_regardless_of_filename(content, filename):
@@ -282,6 +288,7 @@ def test_csv_rejects_an_ambiguous_tab_header_regardless_of_filename(content, fil
     ("content", "row"),
     [
         (b'nombre;"precio, EUR"\nA;1,50;EXTRA\nB;2,75\n', 2),
+        (b'nombre;"precio, EUR"\nA;texto, libre;EXTRA\n', 2),
         (b"\n\nnombre;precio\nA;10;valor\n", 4),
         (b'\r\n"product\nname";price\r\nA;10;extra\r\n', 4),
     ],
@@ -348,6 +355,104 @@ def test_csv_large_blank_prefix_does_not_exhaust_memory():
         tracemalloc.stop()
     assert result["preview_rows"] == [{"a": 1, "b": 2}]
     assert peak < 20 * len(content)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"cliente;precio, EUR\nA;1,50\nB;10\n", [
+            {"cliente": "A", "precio, EUR": 1.5}, {"cliente": "B", "precio, EUR": 10.0},
+        ]),
+        (b'product;"price, currency" USD\nA;1,50\nB,2\n', [
+            {'product;"price': "A;1", ' currency" USD': 50}, {'product;"price': "B", ' currency" USD': 2},
+        ]),
+        (b'label;"comment,price\nA,10\nB,20\nC;value,30"\nD\n', [
+            {'label;"comment': "A", "price": "10"}, {'label;"comment': "B", "price": "20"},
+            {'label;"comment': "C;value", "price": '30"'}, {'label;"comment': "D", "price": ""},
+        ]),
+        (b'tags;"label, en"\nalpha,ok\na;b,good\n', [
+            {'tags;"label': "alpha", ' en"': "ok"}, {'tags;"label': "a;b", ' en"': "good"},
+        ]),
+        (b'tags;"label, en"\na;b;c,ok\n', [{'tags;"label': "a;b;c", ' en"': "ok"}]),
+        (b'nombre;"precio, EUR\nneto, bruto\n' + b"nota\n" * 30 + b'fin"\nA;1,50\nB;2,75\n', [
+            {"nombre": "A", "precio, EUR\nneto, bruto\n" + "nota\n" * 30 + "fin": 1.5},
+            {"nombre": "B", "precio, EUR\nneto, bruto\n" + "nota\n" * 30 + "fin": 2.75},
+        ]),
+        (b' "nombre, alias";precio\nAna;1,50\nB;2,75\n', [
+            {' "nombre, alias"': "Ana", "precio": 1.5}, {' "nombre, alias"': "B", "precio": 2.75},
+        ]),
+        (b'nombre;"precio, EUR" neto\nA;1,50\n', [{"nombre": "A", "precio, EUR neto": 1.5}]),
+        (b"city;region;zone\tprice\nA;B\t10\nC\t20\n", [
+            {"city;region;zone": "A;B", "price": 10}, {"city;region;zone": "C", "price": 20},
+        ]),
+        (b"city;region\tprice\nB;C;D\t20\nA\t10\n", [
+            {"city;region": "B;C;D", "price": 20}, {"city;region": "A", "price": 10},
+        ]),
+        (b"city;region\tprice\n" + b"\n" * 40 + b"Madrid\nA\t10\n", [
+            {"city;region": "Madrid", "price": ""}, {"city;region": "A", "price": 10.0},
+        ]),
+        (b" \t \ncity\tprice\nA\nB\t20\n", [
+            {"city": "A", "price": ""}, {"city": "B", "price": 20.0},
+        ]),
+    ],
+)
+def test_csv_compares_row_widths_and_preserves_records(content, expected):
+    result = load_csv(content, "data.csv")
+    assert result["preview_rows"] == expected
+    assert get_session(result["session_id"])["df"].fillna("").to_dict("records") == expected
+
+
+@pytest.mark.parametrize("options", [{}, {"separator": "tab"}])
+@pytest.mark.parametrize(
+    ("prefix", "columns"),
+    [(b" \t \n", [" ", " .1"]), (b" \t \n\t\n", ["Unnamed: 0", "Unnamed: 1"]),
+     (b" \t \n\t\t\n", ["Unnamed: 0", "Unnamed: 1", "Unnamed: 2"])],
+)
+def test_tsv_keeps_last_blank_tab_header(prefix, columns, options):
+    result = load_csv(prefix + b"A\t10\nB\t20\n", "data.tsv", **options)
+    assert list(result["columns_info"]) == columns
+    assert get_session(result["session_id"])["df"].fillna("").values.tolist() == [
+        ["A", 10] + [""] * (len(columns) - 2), ["B", 20] + [""] * (len(columns) - 2),
+    ]
+
+
+def test_tsv_keeps_unnamed_header_with_text_values():
+    result = load_csv(b"\t\nA\tred\nB\tblue\n", "data.csv", separator="tab")
+    assert result["preview_rows"] == [
+        {"Unnamed: 0": "A", "Unnamed: 1": "red"}, {"Unnamed: 0": "B", "Unnamed: 1": "blue"},
+    ]
+
+
+@pytest.mark.parametrize("tail", [b"", b"Bob,NY;East,EXTRA\n"])
+def test_csv_does_not_let_a_separator_inside_a_short_value_win(tail):
+    with pytest.raises(ValidationError, match="Ambiguous CSV separator"):
+        load_csv(b"name,city;region\nAna,Paris;North\nLyon;South\n" + tail, "data.csv")
+
+
+def test_csv_unclosed_quote_in_rival_dialect_cannot_swallow_data():
+    result = load_csv(b'a;"b,c\n1,2\n3,4', "data.csv")
+    assert result["preview_rows"] == [{'a;"b': 1, "c": 2}, {'a;"b': 3, "c": 4}]
+
+
+def test_csv_long_multiline_header_requires_an_explicit_separator():
+    label = "precio, EUR\n" + "x" * 262_144
+    content = f'nombre;"{label}"\nA;10\n'.encode()
+    with pytest.raises(ValidationError, match=r"Ambiguous CSV separator.*sampling limit"):
+        load_csv(content, "data.csv")
+    result = load_csv(content, "data.csv", separator="semicolon")
+    assert result["preview_rows"] == [{"nombre": "A", label: 10}]
+
+
+def test_csv_rival_dialect_cannot_buffer_the_whole_file_during_detection():
+    text = 'a;"b,c\n' + "1,2\n" * 250_000
+    with io.StringIO(text, newline="") as stream:
+        tracemalloc.start()
+        try:
+            assert _detect_separator(text, stream, 0) == (",", True)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert peak < 2 * len(text)
 
 
 def test_csv_decimal_comma_with_unicode_digits():

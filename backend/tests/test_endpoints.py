@@ -284,6 +284,28 @@ def test_upload_resolves_ambiguous_tab_prefix_without_renaming_file(client):
         assert get_session(result["session_id"])["df"].fillna("").to_dict("records") == expected
 
 
+def test_upload_automatically_keeps_unnamed_tab_header(client):
+    from app.data_loader import get_session
+
+    response = client.post("/api/upload", files={"file": ("data.csv", b"\t\nA\t10\nB\t20\n", "text/csv")})
+    assert response.status_code == 200
+    result = response.json()
+    expected = [{"Unnamed: 0": "A", "Unnamed: 1": 10}, {"Unnamed: 0": "B", "Unnamed: 1": 20}]
+    assert result["preview_rows"] == expected
+    assert get_session(result["session_id"])["df"].to_dict("records") == expected
+
+
+def test_upload_rejects_extra_fields_without_creating_a_session(client):
+    from app.data_loader import list_sessions
+
+    before = set(list_sessions())
+    files = {"file": ("data.csv", b'nombre;"precio, EUR"\nA;1,50;EXTRA\nB;2,75\n', "text/csv")}
+    response = client.post("/api/upload", files=files)
+    assert response.status_code == 422
+    assert response.json()["detail"].startswith("CSV row 2 has 3 fields but the header has 2")
+    assert set(list_sessions()) == before
+
+
 def test_upload_can_skip_a_blank_tab_header_explicitly(client):
     response = client.post(
         "/api/upload?separator=tab&skip_blank_header=true",
