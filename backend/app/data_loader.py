@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from string import ascii_lowercase, ascii_uppercase
 from tempfile import gettempdir
 from typing import Any, Literal
 from unicodedata import decimal
@@ -58,6 +59,30 @@ def list_sessions() -> list[str]:
 # ---------------------------------------------------------------------------
 # Column analysis helpers
 # ---------------------------------------------------------------------------
+
+_SQLITE_CASE_MAP = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def _column_key(name: str) -> str:
+    return name.translate(_SQLITE_CASE_MAP)
+
+
+def _normalize_column_names(df: pd.DataFrame) -> None:
+    names = [str(column) for column in df.columns]
+    # Reserve all names first so a generated suffix cannot take a later column's name.
+    reserved = {_column_key(name) for name in names}
+    seen = set()
+    for index, name in enumerate(names):
+        key = _column_key(name)
+        if key in seen:
+            suffix = 1
+            while f"{key}.{suffix}" in reserved:
+                suffix += 1
+            names[index] = f"{name}.{suffix}"
+            reserved.add(f"{key}.{suffix}")
+        seen.add(key)
+    df.columns = names
+
 
 def _infer_dtype_label(series: pd.Series) -> str:
     dtype = str(series.dtype)
@@ -400,6 +425,7 @@ def load_csv(
             "Please reduce the number of columns before uploading."
         )
 
+    _normalize_column_names(df)
     session_id = str(uuid.uuid4())
     columns_info = _analyze_dataframe(df)
     preview = df.head(10).fillna("").to_dict(orient="records")
@@ -458,6 +484,7 @@ def load_excel(content: bytes, filename: str) -> dict:
             f"Excel has {len(df.columns)} columns but maximum allowed is {MAX_COLUMNS}."
         )
 
+    _normalize_column_names(df)
     session_id = str(uuid.uuid4())
     columns_info = _analyze_dataframe(df)
     preview = df.head(10).fillna("").to_dict(orient="records")
@@ -569,11 +596,29 @@ def load_sqlite(content: bytes, filename: str) -> dict:
 # Interactive correction
 # ---------------------------------------------------------------------------
 
+def _rename_dataframe_column(df: pd.DataFrame, old_name: str, new_name: str) -> pd.DataFrame:
+    if not isinstance(new_name, str) or not new_name or "\0" in new_name:
+        raise ValidationError("Choose a non-empty column name without null characters.")
+    key = _column_key(new_name)
+    if any(_column_key(column) == key for column in df.columns if column != old_name):
+        raise ValidationError(f"A column named '{new_name}' already exists. Choose a different name.")
+    return df.rename(columns={old_name: new_name})
+
+
+def _drop_dataframe_column(df: pd.DataFrame, column_name: str) -> pd.DataFrame:
+    if len(df.columns) == 1:
+        raise ValidationError("Cannot drop the last column. The source must have at least one column.")
+    return df.drop(columns=[column_name])
+
+
+def _update_session_dataframe(session: dict, df: pd.DataFrame) -> None:
+    columns_info = _analyze_dataframe(df)
+    preview_rows = df.head(10).fillna("").to_dict(orient="records")
+    session.update(df=df, columns_info=columns_info, preview_rows=preview_rows)
+
+
 def apply_correction(session_id: str, prompt: str) -> dict:
     """Apply a natural-language correction to a CSV dataframe using the LLM."""
-    import json
-    import re
-
     logger.info("Applying correction | session=%s | prompt=%s", session_id, prompt[:120])
     session = get_session(session_id)
     if session is None:
@@ -585,7 +630,9 @@ def apply_correction(session_id: str, prompt: str) -> dict:
     df: pd.DataFrame = session["df"].copy()
     columns = list(df.columns)
 
+    from app.agent import _extract_json_object
     from app.llm_provider import get_llm
+
     llm = get_llm()
 
     llm_prompt = f"""You are a data transformation assistant. The user wants to modify a CSV dataset.
@@ -605,60 +652,39 @@ Supported actions:
 
 JSON:"""
 
-    raw = llm.invoke(llm_prompt).strip()
-    raw = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE).strip()
-
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not match:
-        raise ValidationError("Could not interpret the instruction. Please rephrase and try again.") from None
-
-    try:
-        action = json.loads(match.group())
-    except json.JSONDecodeError:
-        raise ValidationError("Could not interpret the instruction. Please rephrase and try again.") from None
+    action = _extract_json_object(llm.invoke(llm_prompt))
+    if action is None:
+        raise ValidationError("Could not interpret the instruction. Please rephrase and try again.")
 
     action_type = action.get("action")
-
-    if action_type == "rename":
-        old_name = action.get("old_name", "")
-        new_name = action.get("new_name", "")
-        matching = [c for c in df.columns if c.lower() == old_name.lower()]
-        if matching:
-            df = df.rename(columns={matching[0]: new_name})
-
-    elif action_type == "drop":
-        col_name = action.get("column", "")
-        matching = [c for c in df.columns if c.lower() == col_name.lower()]
-        if matching:
-            df = df.drop(columns=matching)
-
-    elif action_type == "convert_date":
-        col_name = action.get("column", "")
-        matching = [c for c in df.columns if c.lower() == col_name.lower()]
-        if matching:
-            try:
-                df[matching[0]] = pd.to_datetime(df[matching[0]], errors="coerce")
-            except Exception:
-                pass
-
-    elif action_type == "fillna":
-        col_name = action.get("column", "")
-        fill_val = action.get("value", "")
-        matching = [c for c in df.columns if c.lower() == col_name.lower()]
-        if matching:
-            try:
-                df[matching[0]] = df[matching[0]].fillna(fill_val)
-            except Exception:
-                pass
-
-    elif action_type == "unsupported":
+    if action_type == "unsupported":
         raise ValidationError(action.get("reason", "Unsupported operation."))
 
-    # Update session
-    session["df"] = df
-    session["columns_info"] = _analyze_dataframe(df)
-    session["preview_rows"] = df.head(10).fillna("").to_dict(orient="records")
-    set_session(session_id, session)
+    requested_name = action.get("old_name" if action_type == "rename" else "column")
+    column = None
+    if isinstance(requested_name, str):
+        if requested_name in df.columns:
+            column = requested_name
+        else:
+            name_lower = requested_name.lower()
+            column = next((c for c in columns if c.lower() == name_lower), None)
+    if column is not None:
+        if action_type == "rename":
+            df = _rename_dataframe_column(df, column, action.get("new_name", ""))
+        elif action_type == "drop":
+            df = _drop_dataframe_column(df, column)
+        elif action_type == "convert_date":
+            try:
+                df[column] = pd.to_datetime(df[column], errors="coerce")
+            except Exception:
+                pass
+        elif action_type == "fillna":
+            try:
+                df[column] = df[column].fillna(action.get("value", ""))
+            except Exception:
+                pass
+
+    _update_session_dataframe(session, df)
     logger.info("Correction applied | session=%s | action=%s", session_id, action_type)
 
     return _build_response(session)
@@ -676,15 +702,9 @@ def rename_column(session_id: str, old_name: str, new_name: str) -> dict:
         raise ValidationError("Column rename is only supported for CSV and Excel sources.")
 
     df: pd.DataFrame = session["df"]
-    matching = [c for c in df.columns if c == old_name]
-    if not matching:
+    if old_name not in df.columns:
         raise ValidationError(f"Column '{old_name}' not found.")
-    df = df.rename(columns={old_name: new_name})
-
-    session["df"] = df
-    session["columns_info"] = _analyze_dataframe(df)
-    session["preview_rows"] = df.head(10).fillna("").to_dict(orient="records")
-    set_session(session_id, session)
+    _update_session_dataframe(session, _rename_dataframe_column(df, old_name, new_name))
     logger.info("Column renamed | session=%s | %s -> %s", session_id, old_name, new_name)
     return _build_response(session)
 
@@ -697,15 +717,9 @@ def drop_column(session_id: str, column_name: str) -> dict:
         raise ValidationError("Column drop is only supported for CSV and Excel sources.")
 
     df: pd.DataFrame = session["df"]
-    matching = [c for c in df.columns if c == column_name]
-    if not matching:
+    if column_name not in df.columns:
         raise ValidationError(f"Column '{column_name}' not found.")
-    df = df.drop(columns=matching)
-
-    session["df"] = df
-    session["columns_info"] = _analyze_dataframe(df)
-    session["preview_rows"] = df.head(10).fillna("").to_dict(orient="records")
-    set_session(session_id, session)
+    _update_session_dataframe(session, _drop_dataframe_column(df, column_name))
     logger.info("Column dropped | session=%s | col=%s", session_id, column_name)
     return _build_response(session)
 

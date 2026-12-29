@@ -3,11 +3,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { AddDataSourceModal } from '@/components/AddDataSourceModal'
 import { useDatagentra } from '@/hooks/useDatagentra'
 
-const { slots, cursor, dropzone, clicks } = vi.hoisted(() => ({
+const { slots, cursor, dropzone, clicks, editName } = vi.hoisted(() => ({
   slots: [] as unknown[],
   cursor: { index: 0 },
   dropzone: vi.fn<(options: { onDrop: (files: File[]) => Promise<void> }) => void>(),
   clicks: new Map<string, () => Promise<void>>(),
+  editName: { current: undefined as ((event: { target: { value: string } }) => void) | undefined },
 }))
 
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), error: vi.fn() } }))
@@ -36,8 +37,15 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
     ...runtime,
     jsxDEV: (...args: Parameters<typeof runtime.jsxDEV>) => {
       if (args[0] === 'button') {
-        const { children, onClick } = args[1] as { children: unknown; onClick?: () => Promise<void> }
-        if (typeof children === 'string' && onClick) clicks.set(children, onClick)
+        const { children, onClick, 'aria-label': label } = args[1] as {
+          children: unknown
+          onClick?: () => Promise<void>
+          'aria-label'?: string
+        }
+        const name = label ?? children
+        if (typeof name === 'string' && onClick) clicks.set(name, onClick)
+      } else if (args[0] === 'input') {
+        editName.current = (args[1] as { onChange?: typeof editName.current }).onChange
       }
       return runtime.jsxDEV(...args)
     },
@@ -62,6 +70,7 @@ function UploadDialog() {
 function render() {
   cursor.index = 0
   clicks.clear()
+  editName.current = undefined
   return renderToStaticMarkup(<UploadDialog />)
 }
 
@@ -182,4 +191,45 @@ it('shows a CSV row validation error without offering a separator retry', async 
   expect(error).not.toContain('Retry with a CSV separator')
   expect(error).not.toContain('Use this source')
   expect(fetchUpload).toHaveBeenCalledOnce()
+})
+
+it.each([
+  ['rename', 'A column named a already exists.', { old_name: 'b', new_name: 'a' }],
+  ['drop', 'Column b was already removed.', { column_name: 'b' }],
+])('shows the server reason after a rejected column %s', async (action, detail, body) => {
+  const file = new File(['a,b\n1,2\n'], 'data.csv')
+  const edit = vi.fn(async (request?: RequestInit) => {
+    expect(JSON.parse(request?.body as string)).toEqual({
+      session_id: 'csv-preview', ...body,
+    })
+    return Response.json({ detail }, { status: 422 })
+  })
+  vi.stubGlobal('fetch', vi.fn(async (url: string, request?: RequestInit) => {
+    const path = new URL(url).pathname
+    if (path === `/api/upload/${action}-column`) return edit(request)
+    if (path !== '/api/upload') return Response.json({ sources: [], active: null })
+    return Response.json({
+      session_id: 'csv-preview', source_type: 'csv', filename: file.name,
+      columns_info: { a: { dtype: 'INT', null_pct: 0 }, b: { dtype: 'INT', null_pct: 0 } },
+      preview_rows: [{ a: 1, b: 2 }],
+    })
+  }))
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([file])
+  render()
+  if (action === 'rename') {
+    clicks.get('Rename column')!()
+    render()
+    editName.current!({ target: { value: 'a' } })
+    render()
+    await clicks.get('Confirm rename')!()
+  } else {
+    await clicks.get('Delete column')!()
+  }
+
+  const error = render()
+  expect(error).toContain(detail)
+  expect(error).toContain('Use this source')
+  expect(edit).toHaveBeenCalledOnce()
 })
