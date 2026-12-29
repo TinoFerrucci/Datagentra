@@ -25,6 +25,7 @@ from app import conversations as conv
 from app import data_loader as dl
 from app.agent import (
     MAX_RETRIES,
+    SourceUnavailableError,
     _build_summary_prompt,
     _execute_sql,
     _fix_sql,
@@ -34,6 +35,7 @@ from app.agent import (
     _serialize_rows,
     _suggest_chart,
     multi_query_events,
+    resolve_engine,
     run_pipeline,
 )
 from app.database import (
@@ -335,20 +337,17 @@ async def health():
 async def ask(request: Request, req: AskRequest):
     """Main pipeline: natural language → SQL → results → chart."""
     try:
-        source_type = _active_source.get("type", "sqlite")
         session_id = _chosen_source_id(req.session_id)
+        # Resolve the source first: a lost one must be reported even if the history cannot be read
+        engine = await asyncio.to_thread(resolve_engine, session_id)
         # Fetch conversation history for context-aware SQL generation
         history = conv.get_recent_history(req.conversation_id) if req.conversation_id else []
 
-        ext_engine = await asyncio.to_thread(get_external_engine, session_id) if session_id else None
-        if (session_id and ext_engine is None and source_type in ("postgres", "mysql")
-                and dl.get_session(session_id) is None):
-            raise HTTPException(status_code=404, detail="External connection not found.")
         result = await asyncio.to_thread(
-            run_pipeline, question=req.question, engine=ext_engine, session_id=session_id, history=history
+            run_pipeline, question=req.question, engine=engine, session_id=session_id, history=history
         )
-    except HTTPException:
-        raise
+    except SourceUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         if detail := _friendly_llm_error(exc):
             raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
@@ -397,23 +396,15 @@ async def ask_stream(request: Request, req: AskRequest):
       {"event": "done",         ...full result + "conversation_id"}
       {"event": "error",        "detail": "..."}
       {"event": "error",        "detail": "...", "db_error": "...", "sql": "..."} (execution retries exhausted)
+      {"event": "error",        "detail": "...", "code": "source_unavailable"} (unknown session_id)
 
     Multi-query sql, data and chart events include query_index and query_title.
     """
     async def generate():
         try:
             session_id = _chosen_source_id(req.session_id)
+            engine = await asyncio.to_thread(resolve_engine, session_id)
             history = conv.get_recent_history(req.conversation_id) if req.conversation_id else []
-
-            if session_id:
-                ext_engine = await asyncio.to_thread(get_external_engine, session_id)
-                if ext_engine:
-                    engine = ext_engine
-                else:
-                    from app.data_loader import get_engine_for_session
-                    engine = await asyncio.to_thread(get_engine_for_session, session_id) or readonly_engine
-            else:
-                engine = readonly_engine
 
             db_type = _get_db_type(engine)
             ddl = await asyncio.to_thread(get_schema_ddl, engine)
@@ -534,6 +525,8 @@ async def ask_stream(request: Request, req: AskRequest):
 
             yield json.dumps({"event": "done", **full_result, "conversation_id": conv_id}) + "\n"
 
+        except SourceUnavailableError as exc:
+            yield json.dumps({"event": "error", "code": "source_unavailable", "detail": str(exc)}) + "\n"
         except Exception as exc:
             yield json.dumps({"event": "error", "detail": _friendly_llm_error(exc) or str(exc)}) + "\n"
 
