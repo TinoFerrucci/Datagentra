@@ -93,6 +93,7 @@ it.each([
   ['postgres_1234', 'postgres'],
   ['mysql_1234', 'mysql'],
   ['uploaded-db', 'sqlite'],
+  [DEFAULT_SOURCE.id, DEFAULT_SOURCE.type],
   ['uploaded-csv', 'csv'],
 ])('sends session_id for the source %s of type %s', async (id, type) => {
   await select(id, type)
@@ -102,7 +103,7 @@ it.each([
   expect(askBodies).toEqual([{ question: 'List products', session_id: id }])
 })
 
-it('does not send session_id for the example database', async () => {
+it('omits session_id when no data source is loaded', async () => {
   await render().ask('List products')
 
   expect(askBodies).toEqual([{ question: 'List products' }])
