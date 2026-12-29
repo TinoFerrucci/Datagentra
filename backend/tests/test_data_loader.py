@@ -725,6 +725,47 @@ def test_excel_headers_are_text_and_editable(read_edited_table, operation):
     assert result["preview_rows"] == read_edited_table(session_id) == [expected]
 
 
+@pytest.mark.parametrize("response", [
+    '{"action": "drop", "column": "b"}\n```python\ndf = df.drop(columns="b")\n```',
+    '```python\ndf = df.drop(columns="b")\n```\n{"action": "drop", "column": "b"}',
+    'Please drop b:\n```text\nnot json\n```\n{"action": "drop", "column": "b"}\nDone.',
+    'Result:\n```python\nconfig = {"action": "rename", "old_name": "a", "new_name": "x"}\n```\n{"action": "drop", "column": "b"}',
+    'Result: {"action": "drop", "column": "b"}\n```\ndf = df.drop(columns="b")\n```\nDone.',
+])
+def test_correction_accepts_loose_json_with_a_non_json_code_block(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(response)
+
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "Drop b")
+
+    assert result["preview_rows"] == read_edited_table(session_id) == [{"a": 1}]
+
+
+def test_correction_renames_to_a_numeric_name(read_edited_table):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm('{"action": "rename", "old_name": "a", "new_name": 2023}')
+
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Rename a to 2023")
+
+    assert read_edited_table(session_id) == [{"2023": 1, "b": 2}]
+
+
+@pytest.mark.parametrize(("response", "expected"), [
+    ('{"action": "rename", "old_name": 2023, "new_name": "prior"}', [{"prior": 1, "2024": 2}]),
+    ('{"action": "drop", "column": 2023}', [{"2024": 2}]),
+])
+def test_correction_matches_numeric_column_names(read_edited_table, response, expected):
+    session_id = load_csv(b"2023,2024\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(response)
+
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Adjust 2023")
+
+    assert read_edited_table(session_id) == expected
+
+
 @pytest.mark.parametrize("new_name", ["", "a\0b"])
 def test_rename_to_an_invalid_name_preserves_the_original_data(read_edited_table, new_name):
     session_id = load_csv(b"a\n1\n", "editable.csv")["session_id"]

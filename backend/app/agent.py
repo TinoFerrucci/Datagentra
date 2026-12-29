@@ -95,17 +95,36 @@ def _extract_json_object(raw: str) -> dict | None:
     if not raw:
         return None
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE)
-    fenced = re.search(r"```(?:json)?\s*([\s\S]+?)```", cleaned, re.IGNORECASE)
-    if fenced:
-        cleaned = fenced.group(1)
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    try:
-        return json.loads(cleaned[start:end + 1])
-    except json.JSONDecodeError:
-        return None
+
+    def parse(text: str) -> dict | None:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return None
+        try:
+            value = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    # A fenced block with JSON keeps priority; a block that does not start with
+    # JSON is rejected whole and never searched for an object inside.
+    for block in re.findall(r"```([\s\S]*?)```", cleaned):
+        if "\n" in block:
+            block = block.split("\n", 1)[1]
+        else:
+            stripped = block.strip()
+            label, sep, rest = stripped.partition(" ")
+            if not stripped.startswith("{") and sep and rest.lstrip().startswith("{"):
+                block = rest.lstrip()
+            else:
+                block = stripped
+        if block.lstrip().startswith("{"):
+            if (value := parse(block)) is not None:
+                return value
+
+    outside = re.sub(r"```[\s\S]*?```", "", cleaned)
+    return parse(outside)
 
 
 def _normalize_plan(raw_plan: dict | None, question: str) -> dict:

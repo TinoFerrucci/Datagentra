@@ -661,6 +661,8 @@ JSON:"""
         raise ValidationError(action.get("reason", "Unsupported operation."))
 
     requested_name = action.get("old_name" if action_type == "rename" else "column")
+    if isinstance(requested_name, (int, float)) and not isinstance(requested_name, bool):
+        requested_name = str(requested_name)
     column = None
     if isinstance(requested_name, str):
         if requested_name in df.columns:
@@ -670,7 +672,10 @@ JSON:"""
             column = next((c for c in columns if c.lower() == name_lower), None)
     if column is not None:
         if action_type == "rename":
-            df = _rename_dataframe_column(df, column, action.get("new_name", ""))
+            new_name = action.get("new_name", "")
+            if isinstance(new_name, (int, float)) and not isinstance(new_name, bool):
+                new_name = str(new_name)
+            df = _rename_dataframe_column(df, column, new_name)
         elif action_type == "drop":
             df = _drop_dataframe_column(df, column)
         elif action_type == "convert_date":
