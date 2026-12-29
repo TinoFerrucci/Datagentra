@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import gettempdir
 from typing import Any
+from unicodedata import decimal
 
 import pandas as pd
 from sqlalchemy import create_engine
@@ -126,14 +127,26 @@ def _decode_csv(content: bytes) -> str:
 
 
 def _detect_separator(text: str) -> str:
-    """Use ';' or tab only when the header has it outside quotes and has no comma there."""
-    header = _HEADER_RECORD.match(text.lstrip(" \r\n")).group()
-    header = re.sub(_QUOTED_FIELD, "", header)
-    if "," not in header:
-        for candidate in (";", "\t"):
-            if candidate in header:
-                return candidate
-    return ","
+    """Use the header to propose separators and the first data row to break ambiguity."""
+    header = _HEADER_RECORD.match(text.lstrip(" ")).group()
+    unquoted = re.sub(_QUOTED_FIELD, "", header)
+    separators = (",", ";", "\t")
+    preferred = next((sep for sep in separators if sep in unquoted), ",")
+    if "," in unquoted or not any(sep != preferred and sep in header for sep in separators):
+        return preferred
+
+    # Quote boundaries depend on the separator being tested, not on every candidate.
+    with io.StringIO(text, newline="") as stream:
+        for separator in (preferred, *(sep for sep in separators if sep != preferred)):
+            if separator not in header:
+                continue
+            stream.seek(0)
+            rows = csv.reader(stream, delimiter=separator)
+            width = len(next(rows, []))
+            first_row = next((row for row in rows if row), [])
+            if width > 1 and len(first_row) >= width and not any(first_row[width:]):
+                return separator
+    return preferred
 
 
 def _reject_extra_fields(text: str, separator: str, expected: int) -> None:
@@ -155,6 +168,7 @@ def _apply_decimal_comma(df: pd.DataFrame, text_df: pd.DataFrame) -> None:
         if not values.str.contains(",").any():
             continue  # a comma in another column says nothing about the dots of this one
         plain = values.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+        plain = plain.str.replace(r"(?![0-9])\d", lambda match: str(decimal(match[0])), regex=True)
         # A cell such as '1.5' is not European: it keeps its dot.
         numbers = pd.to_numeric(values.mask(values.str.fullmatch(_EUROPEAN_NUMBER), plain), errors="coerce")
         if numbers.notna().all():
@@ -170,8 +184,15 @@ def load_csv(content: bytes, filename: str) -> dict:
         raise ValidationError(f"File exceeds maximum size of {MAX_FILE_SIZE_MB}MB (got {size_mb:.1f}MB).")
 
     try:
-        text = _decode_csv(content)
+        decoded = _decode_csv(content)
+        blank_prefix = re.match(r"(?:[ \t]*(?:\r\n|\r|\n))*", decoded)
+        text = decoded[blank_prefix.end():]
         separator = _detect_separator(text)
+        if separator == "\t":
+            # A tab-only line is a header with empty fields in TSV, not a blank line.
+            empty_header = re.search(r"(?<![^\r\n])\t+(?=[\r\n])", blank_prefix.group())
+            if empty_header:
+                text = decoded[empty_header.start():]
         # index_col=False: no column of the file ever becomes the index, which is not persisted.
         options: dict[str, Any] = {"sep": separator, "index_col": False}
         header = pd.read_csv(io.StringIO(text), nrows=0, **options)  # the header as pandas reads it
