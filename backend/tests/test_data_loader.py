@@ -319,6 +319,12 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         # No separator that splits the header leaves every row even.
         "id;nombre, apellido, alias, apodo;precio\n1;Garc\u00eda, Ana;10\n2;P\u00e9rez, Juan;20\n3;Eva\n".encode(),
         b"estado;detalle, comentario, total\nabierto; nuevo, Ana, 10\ncerrado; final, Juan\npendiente\n",
+        # A narrower comma header does not win by filling short rows, numbered or not.
+        b"talla,color; precio; stock\n38,rojo; 10; 5\n40,azul\n41,verde\n",
+        b"peso,kg; precio; nota\n1,5; 10; a\n2,5\n3,7\n",
+        b"n,x; precio; stock\n1,a; 10; 5\n2,b\n",
+        b"planta,puerta; titular; nota\n1,A; Ana; x\n2,B\n",
+        b"portal,piso; titular\n1,B; Ana\n2,A\n",
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
@@ -343,6 +349,8 @@ def test_csv_rejects_competing_separators_instead_of_guessing(content):
         ("codigo, producto, tipo\tprecio\nA\t1\nB, x, y, z\t2\n", ["codigo, producto, tipo", "precio"]),
         ("id\tlast, first\n1\tDoe, J\n2\ta,b,c\n", ["id", "last, first"]),
         ("codigo, producto;variante, precio\nA, T;M4\nB, U;M5, 10, EUR\n", ["codigo, producto", "variante, precio"]),
+        # Only the semicolon leaves every row even; commas are common inside names and values.
+        ("id;alt, name, qty\n1;2, Bolt, 5\n3;4, Nut\n", ["id", "alt, name, qty"]),
     ],
 )
 def test_csv_loads_the_only_separator_with_columns_and_even_rows(content, columns):
@@ -1655,6 +1663,30 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         (
             "id,nombre; apellido; alias; apodo,precio\n1,Ana,10\n2,a; b; c; d,20\n3,Eva,30\n",
             "comma", ["id", "nombre; apellido; alias; apodo", "precio"], 3,
+        ),
+        # The semicolon splits the header and some row, even if it completes none.
+        (
+            "id,name; surname; alias,price\n1,Perez; Juan,20\n2,Gil; Ana,30\n3,Sol; Eva,1\n4,Luis,40\n5,Sol,50\n",
+            "comma", ["id", "name; surname; alias", "price"], 5,
+        ),
+        (
+            "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Gil; Luis,30\n",
+            "comma", ["id", "name; surname; alias", "price"], 3,
+        ),
+        # A short row leaves no reading even.
+        (
+            "id;nombre, apellido, alias, apodo;precio\n1;Ana;10\n2;P\u00e9rez, Juan;20\n3;Eva\n",
+            "semicolon", ["id", "nombre, apellido, alias, apodo", "precio"], 3,
+        ),
+        (
+            "producto;precio, EUR, IVA\nTornillo;10\nTuerca, M4;20\nClavo\n",
+            "semicolon", ["producto", "precio, EUR, IVA"], 3,
+        ),
+        # Only the tab leaves every row even.
+        (
+            "id, label, notes\tstatus\towner\n1, a\topen\tAna\n2, b\topen\tBob\n"
+            "3, c, d, e\topen\tEve\n4, f, g\topen\tZoe\n",
+            None, ["id, label, notes", "status", "owner"], 4,
         ),
     ],
 )
