@@ -90,6 +90,18 @@ def _format_history(history: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# What may precede the object in a fenced block; anything else is taken for code.
+_JSON_BLOCK_START = re.compile(
+    # The object on a later line: after the opening line, only blank, comment or "json" lines.
+    r"(?:[^{\n]*\n(?:[ \t]*(?:(?://|#)[^\n]*|json[ \t]*\r?|\r)?\n)*[ \t]*"
+    # The object on the opening line: after nothing, a label, or one word and a colon ("Result:").
+    # That word and colon may also come after an opening line that is empty or says "json".
+    r"|(?:(?:[ \t]*(?:json[ \t]*)?\r?\n)*[ \t]*\w+(?:[ \t]*\([^(){}\n]*\))?:\s*|[ \t]*[\w+.-]*[ \t]*))"
+    r"(?=\{)",
+    re.IGNORECASE,
+)
+
+
 def _extract_json_object(raw: str) -> dict | None:
     """Best-effort JSON object extractor for LLM responses."""
     if not raw:
@@ -107,20 +119,11 @@ def _extract_json_object(raw: str) -> dict | None:
             return None
         return value if isinstance(value, dict) else None
 
-    # A fenced block with JSON keeps priority; a block that does not start with
-    # JSON is rejected whole and never searched for an object inside.
+    # A fenced block with JSON keeps priority; a block that does not open with
+    # JSON or an introduction to it is rejected whole and never searched inside.
     for block in re.findall(r"```([\s\S]*?)```", cleaned):
-        if "\n" in block:
-            block = block.split("\n", 1)[1]
-        else:
-            stripped = block.strip()
-            label, sep, rest = stripped.partition(" ")
-            if not stripped.startswith("{") and sep and rest.lstrip().startswith("{"):
-                block = rest.lstrip()
-            else:
-                block = stripped
-        if block.lstrip().startswith("{"):
-            if (value := parse(block)) is not None:
+        if start := _JSON_BLOCK_START.match(block):
+            if (value := parse(block[start.end():])) is not None:
                 return value
 
     outside = re.sub(r"```[\s\S]*?```", "", cleaned)
