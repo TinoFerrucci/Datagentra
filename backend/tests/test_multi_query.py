@@ -64,9 +64,17 @@ def test_single_query(ask, mock_llm):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_follow_up_and_history(ask, mock_llm, stream):
+def test_follow_up_and_history(ask, mock_llm, monkeypatch, stream):
+    from app import data_loader, main
+
+    session_id = "53662eb3-87d6-4d6f-acba-1242545c00d1"
+    monkeypatch.setattr(main, "_active_source", {"id": session_id, "type": "csv"})
+    monkeypatch.setattr(data_loader, "_sessions", {session_id: {"filename": "products.csv"}})
+    monkeypatch.setattr(data_loader, "get_engine_for_session", lambda _: agent.readonly_engine)
+
     response = ask(PLAN, FIRST, NEXT, SECOND, STOP, "Combined", stream=stream)
     if stream:
+        mock_llm.stream.assert_called_once()
         for kind in ("sql", "data", "chart"):
             events = [e for e in response if e["event"] == kind]
             assert [e["query_index"] for e in events] == [0, 1]
@@ -85,6 +93,12 @@ def test_follow_up_and_history(ask, mock_llm, stream):
     assert "Widget A" in prompts[-1] and "9.99" in prompts[-1]
     assert result["rows"] == [["Widget A"]]
     assert [q["rows"] for q in result["queries"]] == [result["rows"], [[9.99]]]
+    assert result["source"] == session_id
+    assert result["source_name"] == "products.csv"
+    data_loader.delete_session(session_id)
+    stored = conversations.get_conversation(result["conversation_id"])["messages"][-1]["response"]
+    assert stored["source"] == session_id
+    assert stored["source_name"] == "products.csv"
     history = conversations.get_recent_history(result["conversation_id"])
     assert FIRST in history[-1]["sql"] and SECOND in history[-1]["sql"]
 

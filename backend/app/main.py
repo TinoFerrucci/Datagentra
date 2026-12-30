@@ -36,6 +36,7 @@ from app.agent import (
     _suggest_chart,
     multi_query_events,
     resolve_engine,
+    resolve_source_name,
     run_pipeline,
 )
 from app.database import (
@@ -235,6 +236,7 @@ class AskResponse(BaseModel):
     chart_title: str
     plan: QueryPlan
     source: str
+    source_name: str
     llm_provider: str
     llm_model: str
     conversation_id: str
@@ -404,6 +406,7 @@ async def ask_stream(request: Request, req: AskRequest):
         try:
             session_id = _chosen_source_id(req.session_id)
             engine = await asyncio.to_thread(resolve_engine, session_id)
+            source_name = resolve_source_name(session_id)
             history = conv.get_recent_history(req.conversation_id) if req.conversation_id else []
 
             db_type = _get_db_type(engine)
@@ -415,7 +418,8 @@ async def ask_stream(request: Request, req: AskRequest):
 
             if plan.get("needs_multiple_queries"):
                 events = multi_query_events(
-                    req.question, ddl, engine, history, plan, session_id, get_llm(), stream=True
+                    req.question, ddl, engine, history, plan, session_id, get_llm(),
+                    source_name=source_name, stream=True,
                 )
                 while (event := await asyncio.to_thread(next, events, None)) is not None:
                     if event["event"] == "done":
@@ -518,6 +522,7 @@ async def ask_stream(request: Request, req: AskRequest):
                 "chart_title": chart_title,
                 "plan": plan,
                 "source": session_id or "sqlite_default",
+                "source_name": source_name,
                 "llm_provider": llm.provider_name,
                 "llm_model": llm.model,
             }

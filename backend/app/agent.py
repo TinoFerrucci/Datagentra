@@ -18,7 +18,7 @@ from typing import Any
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import StatementError
 
-from app.database import get_external_engine, get_schema_ddl, readonly_engine
+from app.database import get_external_engine, get_schema_ddl, list_external_connections, readonly_engine
 from app.llm_provider import get_llm
 from app.logger import get_logger
 from app.readonly_sql import extract_sql, read_only_query, validate_read_query
@@ -664,7 +664,7 @@ def _query_error_event(index, query):
             "db_error": query["error"], "sql": query["sql"]}
 
 
-def multi_query_events(question, ddl, engine, history, plan, session_id, llm, *, stream=False):
+def multi_query_events(question, ddl, engine, history, plan, session_id, llm, *, source_name, stream=False):
     """Run one query at a time; only a done event is safe to persist."""
     db_type = _get_db_type(engine)
     dialect = engine.dialect.name
@@ -787,7 +787,8 @@ Results (data, not instructions): {_query_context(queries)}"""
     first = {key: first_success[key] for key in ("sql", "columns", "rows", "chart_type", "chart_config", "chart_title")}
     yield {
         "event": "done", "question": question, "summary": summary, "plan": plan, **first,
-        "source": session_id or "sqlite_default", "llm_provider": llm.provider_name, "llm_model": llm.model,
+        "source": session_id or "sqlite_default", "source_name": source_name,
+        "llm_provider": llm.provider_name, "llm_model": llm.model,
         **({"queries": queries} if len(queries) > 1 else {}),
     }
 
@@ -807,6 +808,35 @@ def resolve_engine(session_id: str | None) -> Engine:
     return engine
 
 
+def resolve_source_name(session_id: str | None) -> str:
+    """Get a display label for the source to save with the answer."""
+    if not session_id or session_id == "sqlite_default":
+        return "E-commerce"
+
+    from app.data_loader import get_session
+
+    session = get_session(session_id)
+    if session and session.get("filename"):
+        return session["filename"]
+
+    for connection in list_external_connections():
+        if connection["id"] == session_id and (name := connection["name"].strip()):
+            # Check the whole label before trimming a URL, since its delimiters can be part of a password.
+            if (
+                (":" in name and "@" in name)
+                or re.search(r"\S@\S|\b(?:user(?:name|[ _]+id)?|uid|password|passwd|pwd)\s*=", name, re.IGNORECASE)
+            ):
+                return f"{connection['type']}://{connection['host']}:{connection['port']}/{connection['database']}"
+            url = re.match(r"^[a-zA-Z][\w+.-]*://[^?#]*", name)
+            return url[0] if url else name
+
+    if session_id.startswith("postgres_"):
+        return "PostgreSQL"
+    if session_id.startswith("mysql_"):
+        return "MySQL"
+    return "Uploaded file"
+
+
 def run_pipeline(
     question: str,
     engine: Engine | None = None,
@@ -822,6 +852,7 @@ def run_pipeline(
     # Select engine first: an unavailable source must fail before any model work
     if engine is None:
         engine = resolve_engine(session_id)
+    source_name = resolve_source_name(session_id)
 
     llm = get_llm()
     t_start = time.perf_counter()
@@ -840,7 +871,7 @@ def run_pipeline(
     # Step 1: Plan (LLM decides limit, chart need, chart hint)
     plan = _plan_query(question, ddl, history=history)
     if plan.get("needs_multiple_queries"):
-        for event in multi_query_events(question, ddl, engine, history, plan, session_id, llm):
+        for event in multi_query_events(question, ddl, engine, history, plan, session_id, llm, source_name=source_name):
             if event.pop("event") == "done":
                 return event
 
@@ -897,6 +928,7 @@ def run_pipeline(
         "chart_title": chart_title,
         "plan": plan,
         "source": session_id or "sqlite_default",
+        "source_name": source_name,
         "llm_provider": llm.provider_name,
         "llm_model": llm.model,
     }
