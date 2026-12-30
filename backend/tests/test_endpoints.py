@@ -5,11 +5,14 @@ import asyncio
 import io
 import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import time as clock_time
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from sqlalchemy import create_engine, text
@@ -97,6 +100,205 @@ def ask_model(monkeypatch, test_engine):
     for module in (agent, llm_provider, main):
         monkeypatch.setattr(module, "get_llm", llm.factory)
     return llm
+
+
+def _single_query_answer(prompt):
+    if "planning brain" in prompt:
+        return _PLAN_DEFAULT
+    if "database schema" in prompt:
+        return "SELECT name, price FROM products ORDER BY id"
+    if "visualization engineer" in prompt:
+        return "bar\nPrices By Product\nname\nprice"
+    assert "senior data analyst" in prompt
+    return "Two products."
+
+
+@pytest.mark.parametrize("empty", [False, True])
+async def test_serial_model_receives_summary_first(ask_model, empty):
+    from app import main
+
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+    model = threading.Lock()
+    requests = []
+
+    def stream(prompt):
+        # Simulate preparing the request. The other worker can serve any
+        # chart already queued before this preparation finishes.
+        ready = threading.Event()
+        loop.call_soon_threadsafe(loop.run_in_executor, None, ready.set)
+        assert ready.wait(timeout=2)
+        with model:
+            requests.append("summary")
+            if not empty:
+                yield _single_query_answer(prompt)
+
+    def respond(prompt):
+        with model:
+            if "visualization engineer" in prompt:
+                requests.append("chart")
+            return _single_query_answer(prompt)
+
+    ask_model.stream.side_effect = stream
+    ask_model.invoke.side_effect = respond
+    response = await main.ask_stream(
+        request=Request({"type": "http"}), req=main.AskRequest(question="Show prices")
+    )
+    async with asyncio.timeout(3):
+        events = [json.loads(line)["event"] async for line in response.body_iterator]
+    assert requests == ["summary", "chart"]
+    chunks = [] if empty else ["summary_chunk"]
+    assert events == ["plan", "sql", "data", *chunks, "chart", "done"]
+
+
+async def test_chart_is_requested_while_summary_model_thinks(ask_model):
+    from app import main
+
+    chart_requested = threading.Event()
+
+    def stream(prompt):
+        yield ""
+        assert chart_requested.wait(timeout=2)
+        yield _single_query_answer(prompt)
+
+    def respond(prompt):
+        if "visualization engineer" in prompt:
+            chart_requested.set()
+        return _single_query_answer(prompt)
+
+    ask_model.stream.side_effect = stream
+    ask_model.invoke.side_effect = respond
+    response = await main.ask_stream(
+        request=Request({"type": "http"}), req=main.AskRequest(question="Show prices")
+    )
+    events = [json.loads(line) async for line in response.body_iterator]
+    assert events[-1]["event"] == "done"
+    assert events[-1]["chart_type"] == "bar"
+    assert [e["chunk"] for e in events if e["event"] == "summary_chunk"] == ["Two products."]
+
+
+async def test_table_does_not_wait_for_summary(ask_model):
+    from app import main
+
+    table_sent = threading.Event()
+
+    def stream(prompt):
+        assert table_sent.wait(timeout=2)
+        yield _single_query_answer(prompt)
+
+    def respond(prompt):
+        if "planning brain" in prompt:
+            return '{"needs_chart": false}'
+        assert "visualization engineer" not in prompt
+        return _single_query_answer(prompt)
+
+    ask_model.stream.side_effect = stream
+    ask_model.invoke.side_effect = respond
+    response = await main.ask_stream(
+        request=Request({"type": "http"}), req=main.AskRequest(question="Show prices")
+    )
+    events = []
+    async for line in response.body_iterator:
+        event = json.loads(line)
+        events.append(event["event"])
+        if event["event"] == "chart":
+            assert event["chart_type"] == "table"
+            table_sent.set()
+    assert events == ["plan", "sql", "data", "chart", "summary_chunk", "done"]
+
+
+@pytest.mark.parametrize("slow", ["summary", "chart"])
+async def test_stream_emits_chart_when_ready(ask_model, slow):
+    from app import conversations, main
+
+    first_chunk = threading.Event()
+    release = threading.Event()
+
+    def stream(prompt):
+        yield "<think>Checking</think>Two "
+        first_chunk.set()
+        if slow == "summary":
+            assert release.wait(timeout=2)
+        yield "products."
+
+    def respond(prompt):
+        if "visualization engineer" in prompt:
+            assert first_chunk.wait(timeout=2)
+            if slow == "chart":
+                assert release.wait(timeout=2)
+        return _single_query_answer(prompt)
+
+    ask_model.invoke.side_effect = respond
+    ask_model.stream.side_effect = stream
+    # TestClient buffers the response, so consume the route's events as they arrive.
+    response = await main.ask_stream(
+        request=Request({"type": "http"}), req=main.AskRequest(question="Show prices")
+    )
+    events = []
+    async for line in response.body_iterator:
+        event = json.loads(line)
+        events.append(event)
+        if (slow == "summary" and event["event"] == "chart") or (
+            slow == "chart" and event.get("chunk") == "products."
+        ):
+            release.set()
+
+    tail = ["chart", "summary_chunk"] if slow == "summary" else ["summary_chunk", "chart"]
+    assert [e["event"] for e in events] == ["plan", "sql", "data", "summary_chunk", *tail, "done"]
+    chart = next(e for e in events if e["event"] == "chart")
+    done = events[-1]
+    assert done["summary"] == "Two products."
+    assert done["chart_type"] == "bar"
+    stored = conversations.get_conversation(done["conversation_id"])["messages"][-1]["response"]
+    assert stored["summary"] == done["summary"]
+    for key in ("chart_type", "chart_config", "chart_title"):
+        assert chart[key] == done[key] == stored[key]
+
+
+@pytest.mark.parametrize("path, use_stream", [
+    ("/api/ask", False), ("/api/ask/stream", True), ("/api/ask/stream", False),
+])
+@pytest.mark.parametrize("failure", [None, "chart", "summary"])
+def test_single_query_result_and_errors(client, ask_model, path, use_stream, failure):
+    from app import conversations
+
+    def respond(prompt):
+        if (failure == "chart" and "visualization engineer" in prompt) or (
+            failure == "summary" and "senior data analyst" in prompt
+        ):
+            raise RuntimeError(f"{failure} failed")
+        return _single_query_answer(prompt)
+
+    ask_model.invoke.side_effect = respond
+    if use_stream:
+        ask_model.stream.side_effect = lambda prompt: iter([respond(prompt)])
+    else:
+        del ask_model.stream
+    response = client.post(path, json={"question": "Show prices"})
+    if path.endswith("/stream"):
+        events = [json.loads(line) for line in response.iter_lines()]
+        kinds = [e["event"] for e in events]
+        assert kinds[:3] == ["plan", "sql", "data"]
+        if failure:
+            assert kinds[3:-1] in ([], ["chart" if failure == "summary" else "summary_chunk"])
+            assert events[-1] == {"event": "error", "detail": f"{failure} failed"}
+        else:
+            assert sorted(kinds[3:-1]) == ["chart", "summary_chunk"]
+            assert kinds[-1] == "done"
+        result = events[-1]
+    else:
+        result = response.json()
+        if failure:
+            assert response.status_code == 422
+            assert result["detail"] == f"{failure} failed"
+        else:
+            assert response.status_code == 200
+    if failure:
+        assert conversations.list_conversations() == []
+    else:
+        assert result["summary"] == "Two products."
+        assert result["chart_type"] == "bar"
+        assert len(conversations.get_conversation(result["conversation_id"])["messages"]) == 2
 
 
 @pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])

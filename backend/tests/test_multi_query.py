@@ -60,7 +60,11 @@ def test_single_query(ask, mock_llm):
     events = ask(*answers, stream=True)
     assert mock_llm.invoke.call_count == 3
     mock_llm.stream.assert_called_once()
-    assert [e["event"] for e in events] == ["plan", "sql", "data", "summary_chunk", "chart", "done"]
+    kinds = [e["event"] for e in events]
+    assert kinds[:3] == ["plan", "sql", "data"]
+    assert sorted(kinds[3:-1]) == ["chart", "summary_chunk"]
+    assert kinds[-1] == "done"
+    assert events[-1]["chart_type"] == "table"
     assert all("query_index" not in e and "queries" not in e for e in events)
 
 

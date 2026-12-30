@@ -469,50 +469,72 @@ async def ask_stream(request: Request, req: AskRequest):
             serialized_rows = _serialize_rows(rows)
             yield json.dumps({"event": "data", "columns": columns, "rows": serialized_rows}) + "\n"
 
-            # Step 3: Summary — stream chunks via thread + queue
+            # Stream summary chunks and task completions through the same queue.
             llm = get_llm()
             summary_prompt = _build_summary_prompt(req.question, columns, rows)
             summary = ""
-
-            chunk_queue: asyncio.Queue[str | Exception | None] = asyncio.Queue()
+            updates: asyncio.Queue[str | asyncio.Task] = asyncio.Queue()
             loop = asyncio.get_running_loop()
+            stopped = threading.Event()
 
             def _produce_summary() -> None:
-                try:
-                    if hasattr(llm, "stream"):
-                        for raw in llm.stream(summary_prompt):
-                            chunk = raw if isinstance(raw, str) else (
-                                raw.content if hasattr(raw, "content") else str(raw)
-                            )
-                            if chunk:
-                                loop.call_soon_threadsafe(chunk_queue.put_nowait, chunk)
+                if not hasattr(llm, "stream"):
+                    text = llm.invoke(summary_prompt)
+                    if not stopped.is_set():
+                        loop.call_soon_threadsafe(updates.put_nowait, text)
+                    return
+                for raw in llm.stream(summary_prompt):
+                    if stopped.is_set():
+                        return
+                    # Reasoning models may send empty chunks before any text.
+                    loop.call_soon_threadsafe(summary_started.set)
+                    chunk = raw if isinstance(raw, str) else (
+                        raw.content if hasattr(raw, "content") else str(raw)
+                    )
+                    if chunk:
+                        loop.call_soon_threadsafe(updates.put_nowait, chunk)
+
+            summary_started = asyncio.Event()
+
+            async def _produce_chart():
+                # A serial provider must receive the summary request first.
+                # A local table needs no model call and can be sent immediately.
+                if plan.get("needs_chart") is not False:
+                    await summary_started.wait()
+                return await asyncio.to_thread(_suggest_chart, req.question, columns, rows, plan)
+
+            summary_task = asyncio.create_task(asyncio.to_thread(_produce_summary))
+            chart_task = asyncio.create_task(_produce_chart())
+            pending = {summary_task, chart_task}
+            for task in pending:
+                task.add_done_callback(updates.put_nowait)
+
+            try:
+                while pending:
+                    update = await updates.get()
+                    if isinstance(update, str):
+                        summary += update
+                        yield json.dumps({"event": "summary_chunk", "chunk": update}) + "\n"
+                        continue
+
+                    pending.remove(update)
+                    result = update.result()
+                    if update is summary_task:
+                        summary_started.set()  # No chunks: empty stream or invoke only.
                     else:
-                        text = llm.invoke(summary_prompt)
-                        loop.call_soon_threadsafe(chunk_queue.put_nowait, text)
-                except Exception as exc:
-                    loop.call_soon_threadsafe(chunk_queue.put_nowait, exc)
-                finally:
-                    loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
-
-            t = threading.Thread(target=_produce_summary, daemon=True)
-            t.start()
-
-            while True:
-                chunk = await chunk_queue.get()
-                if chunk is None:
-                    break
-                if isinstance(chunk, Exception):
-                    raise chunk
-                summary += chunk
-                yield json.dumps({"event": "summary_chunk", "chunk": chunk}) + "\n"
+                        chart_type, chart_config, chart_title = result
+                        yield json.dumps({
+                            "event": "chart", "chart_type": chart_type,
+                            "chart_config": chart_config, "chart_title": chart_title,
+                        }) + "\n"
+            finally:
+                stopped.set()
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
             summary = re.sub(r"<think>[\s\S]*?</think>", "", summary, flags=re.IGNORECASE).strip()
-
-            # Step 4: Chart suggestion (planner-aware)
-            chart_type, chart_config, chart_title = await asyncio.to_thread(
-                _suggest_chart, req.question, columns, rows, plan
-            )
-            yield json.dumps({"event": "chart", "chart_type": chart_type, "chart_config": chart_config, "chart_title": chart_title}) + "\n"
 
             # Persist to conversation history
             full_result: dict = {
