@@ -28,12 +28,13 @@ function exportCsv(columns: string[], rows: (string | number | null)[][], filena
   const escape = (v: string | number | null) => {
     if (v === null) return ''
     const s = String(v)
-    return s.includes(',') || s.includes('"') || s.includes('\n')
+    return s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')
       ? `"${s.replace(/"/g, '""')}"`
       : s
   }
-  const csv = [columns.join(','), ...rows.map(r => r.map(escape).join(','))].join('\n')
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+  const csv = [columns, ...rows].map(r => r.map(escape).join(',')).join('\n')
+  // The BOM makes Excel read the file as UTF-8 instead of ANSI.
+  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

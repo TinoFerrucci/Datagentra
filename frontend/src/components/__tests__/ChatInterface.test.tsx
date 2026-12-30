@@ -10,7 +10,10 @@ import {
   type QueryResult,
 } from '@/hooks/useDatagentra'
 
-const { queryKeys } = vi.hoisted(() => ({ queryKeys: [] as (string | null)[] }))
+const { queryKeys, clicks } = vi.hoisted(() => ({
+  queryKeys: [] as (string | null)[],
+  clicks: new Map<string, () => void>(),
+}))
 
 vi.mock('react/jsx-dev-runtime', async () => {
   const runtime = await vi.importActual<{
@@ -21,6 +24,8 @@ vi.mock('react/jsx-dev-runtime', async () => {
     jsxDEV: (...args: unknown[]) => {
       const element = runtime.jsxDEV(...args)
       if (element.props.query?.query_index !== undefined) queryKeys.push(element.key)
+      const props = args[1] as { onClick?: () => void; 'aria-label'?: string }
+      if (args[0] === 'button' && props.onClick && props['aria-label']) clicks.set(props['aria-label'], props.onClick)
       return element
     },
   }
@@ -117,6 +122,46 @@ const baseSingleResponse: AgentResponse = {
   llm_provider: 'openai',
   llm_model: 'gpt-4o-mini',
 }
+
+async function exportedCsv(columns: string[], rows: AgentResponse['rows']) {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:csv')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  vi.stubGlobal('document', { createElement: () => ({ click: () => {} }) })
+  clicks.clear()
+  try {
+    const response = { ...baseSingleResponse, columns, rows }
+    renderChat([{ id: 'csv', type: 'agent', content: '', response, timestamp: new Date(0) }])
+    clicks.get('Export CSV')!()
+    const blob = createUrl.mock.calls[0][0] as Blob
+    // Blob.text() drops the BOM, so it is checked on the bytes.
+    return { bytes: new Uint8Array(await blob.arrayBuffer()), text: await blob.text() }
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+    vi.unstubAllGlobals()
+  }
+}
+
+it('exports a CSV that starts with a BOM and quotes a column name containing a comma', async () => {
+  const { bytes, text } = await exportedCsv(['ciudad', 'ROUND(SUM(total), 2)'], [['Düsseldorf', 10.5]])
+
+  expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf])
+  expect(text).toBe('ciudad,"ROUND(SUM(total), 2)"\nDüsseldorf,10.5')
+})
+
+it('quotes CSV column names and cells with quotes or line breaks', async () => {
+  const { text } = await exportedCsv(['the "best"', 'two\nlines'], [['a\rb', 'c,d']])
+
+  expect(text).toBe('"the ""best""","two\nlines"\n"a\rb","c,d"')
+})
+
+it('keeps nulls empty and writes booleans as text in the CSV', async () => {
+  // The server can send booleans even though the row type does not list them.
+  const rows = [[null, true, false]] as unknown as AgentResponse['rows']
+  const { text } = await exportedCsv(['a', 'b', 'c'], rows)
+
+  expect(text).toBe('a,b,c\n,true,false')
+})
 
 it('preserves the source name and identifier from the done event', async () => {
   const onUpdate = vi.fn()
