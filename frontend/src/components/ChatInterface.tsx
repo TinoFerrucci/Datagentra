@@ -314,6 +314,13 @@ function MultiQueryItem({
   )
 }
 
+function legacySourceName(source: string): string {
+  if (source === 'sqlite_default') return 'E-commerce'
+  if (source.startsWith('postgres_')) return 'PostgreSQL'
+  if (source.startsWith('mysql_')) return 'MySQL'
+  return 'Uploaded file'
+}
+
 function AgentMessage({ message }: { message: ChatMessage }) {
   const r = message.response
 
@@ -358,9 +365,9 @@ function AgentMessage({ message }: { message: ChatMessage }) {
         {/* Metadata chips */}
         {r?.source && (
           <div className="flex flex-wrap gap-1.5">
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-muted text-muted-foreground">
-              <Database className="w-3 h-3" />
-              {r.source === 'sqlite_default' ? 'E-commerce' : r.source === 'postgres_default' ? 'PostgreSQL' : r.source}
+            <span className="inline-flex max-w-full items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-muted text-muted-foreground [overflow-wrap:anywhere]">
+              <Database className="w-3 h-3 shrink-0" />
+              {r.source_name || legacySourceName(r.source)}
             </span>
             {r.llm_provider && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-muted text-muted-foreground">

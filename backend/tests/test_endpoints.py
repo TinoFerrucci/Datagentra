@@ -26,6 +26,18 @@ def _make_test_engine():
     return engine
 
 
+def _register_test_connection(monkeypatch, engine, conn_id, db_type, name=""):
+    from app import database
+
+    monkeypatch.setattr(database, "_external_connections", {})
+    port = 3306 if db_type == "mysql" else 5432
+    with monkeypatch.context() as register:
+        register.setattr(database, "_make_readonly_engine", lambda url: engine)
+        database.register_external_connection(
+            conn_id, db_type, "catalog.test", port, "products", "test_user", "test_password", name
+        )
+
+
 def _make_mock_llm(responses: list[str]):
     mock = MagicMock()
     mock.provider_name = "mock"
@@ -128,7 +140,7 @@ def test_ask_rejects_unavailable_source(
 
 
 @pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
-@pytest.mark.parametrize("source", ["sqlite_default", "external-source", None, "csv", "db"])
+@pytest.mark.parametrize("source", ["sqlite_default", "postgres_ab12cd34", "mysql_ab12cd34", None, "csv", "xlsx", "db"])
 def test_ask_queries_selected_source(client, ask_model, monkeypatch, tmp_path, path, source):
     import json
 
@@ -136,9 +148,13 @@ def test_ask_queries_selected_source(client, ask_model, monkeypatch, tmp_path, p
 
     monkeypatch.setattr(data_loader, "_sessions", {})
     session_id = source
-    if source in ("csv", "db"):
+    if source in ("csv", "xlsx", "db"):
         content = b"id,name\n1,Uploaded product\n2,Uploaded product\n"
-        if source == "db":
+        if source == "xlsx":
+            workbook = io.BytesIO()
+            pd.read_csv(io.BytesIO(content)).to_excel(workbook, sheet_name="products", index=False)
+            content = workbook.getvalue()
+        elif source == "db":
             db_path = tmp_path / "upload.db"
             conn = sqlite3.connect(db_path)
             conn.execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT)")
@@ -153,11 +169,17 @@ def test_ask_queries_selected_source(client, ask_model, monkeypatch, tmp_path, p
     external_engine = _make_test_engine()
     with external_engine.begin() as conn:
         conn.execute(text("UPDATE products SET name = 'External product'"))
-    monkeypatch.setitem(database._external_connections, "external-source", {"engine": external_engine})
+    external_id = "postgres_ab12cd34"
+    db_type = "postgres"
+    external_name = "Product catalog" if source is not None else ""
+    if source == "mysql_ab12cd34":
+        external_id, db_type = source, "mysql"
+        external_name = "mysql://test_user:test_password@catalog.test:3306/products?user=test_user&password=test_password"
+    _register_test_connection(monkeypatch, external_engine, external_id, db_type, external_name)
     # An explicit default must win over an active external source. When omitted,
     # keep the existing convention of using the active source.
-    if source != "external-source":
-        monkeypatch.setattr(main, "_active_source", {"id": "external-source", "type": "postgres"})
+    if source != external_id:
+        monkeypatch.setattr(main, "_active_source", {"id": external_id, "type": "postgres"})
 
     payload = {"question": "List products"}
     if session_id is not None:
@@ -170,14 +192,70 @@ def test_ask_queries_selected_source(client, ask_model, monkeypatch, tmp_path, p
     else:
         result = json.loads(response.text.splitlines()[-1])
         assert result["event"] == "done", response.text
-    expected_source = session_id or "external-source"
+        ask_model.stream.assert_called_once()
+    expected_source = session_id or external_id
+    expected_name = {
+        "sqlite_default": "E-commerce",
+        "postgres_ab12cd34": "Product catalog",
+        "mysql_ab12cd34": "mysql://catalog.test:3306/products",
+        None: "postgres://catalog.test:5432/products",
+        "csv": "products.csv",
+        "xlsx": "products.xlsx",
+        "db": "products.db",
+    }[source]
     assert result["source"] == expected_source
+    assert result["source_name"] == expected_name
     expected_rows = {
         "sqlite_default": [["Prod A"], ["Prod B"]],
         "csv": [["Uploaded product"]] * 2,
+        "xlsx": [["Uploaded product"]] * 2,
         "db": [["Uploaded product"]] * 2,
     }.get(source, [["External product"]] * 2)
     assert result["rows"] == expected_rows
+
+    if source in ("csv", "xlsx", "db"):
+        data_loader.delete_session(session_id)
+    database.remove_external_connection(external_id)
+    conversation = client.get(f"/api/conversations/{result['conversation_id']}")
+    assert conversation.status_code == 200, conversation.text
+    stored = conversation.json()["messages"][-1]["response"]
+    assert stored["source"] == expected_source
+    assert stored["source_name"] == expected_name
+
+
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize("name", [
+    pytest.param("postgres://user:ab/cd@host/db", id="slash-in-password"),
+    pytest.param("postgres://user:ab#cd@host/db", id="hash-in-password"),
+    pytest.param("postgres://user:ab?cd@host/db", id="question-mark-in-password"),
+    pytest.param("jdbc:postgresql://user:pw@host/db", id="jdbc-prefix"),
+    pytest.param("Prod postgres://user:pw@host/db", id="label-prefix"),
+    pytest.param("user:pw@host/db", id="scheme-less"),
+    pytest.param("user@host/db", id="username-only"),
+    pytest.param("host=h user=u password=p", id="keyword-dsn"),
+    pytest.param("Prod postgres://host/db?USER=u&PaSsWoRd =p", id="prefixed-query-credentials"),
+])
+def test_ask_uses_safe_source_name_for_pasted_credentials(client, ask_model, monkeypatch, test_engine, path, name):
+    import json
+
+    source = "postgres_ab12cd34"
+    _register_test_connection(monkeypatch, test_engine, source, "postgres", name)
+
+    response = client.post(path, json={"question": "List products", "session_id": source})
+
+    assert response.status_code == 200, response.text
+    result = json.loads(response.text.splitlines()[-1])
+    if path == "/api/ask/stream":
+        assert result["event"] == "done", response.text
+        ask_model.stream.assert_called_once()
+    assert result["source"] == source
+    assert result["source_name"] == "postgres://catalog.test:5432/products"
+
+    conversation = client.get(f"/api/conversations/{result['conversation_id']}")
+    assert conversation.status_code == 200, conversation.text
+    stored = conversation.json()["messages"][-1]["response"]
+    assert stored["source"] == source
+    assert stored["source_name"] == "postgres://catalog.test:5432/products"
 
 
 def test_ask_returns_required_fields(test_engine):
@@ -854,13 +932,13 @@ def test_confirmed_upload_is_the_source_everywhere(client, monkeypatch, test_eng
 @pytest.mark.parametrize("db_type", ["postgres", "mysql"])
 @pytest.mark.parametrize("sends_session_id", [False, True])
 def test_ask_queries_the_external_connection(client, monkeypatch, test_engine, path, db_type, sends_session_id):
-    from app import database, main
+    from app import main
 
     _use_default_source(monkeypatch, test_engine)
     external = _make_test_engine()
     with external.begin() as conn:
         conn.execute(text("UPDATE products SET name = 'External ' || name"))
-    monkeypatch.setitem(database._external_connections, "ext_1", {"engine": external})
+    _register_test_connection(monkeypatch, external, "ext_1", db_type)
     if sends_session_id:
         body = {"session_id": "ext_1"}
     else:

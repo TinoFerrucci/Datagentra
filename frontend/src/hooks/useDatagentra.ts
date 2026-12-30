@@ -56,6 +56,7 @@ export interface AgentResponse {
   plan?: QueryPlan
   queries?: QueryResult[]
   source: string
+  source_name?: string
   llm_provider: string
   llm_model: string
 }
@@ -193,6 +194,7 @@ export type StreamEvent =
       plan?: QueryPlan
       queries?: QueryResult[]
       source: string
+      source_name?: string
       llm_provider: string
       llm_model: string
       conversation_id: string
@@ -377,6 +379,7 @@ export async function consumeAskStream(
           plan: event.plan,
           ...(event.queries && event.queries.length > 0 ? { queries: event.queries } : {}),
           source: event.source,
+          source_name: event.source_name,
           llm_provider: event.llm_provider,
           llm_model: event.llm_model,
         }

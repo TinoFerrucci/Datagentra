@@ -118,6 +118,50 @@ const baseSingleResponse: AgentResponse = {
   llm_model: 'gpt-4o-mini',
 }
 
+it('preserves the source name and identifier from the done event', async () => {
+  const onUpdate = vi.fn()
+  const source = 'postgres_ab12cd34'
+  const sourceName = 'Product catalog'
+
+  await consumeAskStream(
+    ndjsonStream([
+      { event: 'done', ...baseSingleResponse, source, source_name: sourceName, conversation_id: 'conv' },
+    ]),
+    onUpdate,
+  )
+
+  expect(onUpdate).toHaveBeenCalledWith({
+    isStreaming: false,
+    streamingStep: undefined,
+    content: baseSingleResponse.summary,
+    response: expect.objectContaining({ source, source_name: sourceName }),
+  }, 'conv')
+})
+
+it.each([
+  ['8f402270-b108-4d57-b8f5-8ba000f883f1', 'Orders & returns.xlsx', 'Orders &amp; returns.xlsx'],
+  ['postgres_ab12cd34', 'Product catalog', 'Product catalog'],
+  ['8f402270-b108-4d57-b8f5-8ba000f883f1', undefined, 'Uploaded file'],
+  ['postgres_ab12cd34', undefined, 'PostgreSQL'],
+  ['postgres_default', undefined, 'PostgreSQL'],
+  ['mysql_ab12cd34', undefined, 'MySQL'],
+  ['sqlite_default', undefined, 'E-commerce'],
+])('renders the saved or generic source chip for %s with name %s', (source, sourceName, label) => {
+  const response = { ...baseSingleResponse, source, ...(sourceName ? { source_name: sourceName } : {}) }
+  const html = renderChat([
+    {
+      id: 'saved-response',
+      type: 'agent',
+      content: response.summary,
+      response,
+      timestamp: new Date(0),
+    },
+  ])
+
+  expect(html).toContain(`</svg>${label}</span>`)
+  expect(html).not.toContain(source)
+})
+
 it('shows the driver text and the explicit failed SQL without expanding the error', () => {
   const html = renderError({
     content: 'Query failed after 2 retries.',
