@@ -118,7 +118,7 @@ export interface CsvSeparatorOption {
   separator: CsvUploadOptions['separator']
   skip_blank_header: boolean
   columns: string[]
-  /** The values as they would be loaded. */
+  /** The values as they would be loaded; as written in the file if it is large or cannot be loaded. */
   rows: (string | number | boolean)[][]
   mismatched_rows: number
   /** Why the file cannot be loaded this way, if it cannot. */

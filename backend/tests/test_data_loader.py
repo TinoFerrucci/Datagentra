@@ -765,6 +765,104 @@ def test_csv_single_column_loads_without_asking(content, columns, rows):
     assert result["preview_rows"] == rows
 
 
+@pytest.mark.parametrize(("values", "dtype", "expected"), [
+    ("9\n10\n30\n100", "INT", [9, 10, 30, 100]),
+    ('9\n""\n100', "FLOAT", [9.0, "", 100.0]),
+    ("0\n0.5\n-3", "FLOAT", [0.0, 0.5, -3.0]),
+    ("007\n10", "VARCHAR", ["007", "10"]),
+    ("9\nNA", "VARCHAR", ["9", "NA"]),
+])
+def test_csv_single_column_of_numbers_loads_as_numbers_unless_text_would_be_lost(values, dtype, expected):
+    result = load_csv(f"edad\n{values}\n".encode(), "data.csv")
+    assert result["columns_info"]["edad"]["dtype"] == dtype
+    assert result["preview_rows"] == [{"edad": value} for value in expected]
+
+
+@pytest.mark.parametrize(("first", "last"), [("100", "2,75"), ("ok", "peras, manzanas")])
+def test_csv_single_column_loads_a_comma_far_below_the_sample(first, last):
+    result = load_csv(f"precio\n{(first + chr(10)) * 40}{last}\n".encode(), "data.csv")
+    assert get_session(result["session_id"])["df"]["precio"].iloc[-1] == last
+
+
+def test_csv_single_column_of_unquoted_commas_asks():
+    _options(b"total\n1,234\n5,678\n")
+
+
+def test_csv_preview_sends_integers_the_browser_would_round_as_text():
+    options = _options(b"id,x;y\n12345678901234567,1;2\n")
+    comma = next(o for o in options if o["separator"] == "comma")
+    assert comma["rows"] == [["12345678901234567", "1;2"]]
+
+
+def _query(session_id, sql):
+    engine = get_engine_for_session(session_id)
+    try:
+        with engine.connect() as conn:
+            return [tuple(row) for row in conn.execute(text(sql))]
+    finally:
+        engine.dispose()
+
+
+def test_csv_single_column_of_numbers_is_queried_as_numbers():
+    session_id = load_csv(b"edad\n9\n10\n30\n100\n", "data.csv")["session_id"]
+    assert _query(session_id, "SELECT edad FROM data ORDER BY edad") == [(9,), (10,), (30,), (100,)]
+    session_id = load_csv(b'edad\n9\n""\n100\n', "data.csv")["session_id"]
+    assert _query(session_id, "SELECT COUNT(edad), AVG(edad) FROM data") == [(2, 54.5)]
+
+
+@pytest.mark.parametrize("values", [
+    ["12345678901234567"],
+    ["12345678901234567", ""],
+    ["9223372036854775808"],
+    ["-9007199254740993", "1"],
+    ["99999999999999999999999"],
+])
+def test_csv_single_column_keeps_long_identifiers_as_text(values):
+    content = "id\n" + "".join(f'{value or chr(34) * 2}\n' for value in values)
+    result = load_csv(content.encode(), "data.csv")
+    assert result["preview_rows"] == [{"id": value} for value in values]
+    stored = _query(result["session_id"], "SELECT id FROM data")
+    assert stored == [(value or None,) for value in values]
+
+
+@pytest.mark.parametrize("last", ["2,75", "NA"])
+def test_csv_single_column_keeps_the_text_of_amounts_before_a_late_word(last):
+    # More rows than pandas infers in one block.
+    result = load_csv(("precio\n" + "100.00\n" * 300_000 + f"{last}\n").encode(), "data.csv")
+    values = get_session(result["session_id"])["df"]["precio"]
+    assert (values.iloc[0], values.iloc[-1]) == ("100.00", last)
+
+
+@pytest.mark.parametrize("value", ["1-2", "1.2.3", "nan", "inf", "1_000", "+007", " 01", "1,5", "e", " "])
+def test_csv_single_column_keeps_what_is_not_a_plain_number_as_text(value):
+    result = load_csv(f'n\n5\n"{value}"\n'.encode(), "data.csv")
+    assert result["preview_rows"] == [{"n": "5"}, {"n": value}]
+
+
+def test_csv_single_column_of_booleans_stays_boolean():
+    result = load_csv(b"activo\nTrue\nfalse\n", "data.csv")
+    assert result["columns_info"]["activo"]["dtype"] == "BOOLEAN"
+    assert result["preview_rows"] == [{"activo": True}, {"activo": False}]
+
+
+def test_csv_single_column_is_read_once():
+    with patch("app.data_loader.pd.read_csv", wraps=pd.read_csv) as read:
+        load_csv(b"edad\n9\n10\n", "data.csv")
+    assert [call.kwargs.get("nrows") for call in read.call_args_list] == [0, None]  # header, then data
+
+
+def test_csv_question_about_a_large_file_does_not_convert_it():
+    content = b"a,b;c\n" + b"1,2;3\n" * 200_000
+    with patch("app.data_loader._read_csv") as read:
+        options = _options(content)
+    read.assert_not_called()
+    comma = next(o for o in options if o["separator"] == "comma")
+    assert comma["columns"] == ["a", "b;c"]
+    assert comma["rows"] == [["1", "2;3"]] * 5
+    assert comma["problem"] is None
+    assert load_csv(content, "data.csv", separator="comma")["preview_rows"][0] == {"a": 1, "b;c": "2;3"}
+
+
 def test_csv_single_column_preserves_text_after_the_sample():
     result = load_csv(b"Notes\n" + b"x\n" * 32 + b"a,b\n", "data.csv")
     assert get_session(result["session_id"])["df"]["Notes"].iloc[-1] == "a,b"
@@ -850,7 +948,16 @@ def test_csv_question_leaves_out_a_reading_with_an_unclosed_quote():
     assert [o["separator"] for o in _options(b'x;"y,z\n1;2,3\n4\n')] == ["comma", "tab"]
 
 
-@pytest.mark.parametrize("content", [b'a,b\n1,"2\n', b'a;b\n"1;2\n', b'"a,b\n1,2\n'])
+@pytest.mark.parametrize("content", [
+    b'a,b\n1,"2\n',
+    b'a;b\n"1;2\n',
+    b'"a,b\n1,2\n',
+    # Only one separator sees the quote: the others would read a single column.
+    b'nombre,"precio\nAna,1\nLuis,2\n',
+    b'fecha,"producto,total\n1,a,2\n2,b,3\n',
+    b'nombre;"precio\nAna;1\nLuis;2\n',
+    b'nombre\t"precio\nAna\t1\nLuis\t2\n',
+])
 def test_csv_unclosed_quote_is_an_error_and_not_a_question(content):
     before = list_sessions()
     with pytest.raises(ValidationError, match="Could not parse CSV") as error:
@@ -1576,7 +1683,7 @@ def test_rename_to_an_invalid_name_preserves_the_original_data(read_edited_table
     with pytest.raises(ValidationError, match="Choose a non-empty column name"):
         rename_column(session_id, "a", new_name)
 
-    assert read_edited_table(session_id) == [{"a": "1"}]
+    assert read_edited_table(session_id) == [{"a": 1}]
 
 
 @pytest.mark.parametrize("correction", [False, True], ids=["direct", "correction"])
@@ -1591,7 +1698,7 @@ def test_drop_last_column_preserves_the_original_data(read_edited_table, correct
             else:
                 drop_column(session_id, "a")
 
-    assert read_edited_table(session_id) == [{"a": "1"}]
+    assert read_edited_table(session_id) == [{"a": 1}]
 
 
 def test_failed_preview_preserves_the_original_data(read_edited_table):
