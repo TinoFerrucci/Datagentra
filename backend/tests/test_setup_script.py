@@ -127,6 +127,124 @@ def test_restart_shows_existing_upload_limit_and_saves_new_answer(setup_copy):
     assert env_file.read_bytes() == unclosed_escaped.replace(b"'125\\'", b"80")
 
 
+def plain(output):
+    return re.sub(r"\x1b\[[0-9;]*m", "", output)
+
+
+@pytest.mark.parametrize(
+    ("saved_path", "used_path"),
+    [
+        ("/data/mine.db", "/data/mine.db"),
+        ("/old/project/db/datagentra.db", "/old/project/db/datagentra.db"),
+        ("custom.db", "{project}/backend/custom.db"),
+        ("C:/data/mine.db", "C:/data/mine.db"),
+    ],
+)
+def test_restart_warns_when_saved_database_differs_from_prepared_one(setup_copy, saved_path, used_path):
+    env_file = setup_copy / "backend" / ".env"
+    existing = f"SQLITE_DB_PATH={saved_path}\nMAX_UPLOAD_SIZE_MB=50\n".encode()
+    env_file.write_bytes(existing)
+    prepared = setup_copy / "db" / "datagentra.db"
+    summary = f"Database:  {used_path.format(project=setup_copy)}\n"
+
+    output = plain(run_setup(setup_copy, terminal=True))
+
+    assert f"SQLITE_DB_PATH={saved_path}, but setup prepares {prepared}" in output
+    assert f"Database already exists at: {prepared} (not used by the backend)" in output
+    assert "Recreate it (not used by the backend)?" in output
+    assert summary in output
+
+    prepared.unlink()
+    output = plain(run_setup(setup_copy))
+
+    assert f"Database created: {prepared} (not used by the backend)" in output
+    assert summary in output
+    assert env_file.read_bytes().startswith(existing)
+
+
+@pytest.mark.parametrize(
+    ("saved_path", "database_exists"),
+    [
+        (path, exists)
+        for path in (
+            "{project}/db/datagentra.db",
+            "../db/datagentra.db",
+            "'../db/datagentra.db'",
+            "{project}/alias/db/datagentra.db",
+        )
+        for exists in (True, False)
+    ]
+    # A link to the file itself can only be compared once the database exists.
+    + [("{project}/link.db", True)],
+)
+def test_restart_does_not_warn_for_other_spellings_of_prepared_database(setup_copy, saved_path, database_exists):
+    prepared = setup_copy / "db" / "datagentra.db"
+    (setup_copy / "alias").symlink_to(setup_copy)
+    (setup_copy / "link.db").symlink_to(prepared)
+    if not database_exists:
+        prepared.unlink()
+    (setup_copy / "backend" / ".env").write_text(f"SQLITE_DB_PATH={saved_path.format(project=setup_copy)}\n")
+
+    output = plain(run_setup(setup_copy, terminal=True))
+
+    assert "but setup prepares" not in output
+    assert "not used by the backend" not in output
+    assert f"Database:  {prepared}\n" in output
+
+
+def test_restart_reads_and_writes_crlf_config_with_consistent_line_endings(setup_copy):
+    env_file = setup_copy / "backend" / ".env"
+    existing = (
+        f"SQLITE_DB_PATH={setup_copy}/db/datagentra.db\r\n"
+        "LLM_PROVIDER='openai'\r\n"
+        "MAX_UPLOAD_SIZE_MB=60\r\n"
+    ).encode()
+    env_file.write_bytes(existing)
+
+    output = re.sub(r"\x1b\[[0-9;]*m", "", run_setup(setup_copy, "80\n\n\n", terminal=True))
+
+    assert "[60]" in output
+    updated = env_file.read_bytes()
+    assert updated.startswith(existing.replace(b"=60\r\n", b"=80\r\n"))
+    assert b"OPENAI_MODEL=gpt-4o-mini\r\n" in updated
+    assert b"\r\n" in updated
+    assert b"\n" not in updated.replace(b"\r\n", b"")
+
+
+@pytest.mark.parametrize("change_upload_limit", [False, True])
+def test_restart_keeps_symlinked_env_file_in_place(setup_copy, change_upload_limit):
+    shared_env = setup_copy / "shared.env"
+    env_file = setup_copy / "backend" / ".env"
+    if change_upload_limit:
+        existing = (
+            f"SQLITE_DB_PATH={setup_copy}/db/datagentra.db\n"
+            "LLM_PROVIDER='openai'\n"
+            "OPENAI_MODEL='custom-model'\n"
+            "OPENAI_API_KEY=''\n"
+            "OLLAMA_BASE_URL=http://localhost:11434\n"
+            "OLLAMA_MODEL=qwen2.5:7b\n"
+            "MAX_UPLOAD_SIZE_MB=50\n"
+        ).encode()
+    else:
+        existing = (
+            f"SQLITE_DB_PATH={setup_copy}/db/datagentra.db\n"
+            "LLM_PROVIDER='openai'\n"
+            "MAX_UPLOAD_SIZE_MB=50\n"
+        ).encode()
+    shared_env.write_bytes(existing)
+    env_file.symlink_to("../shared.env")
+
+    run_setup(setup_copy, "80\n\n\n" if change_upload_limit else "\n\n\n")
+
+    assert env_file.is_symlink()
+    assert env_file.resolve() == shared_env.resolve()
+    updated = shared_env.read_bytes()
+    if change_upload_limit:
+        assert b"MAX_UPLOAD_SIZE_MB=80\n" in updated
+    else:
+        assert b"OPENAI_MODEL=gpt-4o-mini\n" in updated
+
+
 def test_restart_aborts_without_overwriting_if_env_changes_during_prompts(setup_copy):
     env_file = setup_copy / "backend" / ".env"
     env_file.write_bytes(b"LLM_PROVIDER='openai'\nMAX_UPLOAD_SIZE_MB='50'\n")
