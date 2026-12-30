@@ -48,7 +48,8 @@ section() {
 }
 
 success() { echo -e "${GREEN}✓ $1${NC}"; }
-warn()    { echo -e "${YELLOW}⚠ $1${NC}"; }
+# %s keeps the backslashes of saved paths as written.
+warn()    { printf '%b⚠ %s%b\n' "$YELLOW" "$1" "$NC"; }
 info()    { echo -e "${CYAN}ℹ $1${NC}"; }
 error()   { echo -e "${RED}✗ $1${NC}" >&2; }
 
@@ -125,6 +126,30 @@ read_backend_config() {
             break
         fi
     done
+}
+
+# Expands ${NAME} and ${NAME:-default} as python-dotenv does for the backend.
+# Fails on a name that only the file defines.
+expand_backend_value() {
+    local rest=$1 ref name default ref_re='\$\{([^}:]*)(:-([^}]*))?\}'
+    expanded_value=
+    while [[ $rest =~ $ref_re ]]; do
+        ref=${BASH_REMATCH[0]}
+        name=${BASH_REMATCH[1]}
+        default=${BASH_REMATCH[3]}
+        expanded_value+=${rest%%"$ref"*}
+        rest=${rest#*"$ref"}
+        if [[ $name == PWD ]]; then
+            expanded_value+="${SCRIPT_DIR}/backend"
+        elif printenv "$name" >/dev/null; then
+            expanded_value+=$(printenv "$name")
+        elif [[ $existing_keys != *" $name "* ]]; then
+            expanded_value+=$default
+        else
+            return 1
+        fi
+    done
+    expanded_value+=$rest
 }
 
 save_backend_config() (
@@ -223,18 +248,28 @@ section "Creating SQLite database"
 
 backend_db_path=$SQLITE_DB_PATH
 db_note=
-if [[ -n "$saved_sqlite_db_path" ]]; then
-    saved_db_file=$saved_sqlite_db_path
-    # The backend starts in backend/, so relative paths are resolved from there.
-    if [[ $saved_db_file != /* && $saved_db_file != [a-zA-Z]:* ]]; then
-        saved_db_file="${SCRIPT_DIR}/backend/${saved_db_file}"
-    fi
-    # -ef compares files through symlinks. A database not created yet is matched by folder and name.
-    if [[ ! "$saved_db_file" -ef "$SQLITE_DB_PATH" ]] &&
-        ! [[ "${saved_db_file##*/}" == "${SQLITE_DB_PATH##*/}" && "${saved_db_file%/*}" -ef "${SQLITE_DB_PATH%/*}" ]]; then
-        backend_db_path=$saved_db_file
+if [[ $existing_keys == *" SQLITE_DB_PATH "* ]]; then
+    if ! expand_backend_value "$saved_sqlite_db_path"; then
+        backend_db_path=$saved_sqlite_db_path
+        db_note=" (the backend may not use it)"
+        warn "Setup cannot check SQLITE_DB_PATH=${saved_sqlite_db_path}; make sure it points to ${SQLITE_DB_PATH}"
+    elif [[ -z $expanded_value ]]; then
+        backend_db_path="in memory (lost when the backend stops)"
         db_note=" (not used by the backend)"
-        warn "backend/.env sets SQLITE_DB_PATH=${saved_sqlite_db_path}, but setup prepares ${SQLITE_DB_PATH}"
+        warn "SQLITE_DB_PATH is empty in backend/.env, but setup prepares ${SQLITE_DB_PATH}"
+    else
+        saved_db_file=$expanded_value
+        # The backend starts in backend/, so relative paths are resolved from there.
+        if [[ $saved_db_file != /* && $saved_db_file != [a-zA-Z]:* ]]; then
+            saved_db_file="${SCRIPT_DIR}/backend/${saved_db_file}"
+        fi
+        # -ef compares files through symlinks. A database not created yet is matched by folder and name.
+        if [[ ! "$saved_db_file" -ef "$SQLITE_DB_PATH" ]] &&
+            ! [[ "${saved_db_file##*/}" == "${SQLITE_DB_PATH##*/}" && "${saved_db_file%/*}" -ef "${SQLITE_DB_PATH%/*}" ]]; then
+            backend_db_path=$saved_db_file
+            db_note=" (not used by the backend)"
+            warn "backend/.env sets SQLITE_DB_PATH=${saved_sqlite_db_path}, but setup prepares ${SQLITE_DB_PATH}"
+        fi
     fi
 fi
 
@@ -268,7 +303,7 @@ section "Setup complete"
 
 echo
 echo -e "${BOLD}Configuration saved:${NC}"
-echo -e "  Database:  ${YELLOW}${backend_db_path}${NC}"
+printf '  Database:  %b%s%b\n' "$YELLOW" "$backend_db_path" "$NC"
 echo -e "  Frontend:  ${YELLOW}http://localhost:5173${NC}"
 echo -e "  Backend:   ${YELLOW}http://localhost:8000${NC}"
 echo -e "  LLM:       ${CYAN}configurable from the UI on first launch${NC}"

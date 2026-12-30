@@ -170,6 +170,9 @@ def test_restart_warns_when_saved_database_differs_from_prepared_one(setup_copy,
             "{project}/db/datagentra.db",
             "../db/datagentra.db",
             "'../db/datagentra.db'",
+            '"../db/datagentra.db"',
+            "${{PWD}}/../db/datagentra.db",
+            "${{UNSET_DB_ROOT:-..}}/db/datagentra.db",
             "{project}/alias/db/datagentra.db",
         )
         for exists in (True, False)
@@ -190,6 +193,49 @@ def test_restart_does_not_warn_for_other_spellings_of_prepared_database(setup_co
     assert "but setup prepares" not in output
     assert "not used by the backend" not in output
     assert f"Database:  {prepared}\n" in output
+
+
+@pytest.mark.parametrize("saved_path", [r"C:\data\new.db", r"C:\data\cache.db"])
+def test_restart_shows_backslashes_of_saved_database_path_as_written(setup_copy, saved_path):
+    (setup_copy / "backend" / ".env").write_text(f"SQLITE_DB_PATH={saved_path}\n")
+
+    output = plain(run_setup(setup_copy))
+
+    assert f"SQLITE_DB_PATH={saved_path}, but setup prepares {setup_copy / 'db' / 'datagentra.db'}\n" in output
+    assert f"Database:  {saved_path}\n" in output
+
+
+@pytest.mark.parametrize("saved_path", ["", "''", '""', "${UNSET_DB_PATH}"])
+def test_restart_warns_that_empty_database_path_is_not_saved_to_disk(setup_copy, saved_path):
+    (setup_copy / "backend" / ".env").write_text(f"SQLITE_DB_PATH={saved_path}\n")
+
+    output = plain(run_setup(setup_copy))
+
+    assert "SQLITE_DB_PATH is empty in backend/.env" in output
+    assert "(not used by the backend)" in output
+    assert "Database:  in memory (lost when the backend stops)\n" in output
+
+
+def test_restart_expands_environment_variable_in_saved_database_path(setup_copy, monkeypatch):
+    monkeypatch.setenv("DB_ROOT", str(setup_copy / "db"))
+    # python-dotenv gives the environment precedence over the file.
+    (setup_copy / "backend" / ".env").write_text("DB_ROOT=/elsewhere\nSQLITE_DB_PATH=${DB_ROOT}/datagentra.db\n")
+
+    output = plain(run_setup(setup_copy))
+
+    assert "but setup prepares" not in output
+    assert f"Database:  {setup_copy / 'db' / 'datagentra.db'}\n" in output
+
+
+def test_restart_says_when_it_cannot_expand_saved_database_path(setup_copy):
+    saved_path = "${DB_ROOT_FROM_FILE}/datagentra.db"
+    (setup_copy / "backend" / ".env").write_text(f"DB_ROOT_FROM_FILE=../db\nSQLITE_DB_PATH={saved_path}\n")
+
+    output = plain(run_setup(setup_copy))
+
+    assert f"Setup cannot check SQLITE_DB_PATH={saved_path}" in output
+    assert "but setup prepares" not in output
+    assert f"Database:  {saved_path}\n" in output
 
 
 def test_restart_reads_and_writes_crlf_config_with_consistent_line_endings(setup_copy):
