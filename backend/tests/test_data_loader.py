@@ -345,6 +345,15 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"masa,g; alto,cm; precio\n1,25E+08; 2,0\n2,5e-10; 3,0\n",
         b"area,m2; alto,cm; precio\n1,5 m2 ; 2,0\n2,5 m2 ; 3,0\n",
         b"volumen,m3; alto,cm; precio\n1,5 m3; 2,0\n2,5 m3; 3,0\n",
+        # Nor with digits inside a compound unit.
+        b"caudal,m3/s; nivel,m; nota\n1,5 m3/s; 2,0\n2,5 m3/s; 3,0\n",
+        b"caudal,m3/s; nivel,m; nota\n1,5 m3/s; 2,0;;\n2,5 m3/s; 3,0;;\n",
+        b"difusion,m2/s; nivel,m; nota\n1,5 m2/s; 2,0\n2,5 m2/s; 3,0\n",
+        b"dosis,g/100ml; nivel,m; nota\n1,5 g/100ml; 2,0\n2,5 g/100ml; 3,0\n",
+        # Each form of exponent counts on its own: only the first row can be a decimal comma.
+        b"masa,g; alto,cm; precio\n1,25E+08; 2,0\n2,5,x\n",
+        b"masa,g; alto,cm; precio\n1,25e-10; 2,0\n2,5,x\n",
+        b"masa,g; alto,cm; precio\n1,25e8; 2,0\n2,5,x\n",
         # Empty extra fields do not stop the comma from loading the file.
         b"id;nombre, ciudad, pais\n1;Ana, Madrid, ES\n2;Luis, Bilbao, ES,\n",
         # Numbers that are not 1, 2, 3 do not number the rows.
@@ -2037,6 +2046,7 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         ),
         # A row number followed by a value that starts with digits is not a decimal comma.
         ("id,medida; nota; ref,precio\n1,10x20; ok,5\n2,30x40; no,6\n", None, ["id", "medida; nota; ref", "precio"], 2),
+        ("id,nota; ref; x,precio\n1,12 Calle 3 norte; a,5\n2,14 Calle 3 sur; b,6\n", None, ["id", "nota; ref; x", "precio"], 2),
         ("id,age,name; surname; alias\n1,30,Ana\n2,41,Perez; Juan\n", None, ["id", "age", "name; surname; alias"], 2),
         (
             "id,date,name; surname; alias\n1,2024-01-05,Ana\n2,2024-02-07,Perez; Juan\n",
