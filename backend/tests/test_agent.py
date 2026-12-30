@@ -282,6 +282,7 @@ def test_plan_falls_back_to_defaults_on_garbage_response():
     '```// plan\n{"intent": "ranking", "row_limit": 10}```',
     '```\njson\n{"intent": "ranking", "row_limit": 10}\n```',
     '```\nResult: {"intent": "ranking", "row_limit": 10}\n```',
+    '```json\n{"intent": "ranking", "row_limit": 10}',
 ])
 def test_plan_reads_json_wrapped_on_the_opening_line_or_after_text(response):
     from app.agent import _plan_query

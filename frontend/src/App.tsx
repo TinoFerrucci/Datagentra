@@ -138,6 +138,7 @@ export default function App() {
     setupStatus,
     saveSetup,
     uploadFile,
+    fixUpload,
     confirmUpload,
     switchDataSource,
     connectDatabase,
@@ -505,6 +506,7 @@ export default function App() {
           onConnect={connectDatabase}
           onSwitchSource={switchDataSource}
           onUpload={uploadFile}
+          onFixUpload={fixUpload}
           onConfirm={confirmUpload}
           onRenameColumn={renameColumn}
           onDropColumn={dropColumn}
