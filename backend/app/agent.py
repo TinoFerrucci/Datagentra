@@ -869,13 +869,21 @@ def resolve_source_name(session_id: str | None) -> str:
                 return name
             # Check the whole label before trimming a URL, since its delimiters can be part of a password.
             usual = r"(?:admin(?:istrator)?|root|sa|postgres|mysql|mariadb)"
+            # Hyphenated labels that mix letters and digits: a quarter, a cloud region or an image version
+            tag = (
+                r"(?:20\d\d-(?:Q[1-4]|H[12])|Q[1-4]-20\d\d|(?:3306|5432)-replica|\d{1,2}(?:\.\d+)*-(?:alpine|debian)"
+                r"|[a-z]{2}(?:-gov)?-(?:north|south|east|west|central|northeast|southeast)-\d)(?![^\s),])"
+            )
             # Six or more characters mixing letters and digits, unlike 'EU', '16', '5432/db' or '2024-Q4'
-            secret = r"(?![^\s)]*(?:-|//)|\d+[/?#;])(?=[^\s)]*\d)(?=[^\s)]*[^\W\d_])[^\s)]{6}"
+            secret = rf"(?![^\s)]*//|\d+[/?#;]|{tag})(?=[^\s)]*\d)(?=[^\s)]*[^\W\d_])[^\s)]{{6}}"
             # After an engine account: a word, a port (and database) or a version such as '16-alpine'
-            label = r"(?:[^\W\d_]+|\d{4,5}(?:/[\w./-]*)?|\d{1,2}(?:\.\d+)*(?:-[a-z]+)?)(?![^\s),])"
+            # An engine port before '?ssl=true' or '#replica'; other text after '?' or '#' can be a password
+            port = r"(?:3306|5432)(?:/[\w./-]*)?(?:\?ssl(?:mode)?=[a-z-]+|#replica)"
+            label = rf"(?:{port}|[^\W\d_]+|\d{{4,5}}(?:/[\w./-]*)?|\d{{1,2}}(?:\.\d+)*(?:-[a-z]+)?)(?![^\s),])"
             if re.search(
                 r":\s*[^\s@][^@]*@\S"  # user:password@host
-                r"|:@?[^\s@]+\s*@\s*\S"  # the same with spaces around '@', or a password starting with it
+                # The same with spaces around '@', or a password starting with it; 'Contacto:' and 'Estado:' are labels
+                r"|(?::@|(?<!\bcontacto)(?<!\bestado):)[^\s@]+\s*@\s*\S"
                 r"|[^\s/@]/[^\s@]+@\S"  # user/password@database
                 r"|\S@[^\s/:]+[/:]"  # user@host/database or user@host:port
                 # account:password; 3306 and 5432 are ports
@@ -885,10 +893,15 @@ def resolve_source_name(session_id: str | None) -> str:
                 rf"|\w:{secret}"  # any account:password
                 # key=value, also PGUSER=; a user followed by ':' alone is not a secret
                 r"|(?<![a-z])(?:pg)?(?:user(?:name|[ _]+id)?|uid)\s*="
-                r"""|(?:password|passwd|pwd|contraseña)["']?\s*[=:]"""  # also DB_PASSWORD= or "password":
-                r"|--password\s+\S"
+                # also DB_PASSWORD= or "password":, but not these two descriptions
+                r"""|(?:password|passwd|pwd|(?<!pol[ií]tica de )(?<!cambio de la )contraseña)["']?\s*[=:]"""
+                # '-P3306' or '--host=db' after '--password' is the next option, not the password
+                r"|--password\s+(?!(?:(?-i:-P)\d*|(?-i:-[uh])|--(?:host|port|user)(?:=[^\s)]*)?)(?![^\s),]))\S"
                 # mysql -p, except '-prod' and other environments at the end of a name; -P is the port
-                r"|\b(?:mysql|mariadb).*\s(?-i:-p)(?!(?:re|rod(?:uction|ucci[oó]n)?|ruebas)(?![^\s)]))\S",
+                r"|\b(?:mysql|mariadb).*\s(?-i:-p)(?!(?:re|rod(?:uction|ucci[oó]n)?|ruebas)(?![^\s)]))\S"
+                # With other options or a later argument it is a command, where '-prod' is the password 'rod'
+                r"|\b(?:mysql|mariadb)(?=.*\s(?:(?-i:-(?!p)[A-Za-z])|--[a-z])).*\s(?-i:-p)\S"
+                r"|\b(?:mysql|mariadb).*\s(?-i:-p)[^\s)]+\s+\w",
                 name, re.IGNORECASE,
             ):
                 return default
