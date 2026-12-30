@@ -123,6 +123,8 @@ export interface CsvSeparatorOption {
   mismatched_rows: number
   /** Why the file cannot be loaded this way, if it cannot. */
   problem: string | null
+  /** Whether rows are the converted values; false when they are shown as written in the file. */
+  converted: boolean
 }
 
 export class CsvSeparatorQuestion extends Error {

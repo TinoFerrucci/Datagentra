@@ -650,11 +650,11 @@ def test_csv_question_shows_each_reading_with_the_best_fit_first():
     options = _options(b"id;name, alias;n\n1;Ana, Anita;2\n3\n")
     assert options == [
         {"separator": "semicolon", "skip_blank_header": False, "columns": ["id", "name, alias", "n"],
-         "rows": [[1, "Ana, Anita", 2], [3, "", ""]], "mismatched_rows": 1, "problem": None},
+         "rows": [[1, "Ana, Anita", 2], [3, "", ""]], "mismatched_rows": 1, "problem": None, "converted": True},
         {"separator": "comma", "skip_blank_header": False, "columns": ["id;name", " alias;n"],
-         "rows": [["1;Ana", " Anita;2"], ["3", ""]], "mismatched_rows": 1, "problem": None},
+         "rows": [["1;Ana", " Anita;2"], ["3", ""]], "mismatched_rows": 1, "problem": None, "converted": True},
         {"separator": "tab", "skip_blank_header": False, "columns": ["id;name, alias;n"],
-         "rows": [["1;Ana, Anita;2"], ["3"]], "mismatched_rows": 0, "problem": None},
+         "rows": [["1;Ana, Anita;2"], ["3"]], "mismatched_rows": 0, "problem": None, "converted": True},
     ]
 
 
@@ -839,10 +839,41 @@ def test_csv_single_column_keeps_what_is_not_a_plain_number_as_text(value):
     assert result["preview_rows"] == [{"n": "5"}, {"n": value}]
 
 
+@pytest.mark.parametrize(
+    ("content", "options", "column", "value"),
+    [
+        (b"valor\n1\ninf\n", {}, "valor", "inf"),
+        (b"valor\n1\n-inf\n", {"separator": "comma"}, "valor", "-inf"),
+        (b"a,b\n1,inf\n", {}, "b", "inf"),
+        (b"a,b\n" + b"1,2\n" * 20 + b"3,inf\n", {}, "b", "inf"),
+        (b"n;v\nA;1,50\nB;inf\n", {}, "v", "inf"),
+    ],
+)
+def test_csv_infinite_values_are_loaded_as_text_and_respond_as_json(content, options, column, value):
+    result = load_csv(content, "data.csv", **options)
+    assert result["columns_info"][column]["dtype"] == "VARCHAR"
+    values = get_session(result["session_id"])["df"][column]
+    assert values.iloc[-1] == value
+    assert value in result["columns_info"][column]["top_values"] or len(values) > 100
+    json.dumps(result, allow_nan=False)
+
+
 def test_csv_single_column_of_booleans_stays_boolean():
     result = load_csv(b"activo\nTrue\nfalse\n", "data.csv")
     assert result["columns_info"]["activo"]["dtype"] == "BOOLEAN"
     assert result["preview_rows"] == [{"activo": True}, {"activo": False}]
+
+
+def test_csv_single_column_of_booleans_with_an_empty_cell_loads_as_boolean():
+    result = load_csv(b'activo\nTrue\n""\nFalse\n', "data.csv")
+    assert result["columns_info"]["activo"]["dtype"] == "BOOLEAN"
+    assert result["columns_info"]["activo"]["null_pct"] == 33.3
+    assert result["preview_rows"] == [{"activo": True}, {"activo": ""}, {"activo": False}]
+    session_id = result["session_id"]
+    assert _query(session_id, "SELECT activo, typeof(activo) FROM data") == [
+        (1, "integer"), (None, "null"), (0, "integer"),
+    ]
+    assert _query(session_id, "SELECT activo FROM data WHERE activo = 1") == [(1,)]
 
 
 def test_csv_single_column_is_read_once():
@@ -860,7 +891,47 @@ def test_csv_question_about_a_large_file_does_not_convert_it():
     assert comma["columns"] == ["a", "b;c"]
     assert comma["rows"] == [["1", "2;3"]] * 5
     assert comma["problem"] is None
+    assert comma["converted"] is False
     assert load_csv(content, "data.csv", separator="comma")["preview_rows"][0] == {"a": 1, "b;c": "2;3"}
+
+
+def test_csv_large_question_marks_values_as_written_not_converted():
+    content = b"total\n" + b"1,234\n5,678\n" * 100_000
+    assert len(content) > 1024 * 1024
+    options = {option["separator"]: option for option in _options(content)}
+    for name in ("semicolon", "tab"):
+        assert options[name]["rows"] == [["1,234"], ["5,678"], ["1,234"], ["5,678"], ["1,234"]]
+        assert options[name]["converted"] is False
+    assert load_csv(content, "data.csv", separator="semicolon")["preview_rows"][0] == {"total": 1.234}
+    assert load_csv(content, "data.csv", separator="tab")["preview_rows"][0] == {"total": "1,234"}
+
+    small = b"total\n1,234\n5,678\n"
+    small_options = {option["separator"]: option for option in _options(small)}
+    assert small_options["semicolon"]["rows"] == [[1.234], [5.678]]
+    assert small_options["semicolon"]["converted"] is True
+    assert small_options["tab"]["converted"] is True
+
+
+def test_csv_large_question_reports_problems_the_sample_already_shows():
+    header = ",".join(f"c{i}" for i in range(40)) + ";x"
+    row = ",".join(["1"] * 40) + ";2"
+    content = (header + "\n" + row + "\n").encode()
+    while len(content) <= 1024 * 1024:
+        content += (row + "\n").encode()
+    options = _options(content)
+    assert [option["separator"] for option in options] == ["semicolon", "tab", "comma"]
+    comma = options[-1]
+    assert comma["problem"] == (
+        "CSV has 40 columns but maximum allowed is 30. Please reduce the number of columns before uploading."
+    )
+    assert comma["converted"] is False
+
+    content = b"a,b;c\n1,2,3;4\n5,6\n" + b"5,6;7\n" * 200_000
+    options = _options(content)
+    assert [option["separator"] for option in options] == ["semicolon", "tab", "comma"]
+    comma = options[-1]
+    assert comma["problem"].startswith("CSV row 2 has 3 fields but the header has 2")
+    assert comma["converted"] is False
 
 
 def test_csv_single_column_preserves_text_after_the_sample():
@@ -954,6 +1025,7 @@ def test_csv_question_leaves_out_a_reading_with_an_unclosed_quote():
     b'"a,b\n1,2\n',
     # Only one separator sees the quote: the others would read a single column.
     b'nombre,"precio\nAna,1\nLuis,2\n',
+    b'nombre,"precio\nAna,1;local\nLuis,2;local\n',
     b'fecha,"producto,total\n1,a,2\n2,b,3\n',
     b'nombre;"precio\nAna;1\nLuis;2\n',
     b'nombre\t"precio\nAna\t1\nLuis\t2\n',

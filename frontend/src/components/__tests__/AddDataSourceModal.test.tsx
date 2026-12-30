@@ -103,13 +103,13 @@ afterEach(() => {
 const QUESTION = 'Which table looks right?'
 
 type Cell = string | number | boolean
-type Option = [separator: string, skip: boolean, columns: string[], rows: Cell[][], mismatched: number, problem?: string]
+type Option = [separator: string, skip: boolean, columns: string[], rows: Cell[][], mismatched: number, problem?: string, converted?: boolean]
 
 function ambiguous(...options: Option[]) {
   return Response.json({
     detail: 'Ambiguous CSV separator.',
-    options: options.map(([separator, skip_blank_header, columns, rows, mismatched_rows, problem = null]) => (
-      { separator, skip_blank_header, columns, rows, mismatched_rows, problem }
+    options: options.map(([separator, skip_blank_header, columns, rows, mismatched_rows, problem = null, converted = true]) => (
+      { separator, skip_blank_header, columns, rows, mismatched_rows, problem, converted }
     )),
   }, { status: 422 })
 }
@@ -156,6 +156,7 @@ it.each([
   expect(question).toContain('>0</td>')
   expect(question).toContain('>false</td>')
   expect(question).toContain('2 columns · 2 sample rows do not match')
+  expect(question).not.toContain('as written in the file, not converted')
   expect(vi.getTimerCount()).toBe(0)
 
   await clicks.get(choice)!()
@@ -165,6 +166,27 @@ it.each([
   expect(preview).not.toContain(QUESTION)
   const uploads = fetchUpload.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname === '/api/upload')
   expect(uploads.map((url) => url.search)).toEqual(['', query])
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('warns when the preview shows values as written in the file, not converted', async () => {
+  const file = new File(['total\n' + '1,234\n5,678\n'.repeat(100_000)], 'grande.csv')
+  const fetchUpload = vi.fn(async (url: string) => {
+    if (new URL(url).pathname !== '/api/upload') return Response.json({ sources: [], active: null })
+    return ambiguous(
+      ['semicolon', false, ['total'], [['1,234'], ['5,678']], 0, undefined, false],
+      ['tab', false, ['total'], [['1,234'], ['5,678']], 0, undefined, false],
+    )
+  })
+  vi.stubGlobal('fetch', fetchUpload)
+  vi.useFakeTimers()
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([file])
+  const question = render()
+  expect(question).toContain(QUESTION)
+  expect(question).toContain('Values are shown as written in the file, not converted.')
+  expect(question).not.toContain('Cannot be loaded')
   expect(vi.getTimerCount()).toBe(0)
 })
 

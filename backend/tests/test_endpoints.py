@@ -474,6 +474,40 @@ def test_upload_asks_when_a_reading_has_an_infinite_number(client):
     assert comma["rows"] == [["inf", "1;2"]]
 
 
+@pytest.mark.parametrize(
+    ("content", "params", "value"),
+    [
+        (b"valor\n1\ninf\n", {}, "inf"),
+        (b"valor\n1\n-inf\n", {"separator": "comma"}, "-inf"),
+        (b"a,b\n" + b"1,2\n" * 20 + b"3,inf\n", {}, "inf"),
+    ],
+)
+def test_upload_keeps_infinite_values_as_text_without_a_broken_source(client, content, params, value):
+    from app.data_loader import list_sessions
+
+    before = set(list_sessions())
+    response = client.post("/api/upload", params=params, files={"file": ("data.csv", content, "text/csv")})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["session_id"] in list_sessions()
+    last = body["columns_info"][list(body["columns_info"])[-1]]
+    assert last["dtype"] == "VARCHAR"
+    assert value in last["top_values"]
+    assert set(list_sessions()) - before == {body["session_id"]}
+
+
+def test_upload_unclosed_header_quote_with_split_rows_returns_only_detail(client):
+    from app.data_loader import list_sessions
+
+    before = set(list_sessions())
+    content = b'nombre,"precio\nAna,1;local\nLuis,2;local\n'
+    response = client.post("/api/upload", files={"file": ("quote.csv", content, "text/csv")})
+    assert response.status_code == 422
+    assert set(response.json()) == {"detail"}
+    assert "Could not parse CSV" in response.json()["detail"]
+    assert set(list_sessions()) == before
+
+
 def test_upload_can_skip_a_blank_tab_header_explicitly(client):
     response = client.post(
         "/api/upload?separator=tab&skip_blank_header=true",
