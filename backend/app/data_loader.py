@@ -249,12 +249,47 @@ def _read_sample(text: str, stream: io.StringIO, separator: str, start: int) -> 
     return _Sample(text[offset:end], header, rows, row_offsets, False)
 
 
+def _comma_beats_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
+    """Numbered rows that the comma fills, against a semicolon that fills none: it is part of a column name."""
+    width = len(semicolon.header)
+    return (
+        3 <= width <= len(comma.header)  # two names, or a wider header than the comma one, stay a doubt
+        and all(len(row) != width for row in semicolon.rows)
+        and all(row[0].strip() == str(number) for number, row in enumerate(comma.rows, 1))
+    )
+
+
+def _comma_disputes_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
+    """A wider comma header that splits every row and fills some."""
+    width = len(comma.header)
+    return (
+        width > len(semicolon.header)
+        and all(len(row) > 1 for row in comma.rows)
+        and any(len(row) == width for row in comma.rows)
+    )
+
+
+def _has_one_short_row(comma: _Sample, semicolon: _Sample) -> bool:
+    """A semicolon that fills all rows but one short one, against a comma that barely splits them."""
+    width = len(semicolon.header)
+    uneven = [len(row) for row in semicolon.rows if len(row) != width]
+    split = [len(row) for row in comma.rows if len(row) > 1]
+    return (
+        not semicolon.unclosed
+        and len(semicolon.rows) > 2
+        and len(uneven) == 1
+        and uneven[0] < width
+        and len(split) <= 1
+        and len(comma.header) not in split
+    )
+
+
 def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str | None, bool]:
     """Return the separator only when it is clear, and whether it has data rows that back it.
 
     Clear: it is the only one with two columns or more and every sampled row as wide as the header.
     The comma is common inside names and values, so it also needs that no other separator splits both
-    the header and some row.
+    the header and some row. The helpers above hold the exceptions between comma and semicolon.
     """
     samples: dict[str, _Sample] = {}
     for separator in _CSV_SEPARATORS.values():
@@ -280,13 +315,20 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str |
     ]
     if not clear and all(sample.unclosed for sample in splitting.values()):
         return next(iter(splitting)), False  # the load reports the unclosed quote
+    comma, semicolon = splitting.get(","), splitting.get(";")
+    both = comma is not None and semicolon is not None
+    if not clear and both and "\t" not in splitting and _has_one_short_row(comma, semicolon):
+        return ";", True
     if len(clear) != 1:
         return None, False
     if clear[0] == "," and any(
         len(row) > 1
-        for separator, sample in splitting.items() if separator != ","
+        for separator, sample in splitting.items()
+        if separator != "," and not (separator == ";" and _comma_beats_semicolon(splitting[","], sample))
         for row in sample.rows
     ):
+        return None, False
+    if clear[0] == ";" and both and _comma_disputes_semicolon(comma, semicolon):
         return None, False
     return clear[0], bool(splitting[clear[0]].rows)
 

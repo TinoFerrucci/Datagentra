@@ -197,7 +197,8 @@ flowchart LR
 
 Send the file as the multipart `file` field. Without `separator`, `/api/upload` loads the file (HTTP 200) when:
 
-- a single separator (comma, semicolon or tab) gives two columns or more with every sampled row as wide as the header. The comma also needs that no other separator splits both the header and a row;
+- a single separator (comma, semicolon or tab) gives two columns or more with every sampled row as wide as the header. The comma also needs that no other separator splits both the header and a row, except a semicolon that fills no row, with a header of three columns or more and no wider than the comma one, when the rows are numbered 1, 2, 3… in the first column. The semicolon does not load on its own if the comma gives a wider header, splits every row and fills some;
+- the comma and the semicolon both split the header and the tab does not, the semicolon fills every row but one shorter one (two full rows at least) and the comma splits at most one row without filling it: it loads by semicolon;
 - no separator splits the header and at most one sampled row below it is split. A single column loads as numbers (or booleans) when every value is one; it stays text when a value has a leading zero, a decimal comma, a word like `NA` or a number beyond ±9007199254740991.
 
 If no separator splits the first line but one splits two sampled rows or more, the first line may be a report title. The upload asks for a choice. Delete the lines above the column names and upload again to load the table. For a single column of decimal amounts like `1,50` and `2,75`, quote each value to keep it as text automatically or choose semicolon to load numbers.
