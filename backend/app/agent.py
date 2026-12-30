@@ -868,15 +868,27 @@ def resolve_source_name(session_id: str | None) -> str:
             if name == default:
                 return name
             # Check the whole label before trimming a URL, since its delimiters can be part of a password.
+            usual = r"(?:admin(?:istrator)?|root|sa|postgres|mysql|mariadb)"
+            # Six or more characters mixing letters and digits, unlike 'EU', '16', '5432/db' or '2024-Q4'
+            secret = r"(?![^\s)]*(?:-|//)|\d+[/?#;])(?=[^\s)]*\d)(?=[^\s)]*[^\W\d_])[^\s)]{6}"
+            # After an engine account: a word, a port (and database) or a version such as '16-alpine'
+            label = r"(?:[^\W\d_]+|\d{4,5}(?:/[\w./-]*)?|\d{1,2}(?:\.\d+)*(?:-[a-z]+)?)(?![^\s),])"
             if re.search(
                 r":\s*[^\s@][^@]*@\S"  # user:password@host
+                r"|:@?[^\s@]+\s*@\s*\S"  # the same with spaces around '@', or a password starting with it
                 r"|[^\s/@]/[^\s@]+@\S"  # user/password@database
                 r"|\S@[^\s/:]+[/:]"  # user@host/database or user@host:port
-                # account:password, only for usual accounts since 'Sales:EU' is a name; 3306 and 5432 are ports
-                r"|(?<![\w.-])(?:admin(?:istrator)?|root|sa|postgres|mysql|mariadb):(?!//|(?:3306|5432)\b)\S"
-                # key=value, also PGUSER= or DB_PASSWORD=; a user followed by ':' alone is not a secret
-                r"|(?<![a-z])(?:pg)?(?:(?:user(?:name|[ _]+id)?|uid)\s*=|(?:password|passwd|pwd)\s*[=:])"
-                r"|\b(?:mysql|mariadb).*\s(?-i:-p)\S",  # -P is the port
+                # account:password; 3306 and 5432 are ports
+                r"|(?<![\w.-])(?:(?:admin(?:istrator)?|root):(?!//|(?:3306|5432)\b)\S"
+                rf"|(?:sa|postgres|mysql|mariadb):(?!//|{label})\S"
+                rf"|{usual}:\s+{secret})"
+                rf"|\w:{secret}"  # any account:password
+                # key=value, also PGUSER=; a user followed by ':' alone is not a secret
+                r"|(?<![a-z])(?:pg)?(?:user(?:name|[ _]+id)?|uid)\s*="
+                r"""|(?:password|passwd|pwd|contraseña)["']?\s*[=:]"""  # also DB_PASSWORD= or "password":
+                r"|--password\s+\S"
+                # mysql -p, except '-prod' and other environments at the end of a name; -P is the port
+                r"|\b(?:mysql|mariadb).*\s(?-i:-p)(?!(?:re|rod(?:uction|ucci[oó]n)?|ruebas)(?![^\s)]))\S",
                 name, re.IGNORECASE,
             ):
                 return default
