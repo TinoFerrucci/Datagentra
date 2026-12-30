@@ -592,7 +592,12 @@ export function useDatagentra() {
   }, [])
 
   const fetchSuggestions = useCallback(async () => {
-    const sourceId = activeSourceRef.current?.id
+    if (!activeSourceRef.current) {
+      await fetchDataSources()
+      if (!activeSourceRef.current) {
+        throw new Error('Could not load the active data source.')
+      }
+    }
     const request = ++suggestionsRequest.current
     try {
       const res = await fetch(`${API_URL}/api/suggest`)
@@ -613,14 +618,14 @@ export function useDatagentra() {
         return
       }
       const data = await res.json()
-      if (sourceId && request === suggestionsRequest.current && data.questions?.length > 0) {
+      if (request === suggestionsRequest.current && data.questions?.length > 0) {
         setGeneratedSuggestions(data.questions)
       }
     } catch (err) {
       logger.warn('fetchSuggestions failed', { error: String(err) })
       throw err
     }
-  }, [])
+  }, [fetchDataSources])
 
   const saveSetup = useCallback(async (provider: string, model: string, apiKey?: string) => {
     const res = await fetch(`${API_URL}/api/setup`, {

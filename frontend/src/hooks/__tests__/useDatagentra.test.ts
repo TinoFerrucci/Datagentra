@@ -212,6 +212,33 @@ it('ignores a schema response whose source does not match the new selection', as
   expect(render().suggestions[0]).toContain('Event Bookings')
 })
 
+it('recovers the active source before requesting suggestions when the initial load failed', async () => {
+  reloadFailure = 'network'
+  expect(render().activeSource).toBeNull()
+  effects.forEach((effect) => effect())
+  await flush()
+  expect(render().activeSource).toBeNull()
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/api/suggest'))).toBe(false)
+
+  reloadFailure = null
+  await render().fetchSuggestions()
+
+  expect(render().activeSource).toEqual(DEFAULT_SOURCE)
+  expect(render().suggestions).toEqual(MODEL_QUESTIONS)
+  expect(Object.keys(render().schema)).toEqual([DEFAULT_SOURCE.id])
+})
+
+it.each(['network', 'http'] as const)('fails without requesting suggestions when no source can be recovered (%s)', async (failure) => {
+  reloadFailure = failure
+  expect(render().activeSource).toBeNull()
+  effects.forEach((effect) => effect())
+  await flush()
+  expect(render().activeSource).toBeNull()
+
+  await expect(render().fetchSuggestions()).rejects.toThrow('Could not load the active data source.')
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/api/suggest'))).toBe(false)
+})
+
 it('replaces generated suggestions when a source reload discovers another source', async () => {
   await select('uploaded-db', 'sqlite')
   await render().fetchSuggestions()
