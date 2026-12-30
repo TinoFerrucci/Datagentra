@@ -808,39 +808,53 @@ def _correction_column(df: pd.DataFrame, name: object) -> Any:
 
 
 # How the user can state the order of day and month; YYYY-MM-DD says nothing about it.
+_DATE_TIME_FORMAT = r"(?:[ T,]+[ 0-9TtHhMmSsAaPpZzFf+:.,-]+)?"
 _STATED_FORMAT = re.compile(
-    r"(?:(DD?[-/. ]MM?)|(MM?[-/. ]DD?))[-/. ]YYYY(?:[ T]HH(?::MM(?::SS)?)?)?|YYYY[-/. ]MM?[-/. ]DD?", re.IGNORECASE
+    rf"(?:(DD?[-/. ]MM?)|(MM?[-/. ]DD?))[-/. ]YYYY{_DATE_TIME_FORMAT}"
+    rf"|YYYY[-/. ]MM?[-/. ]DD?{_DATE_TIME_FORMAT}"
+    rf"|M{{3,4}}[-/., ]+D{{1,2}}[-/., ]+YYYY{_DATE_TIME_FORMAT}"
+    rf"|D{{1,2}}[-/., ]+M{{3,4}}[-/., ]+YYYY{_DATE_TIME_FORMAT}",
+    re.IGNORECASE,
 )
 _DAY_MONTH_YEAR = r"(?<!\d)(\d{1,2})[-/., ]+(\d{1,2})[-/., ]+\d{4}(?!\d)"
 
 _MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
 _DAY = r"(?<![\d:])\d{1,2}(?:st|nd|rd|th)?"
 _DATE = re.compile(
-    r"(?<!\d)(?:\d{4}[-/. ]\d{1,2}[-/. ]\d{1,2}|\d{4}[-/. ]" + _MONTH + r"[-/. ]\d{1,2}"
-    r"|(?<!:)\d{1,2}[-/., ]+\d{1,2}[-/., ]+\d{4}|\d{8}"
-    rf"|(?:{_DAY}[-/., ]+(?:of )?)?{_MONTH}[-/., ]+(?:{_DAY}[-/., ]+)?\d{{4}})(?!\d)",
+    r"(?<!\d)(?:"
+    r"\d{4}\s*[-/. ]\s*\d{1,2}\s*[-/. ]\s*\d{1,2}"
+    r"|\d{4}\s*[-/. ]\s*" + _MONTH + r"\s*[-/. ]\s*\d{1,2}"
+    r"|(?<!:)\d{1,2}[-/.,\s]+\d{1,2}[-/.,\s]+\d{4}"
+    r"|\d{8}"
+    rf"|{_DAY}\s*{_MONTH}\s*\d{{4}}"
+    rf"|{_MONTH}[-/.,\s]+\d{{4}}[-/.,\s]+{_DAY}"
+    rf"|(?:{_DAY}[-/.,\s]+(?:of )?)?{_MONTH}[-/.,\s]+(?:{_DAY}[-/.,\s]+)?\d{{4}}"
+    r")(?!\d)",
     re.IGNORECASE,
 )
 # What may surround the date: weekday names and at most one time, with its time zone.
+_MERIDIEM = r"[ap]\.?\s?m\.?"
 _TIME = (
-    r"(?:\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?: ?[ap]\.?m\.?)?|\d{1,2} ?[ap]\.?m\.?"
-    r"|(?<=T)\d{2}(?:\d{2}(?:\d{2}(?:\.\d+)?)?)?)"
+    rf"(?:\d{{1,2}}:\d{{2}}(?::\d{{2}}(?:[.,]\d+)?)?(?: ?{_MERIDIEM})?"
+    rf"|\d{{1,2}} ?{_MERIDIEM}"
+    r"|(?<=T)\d{2}(?:\d{2}(?:\d{2}(?:\.\d+)?)?)?"
+    r"|\d{1,2}h(?:\d{2})?)"
 )
-_ZONE = r"(?: ?(?:Z|UTC|GMT))?(?: ?[+-]\d{2}(?::?\d{2})?)?"
-_FILLER = r"(?:[\s,.()]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*|at |of |T(?=\d))*"
-_ONE_TIME = re.compile(rf"{_FILLER}(?:{_TIME}{_ZONE})?{_FILLER}", re.IGNORECASE)
+_TIME_RE = re.compile(_TIME, re.IGNORECASE)
+_ZONE = r"(?: ?(?:Z|UTC|GMT))?(?: ?[+-]\d{1,2}(?::?\d{2})?)?"
+_FILLER = r"(?:[\s,.();'\"]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*|at |of |on |T(?=\d))*"
+_ONE_TIME = re.compile(rf"{_FILLER}(?:{_TIME})?{_ZONE}?{_FILLER}", re.IGNORECASE)
 _YEAR_FIRST_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
 # The end of an interval, as in '10:00-12:00' or '9 AM -11', looks like a negative time zone.
-# These are the forms that can only be a time zone.
-_NEGATIVE_ZONE = re.compile(
-    r"(?:T\d{2}(?::?\d{2}){0,2}(?:\.\d+)?-\d{2}(?::?\d{2})?"
-    r"|:\d{2}:\d{2}(?:[.,]\d+)?(?:-\d{2}(?::?\d{2})?|(?: ?[ap]\.?m\.?)? -\d{2}:?\d{2})"
-    r"|:\d{2}(?: ?[ap]\.?m\.?)? -(?:0\d|10)\d{2}"
-    r"|(?:Z|UTC|GMT) ?-\d{2}(?::?\d{2})?)(?!\d)",
+# Only offsets up to -10 are time zones here; the other forms are intervals.
+_NEGATIVE_ZONE = re.compile(r"-(0\d|10)(?::?(\d{2}))?(?!\d)", re.IGNORECASE)
+# ctime writes the year after the time: 'Thu Jan 15 10:00:00 UTC 2026'.
+_CTIME = re.compile(
+    rf"({_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+)"
+    rf"(\d{{1,2}}:\d{{2}}(?::\d{{2}})?(?:\s*{_MERIDIEM})?"
+    rf"(?:\s*(?:Z|UTC|GMT|[+-]\d{{2}}:?\d{{2}}))?)\s+(\d{{4}})",
     re.IGNORECASE,
 )
-# ctime writes the year after the time: 'Thu Jan 15 10:00:00 2026'.
-_CTIME = re.compile(rf"({_MONTH} \d{{1,2}}) (\d{{1,2}}:\d{{2}}:\d{{2}}) (\d{{4}})$", re.IGNORECASE)
 
 
 def _stated_day_first(date_format: object) -> tuple[bool | None, bool]:
@@ -855,13 +869,33 @@ def _stated_day_first(date_format: object) -> tuple[bool | None, bool]:
 
 def _has_one_time(text: str) -> bool:
     """Tell if nothing but one time goes with the date."""
-    text = _CTIME.sub(r"\1 \3 \2", text)
+    text = _CTIME.sub(r"\1\3 \2", text)
+    text = re.sub(r"^(\d{8})(\d{2})(\d{2})(\d{2})$", r"\1 \2:\3:\4", text)  # '20260115143000'
     date_match = _DATE.search(text)
     if date_match is None:
         return False
-    after = re.sub(r"^ - (?=\d{1,2}:)", " ", text[date_match.end():])  # '2026-04-03 - 14:30'
+    after = text[date_match.end():]
+    # A dash before the time is a separator, as in '2026-04-03 - 14:30' or '15/01/2026-14:30'.
+    after = re.sub(
+        r"^[ \t]*-+ ?(?=\d{1,2}(?::\d{2}| ?[ap]|h))", " ", after, flags=re.IGNORECASE
+    )
     rest = f"{text[:date_match.start()]} {after}"
-    if re.search(r"- ?\d", rest) and not _NEGATIVE_ZONE.search(rest):
+    for zone in _NEGATIVE_ZONE.finditer(rest):
+        before = rest[:zone.start()]
+        time_match = None
+        for candidate in _TIME_RE.finditer(before):
+            if re.fullmatch(r"\s*(?:(?:Z|UTC|GMT)\s*)?", before[candidate.end():], re.IGNORECASE):
+                time_match = candidate
+        if time_match is None:
+            if not re.fullmatch(_FILLER, before, re.IGNORECASE):
+                return False
+            continue
+        time = time_match.group(0)
+        hour = int(re.match(r"\d{1,2}", time).group(0))
+        needs_minutes = "h" in time.lower() or re.search(_MERIDIEM, time, re.IGNORECASE) is not None
+        if (needs_minutes and zone.group(2) is None) or int(zone.group(1)) >= hour:
+            return False
+    if re.search(r"- ?\d", _NEGATIVE_ZONE.sub("", rest)):
         return False
     return _ONE_TIME.fullmatch(rest) is not None
 
@@ -892,6 +926,8 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     values = pd.Series(series.dropna().unique(), dtype=object)
     if values.empty:
         raise ValidationError(f"Column '{series.name}' has no values to convert to dates.")
+    if date_format not in (None, "") and not format_read:
+        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     # Numbers can be codes or amounts: only text, dates and columns of YYYYMMDD numbers are read.
     compact = pd.api.types.is_numeric_dtype(series.dtype) and all(
         10_000_000 <= value <= 99_999_999 and value == int(value) for value in values
@@ -937,7 +973,14 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
         dates.isna() | shapes.isin(rejected) | ~has_year
     ]
     if len(unread):
-        raise unreadable(f" (for example '{str(unread.iloc[0])[:40]}')")
+        examples = unread
+        if pd.api.types.is_numeric_dtype(series.dtype) and not compact:
+            invalid = unread[
+                ~unread.map(lambda value: 10_000_000 <= value <= 99_999_999 and value == int(value))
+            ]
+            if len(invalid):
+                examples = invalid
+        raise unreadable(f" (for example '{str(examples.iloc[0])[:40]}')")
 
     ambiguous = not (day_first or month_first) and day_month[0].ne(day_month[1])[needs_order].any()
     if ambiguous and not format_read:
