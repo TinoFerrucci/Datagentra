@@ -496,6 +496,19 @@ def test_upload_keeps_infinite_values_as_text_without_a_broken_source(client, co
     assert set(list_sessions()) - before == {body["session_id"]}
 
 
+def test_upload_keeps_infinity_in_a_large_mixed_column_as_text(client):
+    from app.data_loader import list_sessions
+
+    content = b"a,b\n1,inf\n" + b"1,2\n" * 400_000 + b"1,x\n"
+    before = set(list_sessions())
+    response = client.post("/api/upload", files={"file": ("data.csv", content, "text/csv")})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["columns_info"]["b"]["dtype"] == "VARCHAR"
+    assert body["preview_rows"][0] == {"a": 1, "b": "inf"}
+    assert set(list_sessions()) - before == {body["session_id"]}
+
+
 def test_upload_unclosed_header_quote_with_split_rows_returns_only_detail(client):
     from app.data_loader import list_sessions
 

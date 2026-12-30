@@ -522,10 +522,19 @@ def _convert_single_column(df: pd.DataFrame) -> None:
 
 
 def _infinite_columns(df: pd.DataFrame) -> list[str]:
-    return [
-        column for column in df.columns
-        if pd.api.types.is_float_dtype(df[column].dtype) and bool((df[column].abs() == math.inf).any())
-    ]
+    infinite = []
+    for column in df.columns:
+        series = df[column]
+        if pd.api.types.is_float_dtype(series.dtype):
+            has_infinity = bool((series.abs() == math.inf).any())
+        elif series.dtype == object:
+            # A large mixed column can hold an infinity parsed in a numeric block next to text.
+            has_infinity = any(isinstance(value, float) and math.isinf(value) for value in series)
+        else:
+            has_infinity = False
+        if has_infinity:
+            infinite.append(column)
+    return infinite
 
 
 def _read_csv(text: str, stream: io.StringIO, delimiter: str, start: int) -> pd.DataFrame:
