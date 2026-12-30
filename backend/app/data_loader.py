@@ -160,7 +160,12 @@ _BOOLEANS = ("True", "TRUE", "true", "False", "FALSE", "false")
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
 # '1,5', '2,5 kg', '1,5 m2', '1,5 m3/s' or '1,5 g/100ml'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
-_DECIMAL_COMMA_VALUE = r"\s*\d+,\d+(?:[eE][+-]?\d+)?[^\d,]*(?:(?:[23](?=/)|/100)[^\d,]*)*(?:[23]\s*)?"
+# Before a slash, digits only belong to a unit when they follow its letters: 'm3/s' or 'g/100ml', not '12/100' or 'Calle 3/'.
+_DECIMAL_COMMA_VALUE = (
+    r"\s*\d+,\d+(?:[eE][+-]?\d+)?[^\d,]*"
+    r"(?:(?:(?<=[^\W\d_])[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23]))/100(?=\s?[^\W\d_]))[^\d,]*)*"
+    r"(?:[23]\s*)?"
+)
 
 # The standard library stops at 128KB per field; the upload size limit already bounds it.
 csv.field_size_limit(2**31 - 1)
@@ -264,11 +269,11 @@ def _comma_beats_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
 
 
 def _comma_disputes_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
-    """A wider comma header that splits every row and fills some, in a file that the comma can load."""
+    """A wider comma header that splits every row and fills some, with no extra values or open quote in the sampled rows."""
     width = len(comma.header)
     return (
         not comma.unclosed
-        and not any(any(row[len(comma.header):]) for row in comma.rows)  # extra values stop the load
+        and not any(any(row[len(comma.header):]) for row in comma.rows)  # extra values would stop the comma load
         and width > len(semicolon.header)
         and all(len(row) > 1 for row in comma.rows)
         and any(len(row) == width for row in comma.rows)
