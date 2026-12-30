@@ -326,6 +326,16 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"n,x; precio; stock\n1,a; 10; 5\n2,b\n",
         b"planta,puerta; titular; nota\n1,A; Ana; x\n2,B\n",
         b"portal,piso; titular\n1,B; Ana\n2,A\n",
+        # One short row does not load by semicolon while the tab splits the header too.
+        b"id;nombre, apellido\tnota\n1;Ana\tx\n2;Eva\ty\n3\n",
+        # The comma header is wider, splits every row and fills one: the semicolon does not win.
+        b"id;alt, name, qty\n1;2, Bolt, 5\n3;4, Nut\n",
+        b"id, nombre; alias, ciudad\n1, Ana; Anita, Madrid\n2, Roberto; Beto\n",
+        b"id, tag;code, qty\n1, a;b, 5\n2, c;d\n",
+        # Without row numbers the comma does not discard a semicolon that fills no row.
+        b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\nA4,23,33\n",
+        b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\nTotal,,\n",
+        b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\n,,\n",
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
@@ -342,16 +352,12 @@ def test_csv_rejects_competing_separators_instead_of_guessing(content):
         ("producto;precio,EUR\nTornillo,M4;10\nTuerca;20\n", ["producto", "precio,EUR"]),
         ("name,city\tregion\nAna,Paris\tNorth\nBob,NY,EXTRA\tEast\n", ["name,city", "region"]),
         ("name,city,region;area\nLyon,South;France\nParis,North;France\n", ["name,city,region", "area"]),
-        ("id, nombre; alias, ciudad\n1, Ana; Anita, Madrid\n2, Roberto; Beto\n", ["id, nombre", " alias, ciudad"]),
-        ("id, tag;code, qty\n1, a;b, 5\n2, c;d\n", ["id, tag", "code, qty"]),
         ("id, notes\tstatus\n1,note\topen\n2,other\tclosed,extra\n", ["id, notes", "status"]),
         ("nombre, notas, precio;EUR\nAna, x; 10\nLuis, y; 20\n", ["nombre, notas, precio", "EUR"]),
         ("codigo, producto\tvariante, precio\nA, T\tM4\nB, U\tM5, 10, EUR\nC\tM6\n", ["codigo, producto", "variante, precio"]),
         ("codigo, producto, tipo\tprecio\nA\t1\nB, x, y, z\t2\n", ["codigo, producto, tipo", "precio"]),
         ("id\tlast, first\n1\tDoe, J\n2\ta,b,c\n", ["id", "last, first"]),
         ("codigo, producto;variante, precio\nA, T;M4\nB, U;M5, 10, EUR\n", ["codigo, producto", "variante, precio"]),
-        # Only the semicolon leaves every row even; commas are common inside names and values.
-        ("id;alt, name, qty\n1;2, Bolt, 5\n3;4, Nut\n", ["id", "alt, name, qty"]),
     ],
 )
 def test_csv_loads_the_only_separator_with_columns_and_even_rows(content, columns):
@@ -1898,7 +1904,7 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         ),
         (
             "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Eva,30\n",
-            "comma", ["id", "name; surname; alias", "price"], 3,
+            None, ["id", "name; surname; alias", "price"], 3,
         ),
         # The rival is wider than the real header, but explains no row completely.
         (
@@ -1950,20 +1956,20 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         # The semicolon splits the header and some row, even if it completes none.
         (
             "id,name; surname; alias,price\n1,Perez; Juan,20\n2,Gil; Ana,30\n3,Sol; Eva,1\n4,Luis,40\n5,Sol,50\n",
-            "comma", ["id", "name; surname; alias", "price"], 5,
+            None, ["id", "name; surname; alias", "price"], 5,
         ),
         (
             "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Gil; Luis,30\n",
-            "comma", ["id", "name; surname; alias", "price"], 3,
+            None, ["id", "name; surname; alias", "price"], 3,
         ),
-        # A short row leaves no reading even.
+        # One short row does not discard a semicolon that the comma barely disputes.
         (
             "id;nombre, apellido, alias, apodo;precio\n1;Ana;10\n2;P\u00e9rez, Juan;20\n3;Eva\n",
-            "semicolon", ["id", "nombre, apellido, alias, apodo", "precio"], 3,
+            None, ["id", "nombre, apellido, alias, apodo", "precio"], 3,
         ),
         (
             "producto;precio, EUR, IVA\nTornillo;10\nTuerca, M4;20\nClavo\n",
-            "semicolon", ["producto", "precio, EUR, IVA"], 3,
+            None, ["producto", "precio, EUR, IVA"], 3,
         ),
         # Only the tab leaves every row even.
         (
