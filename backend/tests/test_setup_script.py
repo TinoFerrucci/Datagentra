@@ -174,6 +174,8 @@ def test_restart_warns_when_saved_database_differs_from_prepared_one(setup_copy,
             "${{PWD}}/../db/datagentra.db",
             "${{UNSET_DB_ROOT:-..}}/db/datagentra.db",
             "{project}/alias/db/datagentra.db",
+            "{project}/${{UNSET_DB_DIR:-db}}/datagentra.db",
+            "{project}/db/${{UNSET_DOT:-.}}/${{UNSET_DOT:-.}}/datagentra.db",
         )
         for exists in (True, False)
     ]
@@ -231,11 +233,20 @@ def test_restart_says_when_it_cannot_expand_saved_database_path(setup_copy):
     saved_path = "${DB_ROOT_FROM_FILE}/datagentra.db"
     (setup_copy / "backend" / ".env").write_text(f"DB_ROOT_FROM_FILE=../db\nSQLITE_DB_PATH={saved_path}\n")
 
-    output = plain(run_setup(setup_copy))
+    prepared = setup_copy / "db" / "datagentra.db"
+
+    output = plain(run_setup(setup_copy, terminal=True))
 
     assert f"Setup cannot check SQLITE_DB_PATH={saved_path}" in output
     assert "but setup prepares" not in output
+    assert f"Database already exists at: {prepared} (the backend may not use it)" in output
+    assert "Recreate it (the backend may not use it)?" in output
     assert f"Database:  {saved_path}\n" in output
+
+    prepared.unlink()
+    output = plain(run_setup(setup_copy))
+
+    assert f"Database created: {prepared} (the backend may not use it)" in output
 
 
 def test_restart_reads_and_writes_crlf_config_with_consistent_line_endings(setup_copy):
