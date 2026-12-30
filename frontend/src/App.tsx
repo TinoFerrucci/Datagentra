@@ -15,6 +15,7 @@ import {
   Code2,
   Copy,
   Upload,
+  Search,
 } from 'lucide-react'
 import logoUrl from '../statics/logo.png'
 import datagentraUrl from '../statics/datagentra.png'
@@ -28,6 +29,10 @@ import { cn } from './lib/utils'
 import type { Conversation, DataSource } from './hooks/useDatagentra'
 
 type RightPanel = 'schema' | 'sql'
+
+// Lowercase and without accents, so that "vision" finds "Visión".
+const foldText = (text: string) =>
+  text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
 
 import type { ChatMessage } from './hooks/useDatagentra'
 
@@ -121,7 +126,9 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false)
   const [showDBConnect, setShowDBConnect] = useState(false)
   const [replaceSource, setReplaceSource] = useState<DataSource | null>(null)
+  const [search, setSearch] = useState('')
   const editInputRef = useRef<HTMLInputElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
 
   const {
     messages,
@@ -169,6 +176,15 @@ export default function App() {
   const conversationTitle =
     conversations.find((c) => c.id === activeConversationId)?.title ?? 'Conversation'
 
+  const visibleConversations = conversations.filter((c) => foldText(c.title).includes(foldText(search)))
+
+  // A new conversation must show up in the list, so it drops the filter. It does so after
+  // the reply, or a search typed while waiting would hide the new row.
+  const newConversation = async () => {
+    await createConversation()
+    setSearch('')
+  }
+
   // Inline rename helpers
   const startEdit = (conv: Conversation) => {
     setEditingConvId(conv.id)
@@ -198,7 +214,7 @@ export default function App() {
             <span className="font-semibold text-sm tracking-tight truncate">Datagentra</span>
           </div>
           <button
-            onClick={createConversation}
+            onClick={newConversation}
             title="New conversation"
             aria-label="New conversation"
             className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
@@ -215,13 +231,45 @@ export default function App() {
             </p>
           </div>
 
+          <div className="px-3 pb-1.5 flex-shrink-0">
+            <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-md border border-border focus-within:border-accent">
+              <Search className="w-3.5 h-3.5 flex-shrink-0 text-muted-foreground" />
+              <input
+                ref={searchInputRef}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setSearch('')
+                }}
+                placeholder="Search conversations"
+                aria-label="Search conversations"
+                className="flex-1 min-w-0 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
+              />
+              {search && (
+                <button
+                  onClick={() => { setSearch(''); searchInputRef.current?.focus() }}
+                  title="Clear search"
+                  aria-label="Clear search"
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
             {conversations.length === 0 && (
               <p className="text-[11px] text-muted-foreground px-2 py-2 italic">
                 No conversations yet
               </p>
             )}
-            {conversations.map((conv) => (
+            {conversations.length > 0 && visibleConversations.length === 0 && (
+              <p className="text-[11px] text-muted-foreground px-2 py-2 italic">
+                No matching conversations
+              </p>
+            )}
+            {visibleConversations.map((conv) => (
               <div
                 key={conv.id}
                 className={cn(
@@ -396,7 +444,7 @@ export default function App() {
             messages={messages}
             isLoading={isLoading}
             onAsk={ask}
-            onNew={createConversation}
+            onNew={newConversation}
             llmInfo={llmInfo}
             activeSourceName={activeSourceName}
             suggestions={suggestions}
@@ -424,7 +472,7 @@ export default function App() {
               </p>
             </div>
             <button
-              onClick={createConversation}
+              onClick={newConversation}
               className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors active:scale-[0.98]"
             >
               <Plus className="w-4 h-4" />
