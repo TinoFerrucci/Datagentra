@@ -212,6 +212,9 @@ def test_csv_tab_separated():
         ("ciudad;regi\u00f3n\tprecio\nA\t10\n", {"ciudad;regi\u00f3n": "A", "precio": 10}),
         ('name;"price, EUR"\nA;1,50\n', {"name": "A", "price, EUR": 1.5}),
         ('name; "price, EUR"\nA;10\n', {"name": "A", ' "price, EUR"': 10}),
+        # A quote after a space is literal for the CSV reader.
+        (' "apellido, nombre"\tprecio\nAna\t10\n', {' "apellido, nombre"': "Ana", "precio": 10}),
+        (' "apellido,nombre"\nP\u00e9rez,Ana\n', {' "apellido': "P\u00e9rez", 'nombre"': "Ana"}),
         ("\tfirst\tsecond\nA\tB\tC\n", {"Unnamed: 0": "A", "first": "B", "second": "C"}),
     ],
 )
@@ -290,8 +293,32 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         # A wider header is not discarded when it splits every row, or for a winner other than the semicolon.
         b"producto; precio,EUR; stock\nA; 10,50\nB; 20,50\n",
         "nombre, notas, precio;EUR\nAna, liquidación; 10\nLuis, oferta; 20\n".encode(),
-        b"codigo, producto\tvariante, precio\nA, Tornillo\tM4\nB, Tuerca\tM5, 10, EUR\n",
+        b"codigo, producto\tvariante, precio\nA, Tornillo\tM4\nB, Tuerca\tM5, 10, EUR\nC\tM6\n",
         b"codigo, producto;variante, precio\nA, Tornillo;M4\nB, Tuerca;M5, 10, EUR\n",
+        # One row of advantage is not enough unless the first column counts 1, 2, 3 and no number follows it.
+        b"talla,color; precio\n38,rojo; 10\n40,azul\n",
+        b"codigo,producto; precio\n101,Tornillo; 10\n102,Tuerca\n",
+        b"portal,piso; titular\n12,3B; Ana\n14,1A\n",
+        b"medidas,alto,ancho; nota\n10,20,30; ok\n12,30,40\n",
+        b"peso,kg; precio\n1,5 kg; 10 EUR\n2,5 kg\n",
+        # The semicolon splits every row, even if it completes none.
+        b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\n",
+        # Only a semicolon can beat a wider header.
+        b"id,nombre; apellido; alias; apodo,precio\n1,Ana,10\n2,Perez; Juan,20\n3,Eva,30\n",
+        # The width exceptions are for the comma and the semicolon, not for a tab.
+        b"codigo, producto, tipo\tprecio\nA\t1\nB, x, y, z\t2\n",
+        # Row numbers count only for the comma, not for a tab.
+        b"id\tlast, first\n1\tDoe, J\n2\ta,b,c\n",
+        # Row numbers do not count when the semicolon reading has a decimal comma in another row.
+        b"id,nota; total,iva\n1,ok; 2,5\n2,y,z\n",
+        # A semicolon with a short row of its own does not beat a wider header that splits its full rows.
+        "id;nombre, apellido, alias, apodo;precio\n1;Garc\u00eda, Ana;10\n2;P\u00e9rez, Juan;20\n3;Eva\n".encode(),
+        # One comma row without any semicolon does not outweigh two rows that the semicolon splits in part.
+        b"ref; medidas,alto,ancho; precio\nA1; 10,20,30; 5\nA2; 11,21,31\nA3; 12,22,32\nA4,23,33\n",
+        # A row of a single field is also a row that the semicolon does not complete.
+        b"estado;detalle, comentario, total\nabierto; nuevo, Ana, 10\ncerrado; final, Juan\npendiente\n",
+        # The comma completes every row, but the semicolon splits them in part.
+        "id,nombre; apellido; alias; apodo,precio\n1,Garc\u00eda; Ana,10\n2,P\u00e9rez; Juan,20\n".encode(),
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
@@ -1319,9 +1346,48 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
             ["id", "nombre, apellido, alias, apodo", "precio"], 3,
         ),
         ("producto;precio, EUR, IVA\nTornillo, M4, zinc, inox;10\nTuerca;20\n", ["producto", "precio, EUR, IVA"], 2),
-        # The first name is plain, so the comma after it needs only one row of advantage.
+        # Row numbers before text: the comma needs only one row of advantage.
         ("id,notes; comments\n1,ok\n2,late; call back\n", ["id", "notes; comments"], 2),
         ("id,description; details\n1,a; b\n2,c; d\n3,plain\n", ["id", "description; details"], 3),
+        # A semicolon that leaves some row unsplit does not stop a comma two rows ahead.
+        (
+            "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Eva; Evita; E,30\n4,Luis,40\n5,Sol,50\n",
+            ["id", "name; surname; alias", "price"], 5,
+        ),
+        (
+            "id,notes; comments; followup,status\n1,late; call; tomorrow,open\n2,call; back,open\n3,ok,closed\n",
+            ["id", "notes; comments; followup", "status"], 3,
+        ),
+        # Commas or semicolons inside values never stop a tab.
+        (
+            "apellido, nombre, alias\tciudad\tedad\tnota\nPérez, Ana, Anita\tMadrid\t30\tok\nGil, Luis\tBilbao\t41\tok\n"
+            "Sanz, Eva, Evi, E.\tVigo\t25\tok\nRuiz\tJaén\t33\tok\nMora\tLugo\t52\tok\n",
+            ["apellido, nombre, alias", "ciudad", "edad", "nota"], 5,
+        ),
+        (
+            "apellido; nombre; alias\tciudad\tedad\tnota\nPérez; Ana; Anita\tMadrid\t30\tok\nGil; Luis\tBilbao\t41\tok\n"
+            "Sanz; Eva; Evi; E.\tVigo\t25\tok\nRuiz\tJaén\t33\tok\nMora\tLugo\t52\tok\n",
+            ["apellido; nombre; alias", "ciudad", "edad", "nota"], 5,
+        ),
+        (
+            "id, label, notes\tstatus\towner\n1, a, x\topen\tAna\n2, b\topen\tBob\n3, c, z\tclosed\tEve, archived\n",
+            ["id, label, notes", "status", "owner"], 3,
+        ),
+        # A semicolon first in the header that explains every row beats a wider comma header.
+        ("producto;precio, EUR, IVA\nTornillo, M4;10\nTuerca, M5;20\n", ["producto", "precio, EUR, IVA"], 2),
+        (
+            "id;nombre, apellido, alias, apodo;precio\n1;García, Ana;10\n2;Pérez, Juan;20\n",
+            ["id", "nombre, apellido, alias, apodo", "precio"], 2,
+        ),
+        (
+            "id;nombre, apellido, alias, apodo;precio\n1;Ana;10\n2;a, b, c, d;20\n3;Eva;30\n",
+            ["id", "nombre, apellido, alias, apodo", "precio"], 3,
+        ),
+        # A comma first in the header that completes every row beats a wider semicolon header matched by chance.
+        (
+            "id,nombre; apellido; alias; apodo,precio\n1,Ana,10\n2,a; b; c; d,20\n3,Eva,30\n",
+            ["id", "nombre; apellido; alias; apodo", "precio"], 3,
+        ),
     ],
 )
 def test_csv_prefers_the_separator_that_explains_more_rows(content, columns, rows):

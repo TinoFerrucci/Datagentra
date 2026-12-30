@@ -212,6 +212,7 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
     """Compare widths on data records and use header quotes to resolve ties."""
     headers: dict[str, tuple[int, int, set[str]]] = {}
     spaced: dict[str, set[str]] = {}
+    plain_first: set[str] = set()
     for separator in _CSV_SEPARATORS.values():
         try:
             _, header = next(_sample_records(stream, separator, start, header=True), (start, []))
@@ -232,6 +233,9 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
         unquoted = re.sub(rf'(?:^|(?<={sep})) *"(?:[^"]|"")*+"', "", raw)
         hidden = {other for other in _CSV_SEPARATORS.values() if other in raw and other not in unquoted}
         headers[separator] = (len(header), end, hidden)
+        # Its first name holds no comma or semicolon of the other kind.
+        if ("," if separator == ";" else ";") not in header[0]:
+            plain_first.add(separator)
         # A comma or semicolon always followed by a space reads as part of a column name.
         spaced[separator] = {
             other for other in ",;" if other in unquoted and not re.search(f"{other}(?! )", unquoted)
@@ -246,9 +250,12 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
     decimal_comma: set[int] = set()
     numeric_comma: set[int] = set()
     numbered_comma: set[int] = set()
+    incomplete: set[str] = set()  # separators with some row narrower than the header
     for separator, (width, end, _) in headers.items():
         exact[separator], partial[separator], excess[separator] = set(), set(), {}
         for offset, row in _sample_records(stream, separator, end):
+            if len(row) < width:
+                incomplete.add(separator)
             surplus = row[width:]
             if any(surplus):
                 excess[separator][offset] = {
@@ -258,7 +265,8 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
                 exact[separator].add(offset)
                 if separator == "," and re.fullmatch(_EUROPEAN_NUMBER, row[-1].strip()):
                     numeric_comma.add(offset)
-                if separator == "," and row[0].strip().isdecimal():
+                # Rows counted 1, 2, 3 and followed by text: "1,5 kg" would be a decimal number.
+                if separator == "," and row[0].strip() == str(len(exact[separator])) and not re.match(r"\s*\d", row[1]):
                     numbered_comma.add(offset)
             elif len(row) > 1:
                 partial[separator].add(offset)
@@ -302,20 +310,21 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, 
                 ):
                     losers.add(other)
                 elif other in spaced[separator] and separator not in spaced[other] and (
-                    # Short rows fill a narrower header by chance: it cannot beat a wider one. Only a semicolon
-                    # can, if that one has no full row and does not even split some of the semicolon's rows.
-                    (headers[separator][0] >= headers[other][0] or (
-                        separator == ";" and not exact[other]
-                        and exact[separator] - partial[other] - excess[other].keys()
+                    # Short rows fill a narrower header by chance: it cannot beat a wider one, with two exceptions.
+                    # A comma or semicolon that comes before the other in the header and completes every row can
+                    # (the comma only if the semicolon splits no row in part). So can a semicolon if the comma has
+                    # no full row and does not even split some of the semicolon's rows.
+                    (headers[separator][0] >= headers[other][0]
+                    or (separator in plain_first and separator not in incomplete and (
+                        separator == ";" or (separator == "," and not partial[other])
                     ))
+                    or (separator == ";" and not exact[other] and exact[separator] - partial[other] - excess[other].keys()))
                     and partial[other] | excess[other].keys() <= exact[separator]
-                    # A comma is common inside a value: it cannot discard a semicolon that has both full and
-                    # partial rows, and needs two rows of advantage unless its rows start with a row number.
-                    and (separator == ";" or (
-                        not (exact[other] and partial[other])
-                        and (len(exact[separator] - exact[other]) > 1 or (
-                            separator == "," and exact[separator] <= numbered_comma and not decimal_comma
-                        ))
+                    # A comma is common inside a value: it cannot discard a semicolon that splits more rows in part
+                    # than it leaves whole, and needs two rows of advantage unless its rows start with row numbers.
+                    and (separator != "," or len(partial[other]) <= len(exact[separator] - exact[other] - partial[other]))
+                    and (separator == ";" or len(exact[separator] - exact[other]) > 1 or (
+                        exact[separator] <= numbered_comma and not decimal_comma
                     ))
                 ):
                     losers.add(other)
