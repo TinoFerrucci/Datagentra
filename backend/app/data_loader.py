@@ -159,6 +159,9 @@ _BOOLEANS = ("True", "TRUE", "true", "False", "FALSE", "false")
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
+# '1,5', '2,5 kg' or '1,5 m2'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
+_DECIMAL_COMMA_VALUE = r"\s*\d+,\d+(?:[eE][+-]?\d+)?[^\d,]*(?:[23]\s*)?"
+
 # The standard library stops at 128KB per field; the upload size limit already bounds it.
 csv.field_size_limit(2**31 - 1)
 
@@ -255,7 +258,7 @@ def _comma_beats_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
     return (
         3 <= width <= len(comma.header)  # two names, or a wider header than the comma one, stay a doubt
         and all(len(row) != width for row in semicolon.rows)
-        and not any(len(row) > 1 and re.match(r"\s*\d+,\d", row[0]) for row in semicolon.rows)  # decimal commas
+        and not any(re.fullmatch(_DECIMAL_COMMA_VALUE, row[0]) for row in semicolon.rows)
         and all(row[0].strip() == str(number) for number, row in enumerate(comma.rows, 1))
     )
 
@@ -265,6 +268,7 @@ def _comma_disputes_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
     width = len(comma.header)
     return (
         not comma.unclosed
+        and not any(any(row[len(comma.header):]) for row in comma.rows)  # extra values stop the load
         and width > len(semicolon.header)
         and all(len(row) > 1 for row in comma.rows)
         and any(len(row) == width for row in comma.rows)
