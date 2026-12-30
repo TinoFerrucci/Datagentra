@@ -905,12 +905,20 @@ def resolve_source_name(session_id: str | None) -> str:
             # Check the whole label before trimming a URL, since its delimiters can be part of a password.
             usual = r"(?:admin(?:istrator)?|root|sa|postgres|mysql|mariadb)"
             # Hyphenated labels that mix letters and digits: a quarter, a cloud region, an image version or a server
+            region = r"[a-z]{2}(?:-gov)?-(?:north|south|east|west|central|northeast|northwest|southeast)-\d[a-z]?"
+            # Capitalised, unlike an account name
+            described = "|".join(
+                rf"(?<=(?-i:{word}):)(?<![\w.-]{word}:)"
+                for word in ("Cliente", "Cluster", "Regi[oó]n", "Servidor", "Server", "Entorno", "Equipo", "Soporte")
+            )
             tag = (
                 r"(?:(?:FY)?20\d\d-(?:Q[1-4]|H[12])|(?:Q[1-4]|H[12])-20\d\d|(?:3306|5432)-replica"
                 r"|\d{1,2}(?:\.\d+)*(?:-(?:alpine(?:\d+(?:\.\d+)*)?|slim|debian|trixie|bookworm|bullseye|buster"
                 r"|noble|jammy|focal|oracle(?:linux\d)?))+"
-                r"|[a-z]{2}(?:-gov)?-(?:north|south|east|west|central|northeast|northwest|southeast)-\d[a-z]?(?:/[\w./-]*)?"
-                r"|(?:db|srv)(?:-[a-z]+)*-\d{2,3}(?:\.[a-z]+)*)(?=\]?\.?(?![^\s),]))"
+                rf"|{region}"
+                # A path or a server name can be a password, except after a descriptive label
+                rf"|(?:{described})(?:{region}/[\w./-]*|(?:db|srv)(?:-[a-z]+)*-\d{{2,3}}(?:\.[a-z]+)*))"
+                r"(?=\]?\.?(?![^\s),]))"
             )
             # Six or more characters mixing letters and digits, unlike 'EU', '16', '5432/db' or '2024-Q4'
             secret = rf"(?![^\s)]*//|\d+[/?#;]|{tag})(?=[^\s)]*\d)(?=[^\s)]*[^\W\d_])[^\s)]{{6}}"
@@ -932,7 +940,7 @@ def resolve_source_name(session_id: str | None) -> str:
                 # key=value, also PGUSER=; a user followed by ':' alone is not a secret
                 r"|(?<![a-z])(?:pg)?(?:user(?:name|[ _]+id)?|uid)\s*="
                 # also DB_PASSWORD= or "password":, but not these descriptions
-                r"""|(?:password|passwd|pwd|(?<!pol[ií]tica de )(?<!cambio de la )(?<!cambio de )(?<!reglas de )contraseña)["']?\s*[=:]"""
+                r"""|(?:password|passwd|pwd|(?<!\bpol[ií]tica de )(?<!\bcambio de la )(?<!\bcambio de )(?<!\breglas de )contraseña)["']?\s*[=:]"""
                 # '-P3306', '-U admin' or '--database=db' after '--password' is the next option, not the password
                 r"|--password\s+(?!(?:(?-i:-P)\d*|(?-i:-[uhpdDSU])"
                 r"|--(?:host|port|user(?:name)?|database|dbname|protocol|socket|ssl(?:-(?:mode|ca|capath|cert|cipher|key|crl|crlpath|verify-server-cert))?)(?:=[^\s)]*)?)"
