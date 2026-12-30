@@ -850,17 +850,21 @@ _TIME = (
     r"|\d{1,2}h(?:\d{2})?)"
 )
 _TIME_RE = re.compile(_TIME, re.IGNORECASE)
-# Two digits: dateutil reads the sign of 'UTC+2' backwards, and '+1' can mean the next day.
+# A single digit needs its minutes or to touch them, as in '10:00+2': dateutil reads the sign of 'UTC+2'
+# backwards, and in '10:00 +1' it can mean the next day.
 _ZONE_NAME = r"(?: ?(?:Z(?! ?[+-])|UTC|GMT))?"  # 'Z-11' would be read as +11
-_ZONE = _ZONE_NAME + r"(?: ?[+-]\d{2}(?::?\d{2})?)?"
+_ZONE = _ZONE_NAME + r"(?: ?(?:[+-]\d{2}(?::?\d{2})?|\+\d:[0-5]\d|(?<=:\d\d)\+\d))?"
 _FILLER = r"(?:[\s,.();'\"]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*|at |of |on |T(?=\d))*"
 # Without a time, only a whole offset such as ' -05:00': a loose number is not a time zone.
 _ONE_TIME = re.compile(
     rf"{_FILLER}(?:(?:{_TIME}){_ZONE}|{_ZONE_NAME}(?: [+-]\d{{2}}:\d{{2}})?){_FILLER}", re.IGNORECASE
 )
 _YEAR_FIRST_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+# Also '2026 - 03 - 04' and '20260304', with or without the digits of the time.
+_YEAR_FIRST_NUMBERS = r"(?<!\d)\d{4}(?:\s*[-/. ]\s*(\d{1,2})\s*[-/. ]\s*(\d{1,2})|(\d\d)(\d\d)(?:\d{6})?)(?!\d)"
 # The end of an interval, as in '10:00-12:00' or '9 AM -11', looks like a negative time zone.
-_NEGATIVE_ZONE = re.compile(r"-(0\d|1[0-2])(?::?([03]0))?(?!\d)", re.IGNORECASE)
+# Offsets have these minutes; others are not read as a shorter offset followed by something else.
+_NEGATIVE_ZONE = re.compile(r"-(0\d|1[0-2])(?::?(00|30|45))?(?!:?\d)", re.IGNORECASE)
 # ctime writes the year after the time: 'Thu Jan 15 10:00:00 UTC 2026'.
 _CTIME = re.compile(
     rf"({_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+)"
@@ -894,6 +898,8 @@ def _is_time_zone(before: str, time_match: re.Match, zone: re.Match) -> bool:
         return True
     # A 'T' or the seconds make it a timestamp, at any hour of the day.
     if not meridiem and (before[:time_match.start()].endswith(("T", "t")) or re.match(r"\d{1,2}:\d{2}:\d{2}", time)):
+        return True
+    if compact and not attached and int(zone[1]) < 12:  # as in '04:00 -0500'; '-1200' is hardly an offset
         return True
     hour = int(re.match(r"\d{1,2}", time)[0])
     if int(zone[1]) >= hour:
@@ -978,8 +984,16 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     year_first = text.str.contains(_YEAR_FIRST_DATE)
     day_month = text.mask(year_first).str.extract(_DAY_MONTH_YEAR).astype(float)
     needs_order = day_month[0].notna()
-    # An unknown format only matters if there is an order to choose, or if it puts the day first after the year.
-    if not format_read and (needs_order.any() or re.search(r"(?:YYYY|%Y)[^a-z%]*%?d", str(date_format), re.IGNORECASE)):
+    # An unknown format only matters if there is an order to choose. After the year, it must not put the day first,
+    # and with numbers such as 2026-03-04 it has to say that the month comes first. Not with 2026-03-03.
+    numbers = text.str.extract(_YEAR_FIRST_NUMBERS).astype(float)
+    month, day = numbers[0].fillna(numbers[2]), numbers[1].fillna(numbers[3])
+    after_year = r"(?:YYYY|AAAA|uuuu|%Y|A[ñÑ]o|Year|\by)[^a-z%]*%?"
+    if not format_read and (
+        needs_order.any()
+        or re.search(after_year + "d", str(date_format), re.IGNORECASE)
+        or (month.notna() & month.ne(day)).any() and not re.search(f"ISO|{after_year}m", str(date_format), re.IGNORECASE)
+    ):
         raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     day_first = stated is True or bool(day_month[0].gt(12).any())
     month_first = stated is False or bool(day_month[1].gt(12).any())
