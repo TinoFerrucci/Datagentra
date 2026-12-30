@@ -12,6 +12,7 @@ FIRST = "SELECT name FROM products WHERE id = 1"
 NEXT = '{"done": false, "title": "Price", "objective": "Price of Widget A"}'
 SECOND = "SELECT price FROM products WHERE name = 'Widget A'"
 STOP = '{"done": true}'
+MULTI_PLAN = '{"intent": "listing", "needs_multiple_queries": true, "needs_chart": false}'
 BAD = "SELECT missing FROM products"
 BAD_FIX = "SELECT still_missing FROM products"
 FAILING = (BAD, BAD_FIX, "SELECT last_missing FROM products")  # A query and its two repairs.
@@ -122,6 +123,33 @@ def test_wrapped_decision(ask, decision, stream):
         assert [e["query_index"] for e in response if e["event"] == "data"] == [0, 1]
     result = final_result(response, stream)
     assert [q["sql"] for q in result["queries"]] == [FIRST, SECOND]
+
+
+@pytest.mark.parametrize("decision, queries", [
+    # Only the object with "done" is a decision.
+    (f'{NEXT}\n```Result: {{"rows": 1}}```', 2),
+    (f'{NEXT}\n```Wrong: {STOP}```', 2),
+    (f'{NEXT}\n```Result: {STOP}```', 1),
+    (f'{NEXT.replace("false", "0")}\n```Result: {NEXT}```', 1),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_decision_among_several_objects(ask, decision, queries, stream):
+    answers = (SECOND, STOP) if queries == 2 else ()
+    result = final_result(ask(PLAN, FIRST, decision, *answers, "Answer", stream=stream), stream)
+    assert [q["sql"] for q in result.get("queries", [result])] == [FIRST, SECOND][:queries]
+
+
+@pytest.mark.parametrize("plan, multiple", [
+    # Only the object with "intent" is a plan.
+    (f'{MULTI_PLAN}\n```Result: {{"rows": 1}}```', True),
+    (f'{MULTI_PLAN}\n```Result: {{"intent": "metric", "needs_chart": false}}```', False),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_plan_among_several_objects(ask, plan, multiple, stream):
+    # A response with two different plans falls back to the default one, which also asks for a chart.
+    answers = (NEXT, SECOND, STOP, "Answer") if multiple else ("Answer", "Chart")
+    result = final_result(ask(plan, FIRST, *answers, stream=stream), stream)
+    assert ("queries" in result) is multiple
 
 
 @pytest.mark.parametrize("plan, decision", [
