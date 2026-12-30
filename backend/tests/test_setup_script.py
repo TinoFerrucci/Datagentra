@@ -12,7 +12,10 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="setup.sh uses Unix shel
 
 
 @pytest.fixture
-def setup_copy(tmp_path):
+def setup_copy(tmp_path, monkeypatch):
+    # The tests expect these to be unset, so an exported value must not reach setup.sh.
+    for name in ("UNSET_DB_ROOT", "UNSET_DB_DIR", "UNSET_DOT", "UNSET_DB_PATH", "DB_ROOT_FROM_FILE"):
+        monkeypatch.delenv(name, raising=False)
     script = Path(__file__).resolve().parents[2] / "setup.sh"
     shutil.copyfile(script, tmp_path / script.name)
     (tmp_path / "backend").mkdir()
