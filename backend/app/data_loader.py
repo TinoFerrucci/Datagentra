@@ -812,7 +812,7 @@ def _correction_column(df: pd.DataFrame, name: object) -> Any:
 
 
 # How the user can state the order of day and month; YYYY-MM-DD says nothing about it.
-_DATE_TIME_FORMAT = r"(?:[ T,]+[ 0-9TtHhMmSsAaPpZzFf+:.,-]+)?"
+_DATE_TIME_FORMAT = r"(?:[ T,]+(?:AM/PM|[ 0-9TtHhMmSsAaPpZzFf+:.,'-])+)?"
 _STATED_FORMAT = re.compile(
     rf"(?:(DD?[-/. ]MM?)|(MM?[-/. ]DD?))[-/. ]YYYY{_DATE_TIME_FORMAT}"
     rf"|YYYY[-/. ]MM?[-/. ]DD?{_DATE_TIME_FORMAT}"
@@ -845,13 +845,17 @@ _TIME = (
     r"|\d{1,2}h(?:\d{2})?)"
 )
 _TIME_RE = re.compile(_TIME, re.IGNORECASE)
-_ZONE = r"(?: ?(?:Z|UTC|GMT))?(?: ?[+-]\d{1,2}(?::?\d{2})?)?"
+# Two digits: dateutil reads the sign of 'UTC+2' backwards, and '+1' can mean the next day.
+_ZONE_NAME = r"(?: ?(?:Z(?! ?[+-])|UTC|GMT))?"  # 'Z-11' would be read as +11
+_ZONE = _ZONE_NAME + r"(?: ?[+-]\d{2}(?::?\d{2})?)?"
 _FILLER = r"(?:[\s,.();'\"]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*|at |of |on |T(?=\d))*"
-_ONE_TIME = re.compile(rf"{_FILLER}(?:{_TIME})?{_ZONE}?{_FILLER}", re.IGNORECASE)
+# Without a time, only a whole offset such as ' -05:00': a loose number is not a time zone.
+_ONE_TIME = re.compile(
+    rf"{_FILLER}(?:(?:{_TIME}){_ZONE}|{_ZONE_NAME}(?: [+-]\d{{2}}:\d{{2}})?){_FILLER}", re.IGNORECASE
+)
 _YEAR_FIRST_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
 # The end of an interval, as in '10:00-12:00' or '9 AM -11', looks like a negative time zone.
-# Only offsets up to -10 are time zones here; the other forms are intervals.
-_NEGATIVE_ZONE = re.compile(r"-(0\d|10)(?::?(\d{2}))?(?!\d)", re.IGNORECASE)
+_NEGATIVE_ZONE = re.compile(r"-(0\d|1[0-2])(?::?([03]0))?(?!\d)", re.IGNORECASE)
 # ctime writes the year after the time: 'Thu Jan 15 10:00:00 UTC 2026'.
 _CTIME = re.compile(
     rf"({_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+)"
@@ -869,6 +873,32 @@ def _stated_day_first(date_format: object) -> tuple[bool | None, bool]:
     if match is None:
         return None, False
     return (True if match[1] else False if match[2] else None), True
+
+
+def _is_time_zone(before: str, time_match: re.Match, zone: re.Match) -> bool:
+    """Tell if the negative number after a time is its offset, not the end of an interval."""
+    time = time_match[0]
+    meridiem = re.search(_MERIDIEM, time, re.IGNORECASE)
+    if (meridiem or "h" in time.lower()) and zone[2] is None:
+        return False
+    if re.search("UTC|GMT", before[time_match.end():], re.IGNORECASE):
+        return True
+    attached = time_match.end() == len(before)
+    compact = len(zone[0]) == 5  # '-0500', which is not how an interval ends
+    if meridiem and compact and (":" in time or not attached):
+        return True
+    # A 'T' or the seconds make it a timestamp, at any hour of the day.
+    if not meridiem and (before[:time_match.start()].endswith(("T", "t")) or re.match(r"\d{1,2}:\d{2}:\d{2}", time)):
+        return True
+    hour = int(re.match(r"\d{1,2}", time)[0])
+    if int(zone[1]) >= hour:
+        return False
+    if not attached:  # as in '10:00 -05:00'
+        return True
+    if meridiem or ":" not in time:
+        return False
+    # As in '22:00-06:00', it is usually an interval: only a morning 'HH:00' offset is not.
+    return compact or (re.fullmatch(r"\d{2}:\d{2}", time) is not None and hour < 12 and zone[2] == "00")
 
 
 def _has_one_time(text: str) -> bool:
@@ -894,10 +924,7 @@ def _has_one_time(text: str) -> bool:
             if not re.fullmatch(_FILLER, before, re.IGNORECASE):
                 return False
             continue
-        time = time_match.group(0)
-        hour = int(re.match(r"\d{1,2}", time).group(0))
-        needs_minutes = "h" in time.lower() or re.search(_MERIDIEM, time, re.IGNORECASE) is not None
-        if (needs_minutes and zone.group(2) is None) or int(zone.group(1)) >= hour:
+        if not _is_time_zone(before, time_match, zone):
             return False
     if re.search(r"- ?\d", _NEGATIVE_ZONE.sub("", rest)):
         return False
@@ -913,6 +940,8 @@ def _is_complete_date(text: str) -> bool:
 
 
 def _read_dates(text: pd.Series, *, day_first: bool) -> pd.Series:
+    # dateutil reads 'UTC+02:00' as two hours behind UTC: leave only the offset.
+    text = text.str.replace(r"(?:UTC|GMT) ?(?=[+-]\d)", "", case=False, regex=True)
     # One format for all the values is much faster; "mixed" reads them one by one.
     guessed = guess_datetime_format(text.iloc[0], dayfirst=day_first)
     if guessed:
@@ -930,8 +959,6 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     values = pd.Series(series.dropna().unique(), dtype=object)
     if values.empty:
         raise ValidationError(f"Column '{series.name}' has no values to convert to dates.")
-    if date_format not in (None, "") and not format_read:
-        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     # Numbers can be codes or amounts: only text, dates and columns of YYYYMMDD numbers are read.
     compact = pd.api.types.is_numeric_dtype(series.dtype) and all(
         10_000_000 <= value <= 99_999_999 and value == int(value) for value in values
@@ -946,6 +973,9 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     year_first = text.str.contains(_YEAR_FIRST_DATE)
     day_month = text.mask(year_first).str.extract(_DAY_MONTH_YEAR).astype(float)
     needs_order = day_month[0].notna()
+    # An unknown format only matters if there is an order to choose, or if it puts the day first after the year.
+    if not format_read and (needs_order.any() or re.search(r"(?:YYYY|%Y)[^a-z%]*%?d", str(date_format), re.IGNORECASE)):
+        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     day_first = stated is True or bool(day_month[0].gt(12).any())
     month_first = stated is False or bool(day_month[1].gt(12).any())
 
@@ -973,8 +1003,11 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
         if not (_is_complete_date(example) and _has_one_time(example))
     ]
     has_year = pd.Series([str(day.year) in value for day, value in zip(dates, text, strict=True)])
+    # The digits of a negative number outside the date tell a time zone from an interval: check each cell.
+    dashed = text.str.replace(_DATE, " ", n=1, regex=True).str.contains(r"-\d")
+    intervals = text.index.isin(text[dashed][~text[dashed].map(_has_one_time).astype(bool)].index)
     unread = values[
-        dates.isna() | shapes.isin(rejected) | ~has_year
+        dates.isna() | shapes.isin(rejected) | intervals | ~has_year
     ]
     if len(unread):
         examples = unread
@@ -987,8 +1020,6 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
         raise unreadable(f" (for example '{str(examples.iloc[0])[:40]}')")
 
     ambiguous = not (day_first or month_first) and day_month[0].ne(day_month[1])[needs_order].any()
-    if ambiguous and not format_read:
-        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     if day_first and month_first:
         problem = "mixes day/month and month/day dates" if stated is None else f"has dates that are not {date_format}"
         raise ValidationError(f"Column '{series.name}' {problem}.")
