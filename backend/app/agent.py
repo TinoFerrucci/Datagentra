@@ -90,20 +90,36 @@ def _format_history(history: list[dict]) -> str:
     return "\n".join(lines)
 
 
-# What may precede the object in a fenced block; anything else is taken for code.
+# A fenced block that opens straight into the object: after nothing, a JSON tag, or a tag or attributes
+# on a line of their own.
+_JSON_BARE_BLOCK_START = re.compile(
+    r"(?:[ \t]*+(?:[\w+.-]*+|application/json|(?:json[c5]?+[ \t]++)?+(?:[\w-]++=\"[^\"\n]*+\"|\{[.#][^{}\n]*+\}))"
+    r"[ \t\r]*+\n\s*+"
+    r"|\s*+(?:json[c5]?+|application/json|\[json\]|\(json\))?+\s*+)(?=\{)",
+    re.IGNORECASE,
+)
+# What else may precede the object in a fenced block; anything else is taken for code.
+# Quantifiers are possessive where giving characters back cannot help, so long blank lines stay fast.
 _JSON_BLOCK_START = re.compile(
-    # The object on a later line: after the opening line, only blank, comment or "json" lines.
-    r"(?:[^{\n]*\n(?:[ \t]*(?:(?://|#)[^\n]*|json[ \t]*\r?|\r)?\n)*[ \t]*"
-    # The object on the opening line: after nothing, a label, or one word and a colon ("Result:").
-    # That word and colon may also come after an opening line that is empty or says "json".
-    r"|(?:(?:[ \t]*(?:json[ \t]*)?\r?\n)*[ \t]*\w+(?:[ \t]*\([^(){}\n]*\))?:\s*|[ \t]*[\w+.-]*[ \t]*))"
+    # The object on a later line: the opening line may end in a comment or have {.class} or {#id} attributes;
+    # after it, only blank, comment or "json" lines.
+    r"(?:(?:[ \t]*+(?:json[c5]?+[ \t]*+)?+(?://|#)[^\n]*+|(?:[^{\n]|\{[.#][^{}\n]*+\})*+)\n"
+    r"(?:[ \t]*+(?:(?://|#)[^\n]*+|json[ \t]*+\r?+|\r)?+\n)*+[^\S\n]*+"
+    # The object after a list number ("1)") or words and a colon ("Result:", "For column b:") without a
+    # negation ("Do not apply this:") or a leading article ("An explanation:"), on the opening line or after
+    # one that is empty or says "json".
+    r"|(?:(?:[ \t]*+(?:json[ \t]*+)?+\r?\n)*+[ \t]*+(?:\d++\)[ \t]*+|(?:\d++\)[ \t]*+)?+(?:\*\*)?+(?!an?[ \t])"
+    r"(?:(?!(?:not|never|no)\b|\w*?n['’]t\b)[\w'’-]++[ \t,;]*+)++"
+    r"(?:\([^(){}\n]*+\))?+(?:\*\*)?+:(?:\*\*)?+\s*+)"
+    # The object after a tag such as "json", "[JSON]" or "application/json".
+    r"|(?:(?:[ \t]*+\r?\n)++[ \t]*+json|[ \t]*+(?:\[\w*+\]|\(\w*+\)|[\w+./-]*+))[^\S\n]*+))"
     r"(?=\{)",
     re.IGNORECASE,
 )
 
 
-def _extract_json_object(raw: str) -> dict | None:
-    """Best-effort JSON object extractor for LLM responses."""
+def _extract_json_object(raw: str, key: str) -> dict | None:
+    """Best-effort JSON object extractor for LLM responses; `key` is the field that marks an answer."""
     if not isinstance(raw, str) or not raw:
         return None
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE)
@@ -119,17 +135,30 @@ def _extract_json_object(raw: str) -> dict | None:
             return None
         return value if isinstance(value, dict) else None
 
-    # A fenced block with JSON keeps priority; a block that does not open with JSON or an
-    # introduction to it is rejected whole and never searched inside, even without its closing fence.
+    # A block that opens straight into JSON wins; then the JSON outside the blocks is weighed against a
+    # block that introduces its object, which may be an example. A block that does not open with JSON
+    # or an introduction to it is rejected whole and never searched inside, even without its closing fence.
     parts = cleaned.split("```")
-    for block in parts[1::2]:
-        if start := _JSON_BLOCK_START.match(block):
-            if (value := parse(block[start.end():])) is not None:
-                return value
 
+    def from_blocks(pattern: re.Pattern) -> dict | None:
+        for block in parts[1::2]:
+            if start := pattern.match(block):
+                if (value := parse(block[start.end():])) is not None:
+                    return value
+        return None
+
+    if (value := from_blocks(_JSON_BARE_BLOCK_START)) is not None:
+        return value
     # Do not assemble an action from fragments on opposite sides of a block.
     candidates = [part for part in parts[::2] if "{" in part]
-    return parse(candidates[0]) if len(candidates) == 1 else None
+    loose = parse(candidates[0]) if len(candidates) == 1 else None
+    block = from_blocks(_JSON_BLOCK_START)
+    if loose is None or block is None:
+        return block if loose is None else loose
+    # With two different answers either could be the example, so neither is run.
+    if key in loose and key in block:
+        return loose if loose == block else None
+    return loose if key in loose else block
 
 
 def _normalize_plan(raw_plan: dict | None, question: str) -> dict:
@@ -261,7 +290,7 @@ Return ONLY the JSON object."""
     logger.info("Planning query | question=%s", question[:120])
     t0 = time.perf_counter()
     raw = llm.invoke(prompt)
-    plan = _normalize_plan(_extract_json_object(raw), question)
+    plan = _normalize_plan(_extract_json_object(raw, "intent"), question)
     logger.info(
         "Plan ready in %.2fs | intent=%s | limit=%s | chart=%s (hint=%s) | extensive=%s",
         time.perf_counter() - t0,
@@ -652,7 +681,7 @@ Return only one of these JSON objects:
 - If neither is possible:
 {{"done": true}}"""
     raw = llm.invoke(prompt)
-    decision = _extract_json_object(raw) if isinstance(raw, str) else None
+    decision = _extract_json_object(raw, "done") if isinstance(raw, str) else None
     if not isinstance(decision, dict) or decision.get("done") is not False:
         return None
     title, objective = decision.get("title"), decision.get("objective")

@@ -864,7 +864,7 @@ JSON:"""
     raw = get_llm().invoke(llm_prompt)
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError
-    action = _extract_json_object(raw)
+    action = _extract_json_object(raw, "action")
     if action is None:
         raise ValidationError("Could not interpret the instruction. Please rephrase and try again.")
 
