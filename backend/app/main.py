@@ -644,6 +644,9 @@ async def rename_conversation(conv_id: str, req: ConversationRename):
 
 # ------ Upload endpoints ------
 
+_UPLOAD_CORRECTION_TIMEOUT = 120
+
+
 @app.post("/api/upload")
 async def upload_file(file: UploadFile, separator: dl.CsvSeparator | None = None, skip_blank_header: bool = False):
     """Upload a CSV, Excel or SQLite file. Choose a separator to bypass CSV detection."""
@@ -675,12 +678,20 @@ async def upload_file(file: UploadFile, separator: dl.CsvSeparator | None = None
 
 @app.post("/api/upload/fix")
 async def fix_upload(req: FixRequest):
-    """Apply a natural-language correction to an uploaded CSV."""
+    """Apply a natural-language correction to an uploaded CSV or Excel table."""
     try:
-        result = dl.apply_correction(req.session_id, req.prompt)
-        return result
+        deadline = time.monotonic() + _UPLOAD_CORRECTION_TIMEOUT
+        async with asyncio.timeout(_UPLOAD_CORRECTION_TIMEOUT):
+            return await asyncio.to_thread(dl.apply_correction, req.session_id, req.prompt, deadline=deadline)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="The correction timed out. Please try again.") from exc
     except dl.ValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        if detail := _friendly_llm_error(exc):
+            raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
+        logger.exception("Upload correction failed")
+        raise HTTPException(status_code=500, detail="Could not apply the correction. Please try again.") from exc
 
 
 @app.post("/api/upload/rename-column")

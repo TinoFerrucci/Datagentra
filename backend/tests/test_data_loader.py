@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 import threading
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import time as clock_time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from openpyxl import Workbook
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 
@@ -631,6 +634,234 @@ def test_correction_drop_column():
     assert "unnamed_0" not in result2["columns_info"]
 
 
+@pytest.mark.parametrize("wrap", [
+    '{}',
+    'Here is the correction {}. This matches your request.',
+    '<THINK>{{"action":"drop"}}</THINK> Correction:\n```JSON\n{}\n```\nDone.',
+    'Correction\n```json {} ```\nDone.',
+    'Correction\n```\n{}\n```',
+    'Correction\n```jsonc\n{}\n```',
+    'Correction\n``` text\n{}\n```',
+])
+def test_correction_extracts_wrapped_model_response(wrap):
+    session_id = _make_rename_session()
+    action = '{"action":"rename","old_name":"COL1","new_name":"total"}'
+    with patch("app.llm_provider._llm_instance", _mock_llm(wrap.format(action))):
+        result = apply_correction(session_id, "rename col1 to total")
+    assert list(result["columns_info"]) == ["total", "col2"]
+    assert result["preview_rows"] == [{"total": 1, "col2": "a"}, {"total": 2, "col2": "b"}]
+
+
+@pytest.mark.parametrize(("action", "expected_dtype", "expected_values"), [
+    ({"action": "convert_date", "column": "date"}, "DATE", ["2026-01-02", "", "2026-03-04"]),
+    ({"action": "fillna", "column": "amount", "value": 0}, "FLOAT", [1.5, 0, 2.5]),
+    ({"action": "fillna", "column": "amount", "value": "0"}, "FLOAT", [1.5, 0, 2.5]),
+    ({"action": "fillna", "column": "label", "value": "Unknown"}, "VARCHAR", ["a", "Unknown", "b"]),
+])
+def test_correction_updates_preview_without_mutating_original(action, expected_dtype, expected_values):
+    session_id = load_csv(
+        b"date,amount,label\n2026-01-02,1.5,a\n,,\nMarch 4 2026,2.5,b\n", "data.csv"
+    )["session_id"]
+    session = get_session(session_id)
+    original = session["df"]
+    snapshot = original.copy()
+    with patch("app.llm_provider._llm_instance", _mock_llm(json.dumps(action))):
+        result = apply_correction(session_id, "Update the column")
+    column = action["column"]
+    assert result["columns_info"][column]["dtype"] == expected_dtype
+    assert result["columns_info"][column]["null_pct"] == (33.3 if expected_dtype == "DATE" else 0)
+    values = [row[column] for row in result["preview_rows"]]
+    if expected_dtype == "DATE":
+        values = [value.strftime("%Y-%m-%d") if value != "" else value for value in values]
+    assert values == expected_values
+    assert session["df"] is not original
+    pd.testing.assert_frame_equal(original, snapshot)
+
+
+@pytest.mark.parametrize(("dates", "expected"), [
+    (["03/04/2026", "13/04/2026", "05/04/2026"], ["2026-04-03", "2026-04-13", "2026-04-05"]),
+    (["01.02.2026", "13.02.2026"], ["2026-02-01", "2026-02-13"]),
+    (["03/04/2026", "04/13/2026", "05/04/2026"], ["2026-03-04", "2026-04-13", "2026-05-04"]),
+    (["2026/4/3", "3 April 2026", "Apr 3, 2026"], ["2026-04-03"] * 3),
+    (["05/05/2026"], ["2026-05-05"]),
+])
+def test_correction_uses_one_date_order_for_the_column(dates, expected):
+    content = pd.DataFrame({"date": dates}).to_csv(index=False).encode()
+    session_id = load_csv(content, "dates.csv")["session_id"]
+    llm = _mock_llm('{"action":"convert_date","column":"date"}')
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "Convert date")
+    assert [row["date"].strftime("%Y-%m-%d") for row in result["preview_rows"]] == expected
+
+
+@pytest.mark.parametrize(("dates", "expected"), [
+    (["1/15/2026 2:30 PM", "1/2/2026 12:05:09 am"], ["2026-01-15 14:30:00", "2026-01-02 00:05:09"]),
+    (["15/01/2026 14:30", "02/01/2026"], ["2026-01-15 14:30:00", "2026-01-02 00:00:00"]),
+    (["Jan 15, 2026 14:30", "January 2, 2026, 2:30PM"], ["2026-01-15 14:30:00", "2026-01-02 14:30:00"]),
+    (["15-Jan-2026", "Jan-02-2026 9:05"], ["2026-01-15 00:00:00", "2026-01-02 09:05:00"]),
+    (["20260115", "20260102 14:30"], ["2026-01-15 00:00:00", "2026-01-02 14:30:00"]),
+    (["2026-01-15 2:30 PM"], ["2026-01-15 14:30:00"]),
+    (["Thu, 15 Jan 2026", "1st of May 2026"], ["2026-01-15 00:00:00", "2026-05-01 00:00:00"]),
+    # The order of the other dates never swaps one that starts with the year.
+    (["13/04/2026", "2026-04-03", "10:30 2026-04-03"],
+     ["2026-04-13 00:00:00", "2026-04-03 00:00:00", "2026-04-03 10:30:00"]),
+    (["13/04/2026", "20260403 14:30"], ["2026-04-13 00:00:00", "2026-04-03 14:30:00"]),
+])
+def test_correction_reads_complete_dates_with_time_month_names_or_no_separators(dates, expected):
+    # The id column keeps the row with the empty date; the time keeps compact dates as text in the CSV.
+    content = pd.DataFrame({"date": [*dates, None], "id": range(len(dates) + 1)}).to_csv(index=False).encode()
+    session_id = load_csv(content, "dates.csv")["session_id"]
+    llm = _mock_llm('{"action":"convert_date","column":"date"}')
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Convert date")
+    converted = get_session(session_id)["df"]["date"]
+    assert [str(value) for value in converted.dropna()] == expected
+
+
+@pytest.mark.parametrize(("date_format", "expected"), [
+    ("DD/MM/YYYY", ["2026-04-03", "2026-05-06"]),
+    ("dd.mm.yyyy hh:mm", ["2026-04-03", "2026-05-06"]),
+    ("MM/DD/YYYY", ["2026-03-04", "2026-05-06"]),
+])
+def test_correction_applies_the_stated_date_format_to_the_column(date_format, expected):
+    session_id = load_csv(b"date\n03/04/2026\n2026-05-06\n", "dates.csv")["session_id"]
+    llm = _mock_llm(json.dumps({"action": "convert_date", "column": "date", "format": date_format}))
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "Convert date, it is written day first")
+    assert [row["date"].strftime("%Y-%m-%d") for row in result["preview_rows"]] == expected
+
+
+REJECTED_DATES = [
+    (["01/02/2026 14:30"], "ambiguous day/month order"),
+    (["Jan 15 14:30"], "for example 'Jan 15 14:30'"),
+    (["15-Jan-26"], "for example '15-Jan-26'"),
+    (["20261315", "2026-01-02"], "for example '20261315'"),
+    (["2026-01-15", "1/15/2026 25:00"], "for example '1/15/2026 25:00'"),
+    (["15/01/2026 14:30 PM"], "for example '15/01/2026 14:30 PM'"),
+    (["01.02.2026"], "ambiguous day/month order"),
+    (["03/04/2026", "05/04/2026"], "ambiguous day/month order"),
+    (["13/04/2026", "04/13/2026"], "mixes day/month and month/day"),
+    (["5-7", "3-4"], "four-digit year"),
+    (["Jan", "Feb"], "four-digit year"),
+    (["2026-01", "2026-02-02"], "four-digit year"),
+    (["13/04/26", "03/04/2026"], "four-digit year"),
+    (["13/14/2026"], "could not be converted"),
+    (["29/02/2026", "13/04/2026"], "could not be converted"),
+    (["10:30 03/04/2026"], "ambiguous day/month order"),
+    (["Jan 2026"], "for example 'Jan 2026'"),
+    (["2026Q1"], "for example '2026Q1'"),
+    (["today"], "for example 'today'"),
+    (["2026-01-02 2026-01-03"], "for example '2026-01-02 2026-01-03'"),
+    (["2026-01-02T10:00:00Z", "2026-01-02"], "could not be converted"),
+]
+
+
+@pytest.mark.parametrize(("dates", "message"), REJECTED_DATES)
+def test_correction_rejects_dates_that_cannot_be_resolved(dates, message):
+    content = pd.DataFrame({"date": dates}).to_csv(index=False).encode()
+    session_id = load_csv(content, "dates.csv")["session_id"]
+    session = get_session(session_id)
+    original = session["df"]
+    llm = _mock_llm('{"action":"convert_date","column":"date"}')
+    with patch("app.llm_provider._llm_instance", llm), pytest.raises(ValidationError, match=message):
+        apply_correction(session_id, "Convert date")
+    assert session["df"] is original
+    assert [row["date"] for row in session["preview_rows"]] == dates
+
+
+_REJECTION_CSV = b"date,null_date,amount\n2026-01-02,2026-01-02,1.5\nbad,NaT,\n"
+# (file, model response, error): the endpoint tests run the same cases.
+REJECTED_CORRECTIONS = [
+    (b"2023,2024\n1,2\n", '{"action":"rename","old_name":2023,"new_name":2024}', "already exists"),
+    (b"True,id\n1,2\n", '{"action":"drop","column":true}', "column name"),
+    (_REJECTION_CSV, '{"action":"rename","old_name":"amount","new_name":false}', "non-empty"),
+    (_REJECTION_CSV, '```python\nconfig = {"action":"drop","column":"date"}', "Could not interpret"),
+    (_REJECTION_CSV, '{"action":"rename","old_name":"missing","new_name":"x"}', "Column 'missing' not found"),
+    (_REJECTION_CSV, '{"action":"drop","column":"missing"}', "Column 'missing' not found"),
+    (_REJECTION_CSV, '{"action":"convert_date","column":"missing"}', "Column 'missing' not found"),
+    (_REJECTION_CSV, '{"action":"fillna","column":"missing","value":0}', "Column 'missing' not found"),
+    (_REJECTION_CSV, '{"action":"drop","column":[]}', "column name"),
+    (_REJECTION_CSV, '{"action":"rename","old_name":"amount","new_name":[]}', "non-empty"),
+    (_REJECTION_CSV, '{"action":"rename","old_name":"amount","new_name":"  "}', "non-empty"),
+    (_REJECTION_CSV, '{"action":"rename","old_name":"amount","new_name":"a\\u0000b"}', "null characters"),
+    (_REJECTION_CSV, '{"action":"rename","old_name":"amount","new_name":"amount"}', "already named"),
+    (_REJECTION_CSV, '{"action":"rename","old_name":"amount","new_name":" DATE "}', "already exists"),
+    (_REJECTION_CSV, '{"action":"convert_date","column":"date"}', "could not be converted"),
+    (_REJECTION_CSV, '{"action":"convert_date","column":"null_date"}', "could not be converted"),
+    (_REJECTION_CSV, '{"action":"convert_date","column":"amount"}', "could not be converted"),
+    (_REJECTION_CSV, '{"action":"fillna","column":"amount","value":"unknown"}', "numeric"),
+    (_REJECTION_CSV, '{"action":"fillna","column":"amount","value":[]}', "fill value"),
+    (_REJECTION_CSV, '{"action":"fillna","column":"amount"}', "fill value"),
+    (_REJECTION_CSV, '{"action":"fillna","column":"date","value":"unknown"}', "no empty values"),
+    (_REJECTION_CSV, '{"action":"sort"}', "Unsupported correction"),
+    (_REJECTION_CSV, '{"action":"unsupported","reason":"Sorting is unavailable."}', "Sorting is unavailable"),
+    (_REJECTION_CSV, '{"action":"unsupported","reason":[]}', "Unsupported correction"),
+    (_REJECTION_CSV, '```not valid {"action":"drop","column":"date"}```', "Could not interpret"),
+    (_REJECTION_CSV, '```python\nconfig = {"action":"drop","column":"date"}\n```', "Could not interpret"),
+    (_REJECTION_CSV, '{"action":"dr```text\nexample\n```op","column":"date"}', "Could not interpret"),
+    (_REJECTION_CSV, 'not JSON', "Could not interpret"),
+    (_REJECTION_CSV, '```json\nAn explanation: {"action":"drop","column":"date"}\n```', "Could not interpret"),
+    (_REJECTION_CSV, '{"action":"convert_date","column":"date","format":"%d/%m/%Y"}', "date format must be"),
+    (b"date\n13/04/2026\n", '{"action":"convert_date","column":"date","format":"MM/DD/YYYY"}', "not MM/DD/YYYY"),
+    (b"notes,id\n,1\n,2\n", '{"action":"convert_date","column":"notes"}', "no values to convert"),
+    (b"due {date}\nbad\n", '{"action":"convert_date","column":"due {date}"}', "for example 'bad'"),
+    (b"amount\n1.5\n2.5\n", '{"action":"drop","column":"amount"}', "last column"),
+    ("\u00c9a,\u00e9a\n1,2\n".encode(), '{"action":"drop","column":"\u00c9A"}', "ambiguous"),
+    (b"flag,id\nTrue,1\n,2\nFalse,3\n", '{"action":"fillna","column":"flag","value":0}', "requires true or false"),
+    (b"flag,id\nTrue,1\n,2\nFalse,3\n", '{"action":"fillna","column":"flag","value":"no"}', "requires true or false"),
+]
+
+
+@pytest.mark.parametrize(("content", "response", "error"), REJECTED_CORRECTIONS)
+def test_correction_rejections_keep_the_session_unchanged(content, response, error):
+    session_id = load_csv(content, "data.csv")["session_id"]
+    session = get_session(session_id)
+    snapshot = session.copy()
+    with patch("app.llm_provider._llm_instance", _mock_llm(response)), pytest.raises(ValidationError, match=error):
+        apply_correction(session_id, "Update the column")
+    for key in ("df", "columns_info", "preview_rows"):
+        assert session[key] is snapshot[key]
+
+
+def test_correction_rejects_dropping_the_last_column():
+    session_id = load_csv(b"amount\n1.5\n2.5\n", "data.csv")["session_id"]
+    with patch("app.llm_provider._llm_instance", _mock_llm('{"action":"drop","column":"amount"}')):
+        with pytest.raises(ValidationError, match="last column"):
+            apply_correction(session_id, "Remove amount")
+
+
+def test_correction_rejects_a_date_conversion_that_makes_no_change():
+    session_id = load_csv(b"date,amount\n2026-01-02,1\n,2\n", "data.csv")["session_id"]
+    with patch("app.llm_provider._llm_instance", _mock_llm('{"action":"convert_date","column":"date"}')):
+        apply_correction(session_id, "Convert date")
+        with pytest.raises(ValidationError, match="made no changes"):
+            apply_correction(session_id, "Convert date again")
+
+
+def test_correction_does_not_overwrite_an_edit_made_while_the_model_responds():
+    session_id = _make_rename_session()
+    llm = MagicMock()
+
+    def respond(_prompt):
+        rename_column(session_id, "col1", "manual")
+        return '{"action":"rename","old_name":"col2","new_name":"automatic"}'
+
+    llm.invoke.side_effect = respond
+    with patch("app.llm_provider._llm_instance", llm), pytest.raises(ValidationError, match="changed"):
+        apply_correction(session_id, "Rename col2")
+    assert list(get_session(session_id)["df"].columns) == ["manual", "col2"]
+
+
+def test_correction_cannot_publish_after_the_deadline():
+    session_id = _make_rename_session()
+    llm = _mock_llm('{"action":"rename","old_name":"col1","new_name":"total"}')
+    with patch("app.data_loader.time") as clock, patch("app.llm_provider._llm_instance", llm):
+        clock.monotonic.side_effect = [8, 11]
+        with pytest.raises(TimeoutError):
+            apply_correction(session_id, "Rename col1", deadline=10)
+    assert list(get_session(session_id)["df"].columns) == ["col1", "col2"]
+
+
 # ---------------------------------------------------------------------------
 # Editable file sources
 # ---------------------------------------------------------------------------
@@ -695,6 +926,90 @@ def test_correction_prefers_the_exact_non_ascii_name(read_edited_table):
         apply_correction(session_id, "Rename é to other")
 
     assert read_edited_table(session_id) == [{"É": 1, "other": 2}]
+
+
+def test_correction_allows_a_name_that_differs_only_in_non_ascii_case(read_edited_table):
+    session_id = load_csv("É,b\n1,2\n".encode(), "editable.csv")["session_id"]
+    llm = _mock_llm('{"action": "rename", "old_name": "b", "new_name": "é"}')
+
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Rename b to é")
+
+    assert read_edited_table(session_id) == [{"É": 1, "é": 2}]
+
+
+@pytest.fixture
+def stored_cells(read_edited_table):
+    def read(session_id, column):
+        read_edited_table(session_id)
+        with closing(sqlite3.connect(get_session(session_id)["db_path"])) as conn:
+            return conn.execute(f'SELECT "{column}", typeof("{column}") FROM "editable" ORDER BY rowid').fetchall()
+
+    return read
+
+
+@pytest.mark.parametrize(("value", "stored"), [(False, 0), ("false", 0), ("False", 0), (True, 1), (" true ", 1)])
+def test_correction_fills_true_false_columns_without_changing_the_other_cells(stored_cells, value, stored):
+    session_id = load_csv(b"flag,id\nTrue,1\n,2\nFalse,3\n", "editable.csv")["session_id"]
+    assert stored_cells(session_id, "flag") == [(1, "integer"), (None, "null"), (0, "integer")]
+
+    llm = _mock_llm(json.dumps({"action": "fillna", "column": "flag", "value": value}))
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Fill the empty flag")
+
+    assert stored_cells(session_id, "flag") == [(1, "integer"), (stored, "integer"), (0, "integer")]
+
+
+@pytest.mark.parametrize(("value", "stored"), [("N/A", ("N/A", "text")), (0, (0, "integer"))])
+def test_correction_fills_a_column_without_values(stored_cells, value, stored):
+    session_id = load_csv(b"notes,id\n,1\n,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(json.dumps({"action": "fillna", "column": "notes", "value": value}))
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Fill the empty notes")
+    assert stored_cells(session_id, "notes") == [stored, stored]
+
+
+def _load_excel_column(values):
+    # pandas would write the times as text.
+    workbook, content = Workbook(), io.BytesIO()
+    for row in [("mixed", "id"), *((value, index) for index, value in enumerate(values))]:
+        workbook.active.append(row)
+    workbook.save(content)
+    return load_excel(content.getvalue(), "editable.xlsx")["session_id"]
+
+
+def test_correction_fills_mixed_columns_that_keep_their_stored_cells(stored_cells):
+    session_id = _load_excel_column([1, "a", None])
+    before = stored_cells(session_id, "mixed")
+    with patch("app.llm_provider._llm_instance", _mock_llm('{"action":"fillna","column":"mixed","value":"b"}')):
+        apply_correction(session_id, "Fill the empty mixed")
+    assert stored_cells(session_id, "mixed") == [*before[:2], ("b", "text")]
+
+
+@pytest.mark.parametrize("values", [
+    [clock_time(9, 30), None],  # SQLite takes a column of times, but not a time next to text
+    [2**70, "a", None],  # SQLite has no integer of this size
+])
+def test_correction_rejects_a_fill_that_cannot_be_stored_with_the_existing_cells(values):
+    session_id = _load_excel_column(values)
+    session = get_session(session_id)
+    original = session["df"]
+    with patch("app.llm_provider._llm_instance", _mock_llm('{"action":"fillna","column":"mixed","value":"x"}')):
+        with pytest.raises(ValidationError, match="incompatible with the existing values"):
+            apply_correction(session_id, "Fill the empty mixed")
+    assert session["df"] is original
+
+
+def test_correction_rejects_a_fill_that_changes_how_the_existing_cells_are_stored(stored_cells):
+    session_id = load_csv(b"count,id\n1,1\n,2\n", "editable.csv")["session_id"]
+    session = get_session(session_id)
+    # Whole numbers kept as objects: a text next to them would turn them into text.
+    session["df"] = original = session["df"].assign(count=pd.Series([1, None], dtype=object))
+    with patch("app.llm_provider._llm_instance", _mock_llm('{"action":"fillna","column":"count","value":"x"}')):
+        with pytest.raises(ValidationError, match="incompatible with the existing values"):
+            apply_correction(session_id, "Fill the empty count")
+    assert session["df"] is original
+    assert stored_cells(session_id, "count") == [(1, "integer"), (None, "null")]
 
 
 @pytest.mark.parametrize("source_type", ["csv", "xlsx"])
@@ -769,6 +1084,9 @@ def test_correction_accepts_loose_json_with_a_non_json_code_block(read_edited_ta
     '```\nResult: {"action": "drop", "column": "b"}\n```',
     '```\r\n\r\nResult:\r\n{"action": "drop", "column": "b"}\r\n```',
     '```json\nResult: {"action": "drop", "column": "b"}\n```',
+    '```json\nExplanation: {"action": "drop", "column": "b"}\n```',
+    '```jsonc {"action": "drop", "column": "b"}```',
+    'Result:\n```json\n{"action": "drop", "column": "b"}',
 ])
 def test_correction_accepts_json_in_block_with_opening_line_or_text(read_edited_table, response):
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
@@ -829,6 +1147,8 @@ def test_correction_renames_to_a_numeric_name(read_edited_table):
 
 @pytest.mark.parametrize(("response", "expected"), [
     ('{"action": "rename", "old_name": 2023, "new_name": "prior"}', [{"prior": 1, "2024": 2}]),
+    ('Result: <think>draft</think>```JSON\n{"action":"rename","old_name":2023,"new_name":2025}\n``` Done.',
+     [{"2025": 1, "2024": 2}]),
     ('{"action": "drop", "column": 2023}', [{"2024": 2}]),
 ])
 def test_correction_matches_numeric_column_names(read_edited_table, response, expected):

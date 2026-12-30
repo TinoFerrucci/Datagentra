@@ -3,12 +3,16 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { AddDataSourceModal } from '@/components/AddDataSourceModal'
 import { useDatagentra } from '@/hooks/useDatagentra'
 
-const { slots, cursor, dropzone, clicks, editName } = vi.hoisted(() => ({
+const { slots, cursor, dropzone, clicks, editName, correction } = vi.hoisted(() => ({
   slots: [] as unknown[],
   cursor: { index: 0 },
   dropzone: vi.fn<(options: { onDrop: (files: File[]) => Promise<void> }) => void>(),
   clicks: new Map<string, () => Promise<void>>(),
   editName: { current: undefined as ((event: { target: { value: string } }) => void) | undefined },
+  correction: {
+    change: undefined as ((event: { target: { value: string } }) => void) | undefined,
+    submit: undefined as ((event: { preventDefault: () => void }) => Promise<void>) | undefined,
+  },
 }))
 
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), error: vi.fn() } }))
@@ -36,16 +40,26 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   return {
     ...runtime,
     jsxDEV: (...args: Parameters<typeof runtime.jsxDEV>) => {
+      const props = args[1] as {
+        children?: unknown
+        onClick?: () => Promise<void>
+        id?: string
+        onChange?: typeof correction.change
+        onSubmit?: typeof correction.submit
+        'aria-expanded'?: boolean
+        'aria-label'?: string
+      }
       if (args[0] === 'button') {
-        const { children, onClick, 'aria-label': label } = args[1] as {
-          children: unknown
-          onClick?: () => Promise<void>
-          'aria-label'?: string
-        }
-        const name = label ?? children
+        const { children, onClick } = props
+        const name = props['aria-label'] ?? children
         if (typeof name === 'string' && onClick) clicks.set(name, onClick)
+        if (props['aria-expanded'] !== undefined && onClick) clicks.set('Preview', onClick)
+      } else if (args[0] === 'input' && props.id === 'upload-correction') {
+        correction.change = props.onChange
       } else if (args[0] === 'input') {
-        editName.current = (args[1] as { onChange?: typeof editName.current }).onChange
+        editName.current = props.onChange
+      } else if (args[0] === 'form') {
+        correction.submit = props.onSubmit
       }
       return runtime.jsxDEV(...args)
     },
@@ -60,6 +74,7 @@ function UploadDialog() {
       onConnect={upload.connectDatabase}
       onSwitchSource={upload.switchDataSource}
       onUpload={upload.uploadFile}
+      onFixUpload={upload.fixUpload}
       onConfirm={upload.confirmUpload}
       onRenameColumn={upload.renameColumn}
       onDropColumn={upload.dropColumn}
@@ -71,6 +86,8 @@ function render() {
   cursor.index = 0
   clicks.clear()
   editName.current = undefined
+  correction.change = undefined
+  correction.submit = undefined
   return renderToStaticMarkup(<UploadDialog />)
 }
 
@@ -221,15 +238,109 @@ it.each([
   if (action === 'rename') {
     clicks.get('Rename column')!()
     render()
+  }
+  const submit = () => {
+    if (action !== 'rename') return clicks.get('Delete column')!()
     editName.current!({ target: { value: 'a' } })
     render()
-    await clicks.get('Confirm rename')!()
-  } else {
-    await clicks.get('Delete column')!()
+    return clicks.get('Confirm rename')!()
   }
+  await submit()
 
   const error = render()
   expect(error).toContain(detail)
   expect(error).toContain('Use this source')
   expect(edit).toHaveBeenCalledOnce()
+
+  // A new attempt starts without the previous reason.
+  const retry = submit()
+  expect(render()).not.toContain(detail)
+  await retry
+  expect(render()).toContain(detail)
+})
+
+it.each(['csv', 'xlsx'])('applies a correction to an uploaded %s and refreshes the preview', async (sourceType) => {
+  const filename = `data.${sourceType}`
+  const row = { amount: 10 }
+  const uploaded = {
+    session_id: 'correction-preview', source_type: sourceType, filename,
+    columns_info: { amount: { dtype: 'INT', null_pct: 0 } }, preview_rows: [row],
+  }
+  let finish: (response: Response) => void = () => {}
+  const fetchData = vi.fn(async (url: string, request?: RequestInit) => {
+    const path = new URL(url).pathname
+    if (path === '/api/upload') return Response.json(uploaded)
+    if (path === '/api/upload/fix') {
+      expect(request?.method).toBe('POST')
+      expect(JSON.parse(String(request?.body))).toEqual({
+        session_id: uploaded.session_id, prompt: 'Rename amount to revenue',
+      })
+      return new Promise<Response>((resolve) => { finish = resolve })
+    }
+    return Response.json({ sources: [], active: null })
+  })
+  vi.stubGlobal('fetch', fetchData)
+  vi.useFakeTimers()
+
+  expect(render()).not.toContain('Describe a correction')
+  await dropzone.mock.lastCall![0].onDrop([new File(['test'], filename)])
+  const editing = render()
+  expect(editing).toContain('Describe a correction')
+  expect(editing).toContain('Rename')
+  expect(editing).toContain('Delete Notes')
+  expect(editing).toContain('Convert Order Date to a date')
+  expect(editing).toContain('Fill empty Quantity values with 0')
+  expect(editing).toMatch(/<button[^>]*type="submit"[^>]*disabled=""[^>]*><span role="status">Apply<\/span><\/button>/)
+
+  correction.change!({ target: { value: '  Rename amount to revenue  ' } })
+  clicks.get('Preview')!()
+  render()
+  const pending = correction.submit!({ preventDefault: vi.fn() })
+  const applying = render()
+  expect(applying).toContain('Applying…')
+  expect(applying).toMatch(/<fieldset[^>]*disabled=""[^>]*>[\s\S]*?aria-label="Rename column"[\s\S]*?aria-label="Delete column"/)
+  expect(applying).toMatch(/<button[^>]*disabled=""[^>]*>Cancel<\/button>/)
+  expect(applying).toMatch(/<button[^>]*disabled=""[^>]*>Use this source<\/button>/)
+  expect(applying).toMatch(/<button[^>]*aria-label="Close add data source"[^>]*disabled=""/)
+
+  finish(Response.json({ detail: 'The model did not return a correction.' }, { status: 422 }))
+  await pending
+  const failed = render()
+  expect(failed).toContain('The model did not return a correction.')
+  expect(failed).toContain('Rename amount to revenue')
+  expect(failed).toContain('>amount</span>')
+
+  const retry = correction.submit!({ preventDefault: vi.fn() })
+  finish(Response.json({
+    ...uploaded,
+    columns_info: { revenue: { dtype: 'INT', null_pct: 0 } },
+    preview_rows: [{ revenue: 10 }, { revenue: 20 }],
+  }))
+  await retry
+  const updated = render()
+  expect(updated).not.toContain('The model did not return a correction.')
+  expect(updated).toContain('>revenue</span>')
+  expect(updated).toContain('Preview (first 2 rows)')
+  expect(updated).toContain('>revenue</th>')
+  expect(updated).toContain('>20</td>')
+})
+
+it('activates SQLite uploads without showing the correction field', async () => {
+  const fetchData = vi.fn(async (url: string) => {
+    const path = new URL(url).pathname
+    if (path === '/api/upload') return Response.json({ session_id: 'sqlite-preview', source_type: 'sqlite' })
+    if (path === '/api/upload/confirm') {
+      return Response.json({ active_source: { id: 'sqlite-preview', type: 'sqlite' } })
+    }
+    return Response.json({ sources: [], active: null })
+  })
+  vi.stubGlobal('fetch', fetchData)
+  vi.useFakeTimers()
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([new File(['test'], 'data.db')])
+  const activated = render()
+  expect(activated).toContain('Source activated')
+  expect(activated).not.toContain('Describe a correction')
+  expect(fetchData.mock.calls.some(([url]) => new URL(url).pathname === '/api/upload/confirm')).toBe(true)
 })

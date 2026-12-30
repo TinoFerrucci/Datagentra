@@ -1,4 +1,5 @@
 import { useState, useCallback } from 'react'
+import type { FormEvent } from 'react'
 import { useDropzone } from 'react-dropzone'
 import {
   X, Database, Loader2, CheckCircle2, AlertCircle,
@@ -21,6 +22,7 @@ interface AddDataSourceModalProps {
   }) => Promise<ExternalConnection>
   onSwitchSource: (sourceId: string) => Promise<void>
   onUpload: (file: File, options?: CsvUploadOptions) => Promise<UploadResult>
+  onFixUpload: (sessionId: string, prompt: string) => Promise<UploadResult>
   onConfirm: (sessionId: string) => Promise<void>
   onRenameColumn: (sessionId: string, oldName: string, newName: string) => Promise<UploadResult>
   onDropColumn: (sessionId: string, columnName: string) => Promise<UploadResult>
@@ -41,11 +43,13 @@ export function AddDataSourceModal({
   onConnect,
   onSwitchSource,
   onUpload,
+  onFixUpload,
   onConfirm,
   onRenameColumn,
   onDropColumn,
 }: AddDataSourceModalProps) {
   const [tab, setTab] = useState<Tab>('local')
+  const [applying, setApplying] = useState(false)
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/20 dark:bg-black/55 backdrop-blur-[2px]">
@@ -56,7 +60,8 @@ export function AddDataSourceModal({
             onClick={onClose}
             title="Close"
             aria-label="Close add data source"
-            className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
+            disabled={applying}
+            className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground hover:text-foreground disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
@@ -72,8 +77,9 @@ export function AddDataSourceModal({
             <button
               key={id}
               onClick={() => setTab(id)}
+              disabled={applying}
               className={cn(
-                'flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-t-md border-b-2 -mb-px transition-colors',
+                'flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-t-md border-b-2 -mb-px transition-colors disabled:opacity-50',
                 tab === id
                   ? 'border-accent text-accent'
                   : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -86,7 +92,17 @@ export function AddDataSourceModal({
         </div>
 
         <div className="max-h-[70vh] overflow-y-auto">
-          {tab === 'local' && <LocalTab onUpload={onUpload} onConfirm={onConfirm} onRenameColumn={onRenameColumn} onDropColumn={onDropColumn} />}
+          {tab === 'local' && (
+            <LocalTab
+              onUpload={onUpload}
+              onFixUpload={onFixUpload}
+              onConfirm={onConfirm}
+              onRenameColumn={onRenameColumn}
+              onDropColumn={onDropColumn}
+              applying={applying}
+              setApplying={setApplying}
+            />
+          )}
           {(tab === 'postgres' || tab === 'mysql') && <RemoteTab dbType={tab} onConnect={onConnect} onSwitchSource={onSwitchSource} />}
         </div>
       </div>
@@ -109,22 +125,26 @@ const CSV_RETRY_OPTIONS: [string, CsvUploadOptions][] = [
 
 function LocalTab({
   onUpload,
+  onFixUpload,
   onConfirm,
   onRenameColumn,
   onDropColumn,
-}: {
-  onUpload: AddDataSourceModalProps['onUpload']
-  onConfirm: (sessionId: string) => Promise<void>
-  onRenameColumn: (sessionId: string, oldName: string, newName: string) => Promise<UploadResult>
-  onDropColumn: (sessionId: string, columnName: string) => Promise<UploadResult>
+  applying,
+  setApplying,
+}: Pick<AddDataSourceModalProps, 'onUpload' | 'onFixUpload' | 'onConfirm' | 'onRenameColumn' | 'onDropColumn'> & {
+  applying: boolean
+  setApplying: (applying: boolean) => void
 }) {
   const [step, setStep] = useState<LocalStep>('drop')
   const [progress, setProgress] = useState(0)
   const [result, setResult] = useState<UploadResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [failedCsv, setFailedCsv] = useState<File | null>(null)
+  const [correction, setCorrection] = useState('')
+  const [pendingColumnEdits, setPendingColumnEdits] = useState(0)
 
   const isEditable = result?.source_type === 'csv' || result?.source_type === 'xlsx'
+  const canApply = step === 'editing' && !applying && pendingColumnEdits === 0 && Boolean(correction.trim())
 
   const upload = useCallback(async (file: File, options?: CsvUploadOptions) => {
     setStep('uploading')
@@ -173,7 +193,7 @@ function LocalTab({
   })
 
   const handleConfirm = async () => {
-    if (!result) return
+    if (!result || applying) return
     setStep('confirming')
     try {
       await onConfirm(result.session_id)
@@ -181,6 +201,31 @@ function LocalTab({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to activate source')
       setStep('editing')
+    }
+  }
+
+  const handleCorrection = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!result || !isEditable || !canApply) return
+    setApplying(true)
+    setError(null)
+    try {
+      setResult(await onFixUpload(result.session_id, correction.trim()))
+      setCorrection('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not apply the correction.')
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  const editColumn = async (edit: () => Promise<UploadResult>) => {
+    setPendingColumnEdits((count) => count + 1)
+    setError(null)
+    try {
+      setResult(await edit())
+    } finally {
+      setPendingColumnEdits((count) => count - 1)
     }
   }
 
@@ -292,33 +337,53 @@ function LocalTab({
         </div>
       )}
 
+      {isEditable && (
+        <form onSubmit={handleCorrection} className="min-w-0 space-y-2">
+          <label htmlFor="upload-correction" className="block text-sm font-medium">Describe a correction</label>
+          <p id="upload-correction-examples" className="text-xs text-muted-foreground">
+            Try “Rename Amount to Revenue”, “Delete Notes”, “Convert Order Date to a date”, or “Fill empty Quantity values with 0”.
+          </p>
+          <div className="flex gap-2">
+            <input
+              id="upload-correction"
+              aria-describedby="upload-correction-examples"
+              type="text"
+              value={correction}
+              onChange={(event) => setCorrection(event.target.value)}
+              disabled={applying || step === 'confirming'}
+              className={cn(INPUT_CLASS, 'min-w-0 font-sans')}
+            />
+            <button
+              type="submit"
+              disabled={!canApply}
+              className="flex shrink-0 items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+            >
+              {applying && <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />}
+              <span role="status">{applying ? 'Applying…' : 'Apply'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Column editor */}
       {isEditable && (
-        <div className="space-y-1">
-          <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-[0.08em]">
+        <fieldset disabled={applying} className="min-w-0 space-y-1 disabled:opacity-60">
+          <legend className="text-[10px] font-semibold text-muted-foreground uppercase tracking-[0.08em]">
             Columns ({colEntries.length})
-          </p>
+          </legend>
           <div className="divide-y divide-border rounded-lg border border-border overflow-hidden">
             {colEntries.map(([colName, info]) => (
               <ColumnRow
                 key={colName}
                 name={colName}
                 info={info}
-                onRename={async (oldName, newName) => {
-                  setError(null)
-                  const updated = await onRenameColumn(result!.session_id, oldName, newName)
-                  setResult(updated)
-                }}
-                onDrop={async (col) => {
-                  setError(null)
-                  const updated = await onDropColumn(result!.session_id, col)
-                  setResult(updated)
-                }}
+                onRename={(oldName, newName) => editColumn(() => onRenameColumn(result!.session_id, oldName, newName))}
+                onDrop={(col) => editColumn(() => onDropColumn(result!.session_id, col))}
                 onError={(msg) => setError(msg)}
               />
             ))}
           </div>
-        </div>
+        </fieldset>
       )}
 
       {/* Preview */}
@@ -329,14 +394,15 @@ function LocalTab({
       {/* Actions */}
       <div className="flex gap-2 pt-2">
         <button
-          onClick={() => { setStep('drop'); setResult(null); setError(null) }}
-          className="flex-1 px-4 py-2.5 rounded-lg border border-border text-sm font-medium hover:bg-muted transition-colors"
+          onClick={() => { setStep('drop'); setResult(null); setError(null); setCorrection('') }}
+          disabled={applying}
+          className="flex-1 px-4 py-2.5 rounded-lg border border-border text-sm font-medium hover:bg-muted transition-colors disabled:opacity-50"
         >
           Cancel
         </button>
         <button
           onClick={handleConfirm}
-          disabled={step === 'confirming'}
+          disabled={applying || step === 'confirming'}
           className="flex-1 px-4 py-2.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-medium transition-colors active:scale-[0.98] disabled:opacity-50 flex items-center justify-center gap-2"
         >
           {step === 'confirming' ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
@@ -457,6 +523,7 @@ function PreviewRows({ rows }: { rows: Record<string, unknown>[] }) {
     <div className="rounded-lg border border-border overflow-hidden">
       <button
         onClick={() => setOpen(!open)}
+        aria-expanded={open}
         className="w-full flex items-center justify-between px-3 py-2 bg-muted/60 text-xs font-medium hover:bg-muted/80 transition-colors"
       >
         Preview (first {rows.length} rows)

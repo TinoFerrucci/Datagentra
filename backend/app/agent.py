@@ -104,7 +104,7 @@ _JSON_BLOCK_START = re.compile(
 
 def _extract_json_object(raw: str) -> dict | None:
     """Best-effort JSON object extractor for LLM responses."""
-    if not raw:
+    if not isinstance(raw, str) or not raw:
         return None
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE)
 
@@ -119,15 +119,17 @@ def _extract_json_object(raw: str) -> dict | None:
             return None
         return value if isinstance(value, dict) else None
 
-    # A fenced block with JSON keeps priority; a block that does not open with
-    # JSON or an introduction to it is rejected whole and never searched inside.
-    for block in re.findall(r"```([\s\S]*?)```", cleaned):
+    # A fenced block with JSON keeps priority; a block that does not open with JSON or an
+    # introduction to it is rejected whole and never searched inside, even without its closing fence.
+    parts = cleaned.split("```")
+    for block in parts[1::2]:
         if start := _JSON_BLOCK_START.match(block):
             if (value := parse(block[start.end():])) is not None:
                 return value
 
-    outside = re.sub(r"```[\s\S]*?```", "", cleaned)
-    return parse(outside)
+    # Do not assemble an action from fragments on opposite sides of a block.
+    candidates = [part for part in parts[::2] if "{" in part]
+    return parse(candidates[0]) if len(candidates) == 1 else None
 
 
 def _normalize_plan(raw_plan: dict | None, question: str) -> dict:

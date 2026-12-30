@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import date, datetime
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
 from tempfile import gettempdir
@@ -17,8 +20,11 @@ from typing import Any, Literal
 from unicodedata import decimal
 
 import pandas as pd
+from dateutil import parser as date_parser
+from pandas.tseries.api import guess_datetime_format
 from sqlalchemy import create_engine
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.logger import get_logger
 
@@ -624,31 +630,203 @@ def _drop_dataframe_column(df: pd.DataFrame, column_name: str) -> pd.DataFrame:
     return df.drop(columns=[column_name])
 
 
-def _update_session_dataframe(session: dict, df: pd.DataFrame) -> None:
+def _model_column_name(name: object) -> object:
+    # Models may return a numeric header as a JSON number. Booleans are not names.
+    return str(name) if type(name) in (int, float) else name
+
+
+def _correction_column(df: pd.DataFrame, name: object) -> Any:
+    name = _model_column_name(name)
+    if not isinstance(name, str) or not name.strip():
+        raise ValidationError("The correction must specify a column name.")
+    if name in df.columns:
+        return name
+    matches = [col for col in df.columns if str(col).casefold() == name.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise ValidationError(f"Column name '{name}' is ambiguous. Use the exact name.")
+    raise ValidationError(f"Column '{name}' not found.")
+
+
+# How the user can state the order of day and month; YYYY-MM-DD says nothing about it.
+_DAY_FIRST_FORMATS = {"DD/MM/YYYY": True, "MM/DD/YYYY": False, "YYYY/MM/DD": None}
+_DAY_MONTH_YEAR = r"(?<!\d)(\d{1,2})[-/., ]+(\d{1,2})[-/., ]+\d{4}(?!\d)"
+_YEAR_FIRST_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+
+
+def _stated_day_first(date_format: object) -> bool | None:
+    if date_format is None:
+        return None
+    key = re.sub(r"[-. ]", "/", date_format.strip().upper())[:10] if isinstance(date_format, str) else ""
+    if key not in _DAY_FIRST_FORMATS:
+        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
+    return _DAY_FIRST_FORMATS[key]
+
+
+def _is_complete_date(text: str) -> bool:
+    """Tell if the text has its own day, month and year: pandas fills in the missing ones."""
+    try:
+        return len({date_parser.parse(text, default=default) for default in (datetime(2001, 1, 1), datetime(2004, 2, 2))}) == 1
+    except (ValueError, OverflowError):
+        return False
+
+
+def _read_dates(text: pd.Series, *, day_first: bool) -> pd.Series:
+    # One format for all the values is much faster; "mixed" reads them one by one.
+    guessed = guess_datetime_format(text.iloc[0], dayfirst=day_first)
+    if guessed:
+        dates = pd.to_datetime(text, format=guessed, errors="coerce")
+        if dates.notna().all():
+            return dates
+    return pd.to_datetime(text, format="mixed", dayfirst=day_first, errors="coerce")
+
+
+def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series:
+    """Let pandas read the dates, and reject the ones it would have to guess."""
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        return series
+    stated = _stated_day_first(date_format)
+    values = pd.Series(series.dropna().unique(), dtype=object)
+    if values.empty:
+        raise ValidationError(f"Column '{series.name}' has no values to convert to dates.")
+    # Numbers can be codes or amounts: only text and dates are read.
+    text = values.map(
+        lambda value: value.isoformat() if isinstance(value, date) else value.strip() if isinstance(value, str) else ""
+    ).astype(str)
+
+    year_first = text.str.count(_YEAR_FIRST_DATE)
+    day_month = text.mask(year_first.gt(0)).str.extract(_DAY_MONTH_YEAR).astype(float)
+    needs_order = day_month[0].notna()
+    day_first = stated is True or bool(day_month[0].gt(12).any())
+    month_first = stated is False or bool(day_month[1].gt(12).any())
+
+    def unreadable(example: str = "") -> ValidationError:
+        return ValidationError(
+            f"Some values in '{series.name}' could not be converted to dates{example}. "
+            "Use complete dates with a four-digit year, such as YYYY-MM-DD."
+        )
+
+    try:
+        # dayfirst would also swap the month and the day of 2026-04-03.
+        dates = pd.concat([
+            _read_dates(part, day_first=order)
+            for part, order in ((text[~needs_order], False), (text[needs_order], day_first)) if len(part)
+        ]).reindex(text.index)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise unreadable() from exc
+    if not pd.api.types.is_datetime64_any_dtype(dates.dtype):  # with and without time zone
+        raise unreadable()
+
+    # Values that only differ in their digits have the same parts.
+    shapes = text.str.replace(r"\d", "0", regex=True)
+    incomplete = [shape for shape, example in text.groupby(shapes).first().items() if not _is_complete_date(example)]
+    has_year = pd.Series([str(day.year) in value for day, value in zip(dates, text, strict=True)])
+    unread = values[
+        dates.isna() | shapes.isin(incomplete) | ~has_year | year_first.gt(1)  # two dates are a range
+    ]
+    if len(unread):
+        raise unreadable(f" (for example '{str(unread.iloc[0])[:40]}')")
+
+    if day_first and month_first:
+        problem = "mixes day/month and month/day dates" if stated is None else f"has dates that are not {date_format}"
+        raise ValidationError(f"Column '{series.name}' {problem}.")
+    if not (day_first or month_first) and day_month[0].ne(day_month[1])[needs_order].any():
+        raise ValidationError(
+            f"Column '{series.name}' has an ambiguous day/month order. "
+            "Say how its dates are written: DD/MM/YYYY or MM/DD/YYYY."
+        )
+    return series.map(dates.set_axis(pd.Index(values, dtype=object)))
+
+
+def _stored_cells(series: pd.Series) -> list[tuple]:
+    """Return each cell as SQLite keeps it once the source is active, with its type."""
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as conn:
+            series.to_frame("cell").to_sql("cells", conn, index=False)
+            return [tuple(row) for row in conn.exec_driver_sql("SELECT cell, typeof(cell) FROM cells ORDER BY rowid")]
+    finally:
+        engine.dispose()
+
+
+def _filled_column(series: pd.Series, value: object, date_format: object = None) -> pd.Series:
+    if not isinstance(value, (str, int, float, bool)):
+        raise ValidationError("The correction must specify a fill value (text, a number, or true/false).")
+    if not series.hasnans:
+        raise ValidationError(f"Column '{series.name}' has no empty values to fill.")
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        date_error = f"Column '{series.name}' requires an unambiguous date with a four-digit year, such as YYYY-MM-DD."
+        try:
+            value = _corrected_dates(pd.Series([value], name=series.name), date_format).iloc[0]
+        except ValidationError as exc:
+            raise ValidationError(date_error) from exc
+        if (series.dt.tz is None) != (value.tzinfo is None):
+            raise ValidationError(f"{date_error} Match the column's time zone.")
+    elif series.isna().all():
+        # Without values pandas calls it a numeric column, but there is no type to keep.
+        return pd.Series(value, index=series.index, name=series.name)
+    elif pd.api.types.is_numeric_dtype(series.dtype):
+        try:
+            if isinstance(value, bool):
+                raise ValueError("Expected a number.")
+            value = pd.to_numeric(value)
+            if not math.isfinite(value):
+                raise ValueError("Expected a finite number.")
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValidationError(f"Column '{series.name}' requires a numeric fill value.") from exc
+    elif pd.api.types.infer_dtype(series) == "boolean":
+        if isinstance(value, str):
+            value = {"true": True, "false": False}.get(value.strip().lower())
+        if not isinstance(value, bool):
+            raise ValidationError(f"Column '{series.name}' requires true or false as its fill value.")
+    elif isinstance(series.dtype, pd.StringDtype):
+        value = str(value)
+
+    incompatible = f"The fill value is incompatible with the existing values of column '{series.name}'."
+    try:
+        filled = series.fillna(value)
+        kept = filled.dtype.kind == series.dtype.kind
+        if kept and series.dtype == object:
+            # The type SQLite gives to an object column depends on all its cells.
+            pairs = zip(_stored_cells(series), _stored_cells(filled), series.notna(), strict=True)
+            kept = all(before == after for before, after, existing in pairs if existing)
+    except (ValueError, TypeError, OverflowError, SQLAlchemyError, pd.errors.DatabaseError) as exc:
+        raise ValidationError(incompatible) from exc
+    if not kept:
+        raise ValidationError(incompatible)
+    return filled
+
+
+def _update_session_dataframe(session: dict, df: pd.DataFrame, *, deadline: float | None = None) -> dict:
     columns_info = _analyze_dataframe(df)
-    preview_rows = df.head(10).fillna("").to_dict(orient="records")
+    preview = df.head(10).astype(object)
+    preview_rows = preview.where(preview.notna(), "").to_dict(orient="records")
+    # A worker can finish after its HTTP request has timed out.
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
     session.update(df=df, columns_info=columns_info, preview_rows=preview_rows)
+    return _build_response(session)
 
 
-def apply_correction(session_id: str, prompt: str) -> dict:
-    """Apply a natural-language correction to a CSV dataframe using the LLM."""
-    logger.info("Applying correction | session=%s | prompt=%s", session_id, prompt[:120])
-    session = get_session(session_id)
-    if session is None:
-        logger.warning("Correction failed: session not found | session=%s", session_id)
-        raise ValidationError(f"Session '{session_id}' not found.")
-    if session["source_type"] not in ("csv", "xlsx"):
-        raise ValidationError("Corrections are only supported for CSV and Excel sources.")
-
-    df: pd.DataFrame = session["df"].copy()
-    columns = list(df.columns)
-
+def apply_correction(session_id: str, prompt: str, *, deadline: float | None = None) -> dict:
+    """Apply a natural-language correction to an uploaded CSV or Excel table."""
     from app.agent import _extract_json_object
     from app.llm_provider import get_llm
 
-    llm = get_llm()
+    logger.info("Applying correction | session=%s", session_id)
+    session = get_session(session_id)
+    if session is None:
+        raise ValidationError(f"Session '{session_id}' not found.")
+    if session["source_type"] not in ("csv", "xlsx"):
+        raise ValidationError("Corrections are only supported for CSV and Excel sources.")
+    if not prompt.strip():
+        raise ValidationError("Describe a correction before applying it.")
 
-    llm_prompt = f"""You are a data transformation assistant. The user wants to modify a CSV dataset.
+    original: pd.DataFrame = session["df"]
+    columns = [str(column) for column in original.columns]
+
+    llm_prompt = f"""You are a data transformation assistant. The user wants to modify a CSV or Excel dataset.
 
 Current columns: {columns}
 
@@ -656,56 +834,60 @@ User instruction: "{prompt}"
 
 Respond with exactly one JSON object describing the transformation. No extra text, no markdown.
 
-Supported actions:
+Supported actions (use a JSON number for numeric fill values):
 - {{"action": "rename", "old_name": "<exact column name from the list>", "new_name": "<new name>"}}
 - {{"action": "drop", "column": "<exact column name from the list>"}}
 - {{"action": "convert_date", "column": "<exact column name from the list>"}}
-- {{"action": "fillna", "column": "<exact column name from the list>", "value": "<fill value>"}}
+- {{"action": "convert_date", "column": "<exact column name from the list>", "format": "<DD/MM/YYYY or MM/DD/YYYY>"}}
+- {{"action": "fillna", "column": "<exact column name from the list>", "value": 0}}
 - {{"action": "unsupported", "reason": "<brief explanation in the same language as the instruction>"}}
+
+Add "format" to convert_date or fillna only when the instruction says how the dates are written now.
+Never guess it, and never use it for the format the user wants to get.
 
 JSON:"""
 
-    action = _extract_json_object(llm.invoke(llm_prompt))
+    raw = get_llm().invoke(llm_prompt)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
+    action = _extract_json_object(raw)
     if action is None:
         raise ValidationError("Could not interpret the instruction. Please rephrase and try again.")
 
     action_type = action.get("action")
-    if action_type == "unsupported":
-        raise ValidationError(action.get("reason", "Unsupported operation."))
-
-    requested_name = action.get("old_name" if action_type == "rename" else "column")
-    if isinstance(requested_name, (int, float)) and not isinstance(requested_name, bool):
-        requested_name = str(requested_name)
-    column = None
-    if isinstance(requested_name, str):
-        if requested_name in df.columns:
-            column = requested_name
+    if action_type == "rename":
+        column = _correction_column(original, action.get("old_name"))
+        new_name = _model_column_name(action.get("new_name"))
+        if not isinstance(new_name, str) or not new_name.strip():
+            raise ValidationError("Enter a non-empty new column name.")
+        new_name = new_name.strip()
+        if column == new_name:
+            raise ValidationError(f"Column '{column}' is already named '{new_name}'.")
+        df = _rename_dataframe_column(original, column, new_name)
+    elif action_type == "drop":
+        column = _correction_column(original, action.get("column"))
+        df = _drop_dataframe_column(original, column)
+    elif action_type in ("convert_date", "fillna"):
+        column = _correction_column(original, action.get("column"))
+        df = original.copy()
+        if action_type == "convert_date":
+            df[column] = _corrected_dates(original[column], action.get("format"))
         else:
-            name_lower = requested_name.lower()
-            column = next((c for c in columns if c.lower() == name_lower), None)
-    if column is not None:
-        if action_type == "rename":
-            new_name = action.get("new_name", "")
-            if isinstance(new_name, (int, float)) and not isinstance(new_name, bool):
-                new_name = str(new_name)
-            df = _rename_dataframe_column(df, column, new_name)
-        elif action_type == "drop":
-            df = _drop_dataframe_column(df, column)
-        elif action_type == "convert_date":
-            try:
-                df[column] = pd.to_datetime(df[column], errors="coerce")
-            except Exception:
-                pass
-        elif action_type == "fillna":
-            try:
-                df[column] = df[column].fillna(action.get("value", ""))
-            except Exception:
-                pass
+            df[column] = _filled_column(original[column], action.get("value"), action.get("format"))
+        if df[column].equals(original[column]):
+            raise ValidationError(f"The correction made no changes to column '{column}'.")
+    else:
+        reason = action.get("reason")
+        if action_type == "unsupported" and isinstance(reason, str) and reason.strip():
+            raise ValidationError(reason)
+        raise ValidationError("Unsupported correction. Try renaming, deleting, converting to dates, or filling empty values.")
 
-    _update_session_dataframe(session, df)
+    with session.setdefault("edit_lock", threading.Lock()):
+        if session["df"] is not original:
+            raise ValidationError("The columns changed while the correction was being prepared. Try again.")
+        result = _update_session_dataframe(session, df, deadline=deadline)
     logger.info("Correction applied | session=%s | action=%s", session_id, action_type)
-
-    return _build_response(session)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -719,12 +901,13 @@ def rename_column(session_id: str, old_name: str, new_name: str) -> dict:
     if session["source_type"] not in ("csv", "xlsx"):
         raise ValidationError("Column rename is only supported for CSV and Excel sources.")
 
-    df: pd.DataFrame = session["df"]
-    if old_name not in df.columns:
-        raise ValidationError(f"Column '{old_name}' not found.")
-    _update_session_dataframe(session, _rename_dataframe_column(df, old_name, new_name))
+    with session.setdefault("edit_lock", threading.Lock()):
+        df: pd.DataFrame = session["df"]
+        if old_name not in df.columns:
+            raise ValidationError(f"Column '{old_name}' not found.")
+        result = _update_session_dataframe(session, _rename_dataframe_column(df, old_name, new_name))
     logger.info("Column renamed | session=%s | %s -> %s", session_id, old_name, new_name)
-    return _build_response(session)
+    return result
 
 
 def drop_column(session_id: str, column_name: str) -> dict:
@@ -734,12 +917,13 @@ def drop_column(session_id: str, column_name: str) -> dict:
     if session["source_type"] not in ("csv", "xlsx"):
         raise ValidationError("Column drop is only supported for CSV and Excel sources.")
 
-    df: pd.DataFrame = session["df"]
-    if column_name not in df.columns:
-        raise ValidationError(f"Column '{column_name}' not found.")
-    _update_session_dataframe(session, _drop_dataframe_column(df, column_name))
+    with session.setdefault("edit_lock", threading.Lock()):
+        df: pd.DataFrame = session["df"]
+        if column_name not in df.columns:
+            raise ValidationError(f"Column '{column_name}' not found.")
+        result = _update_session_dataframe(session, _drop_dataframe_column(df, column_name))
     logger.info("Column dropped | session=%s | col=%s", session_id, column_name)
-    return _build_response(session)
+    return result
 
 
 def persist_csv_session(session_id: str) -> str:

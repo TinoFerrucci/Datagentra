@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import sqlite3
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +11,8 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+
+from tests.test_data_loader import REJECTED_CORRECTIONS, REJECTED_DATES
 
 
 def _make_test_engine():
@@ -481,6 +484,292 @@ def test_upload_fix_renames_column(client):
 def test_upload_fix_invalid_session_returns_422(client):
     resp = client.post("/api/upload/fix", json={"session_id": "bad-id-xyz", "prompt": "rename x to y"})
     assert resp.status_code == 422
+
+
+@pytest.fixture
+def correction_upload(client, request):
+    extension = getattr(request, "param", "csv")
+    content = b"date,amount,label\n2026-01-02,1.5,a\n,,b\n"
+    if extension == "xlsx":
+        buffer = io.BytesIO()
+        pd.read_csv(io.BytesIO(content)).to_excel(buffer, index=False)
+        content = buffer.getvalue()
+    response = client.post("/api/upload", files={"file": (f"fix.{extension}", content)})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(("action", "column", "dtype", "cell"), [
+    ({"action": "rename", "old_name": "label", "new_name": "name"}, "name", "VARCHAR", "b"),
+    ({"action": "drop", "column": "label"}, "label", None, None),
+    ({"action": "convert_date", "column": "date"}, "date", "DATE", "2026-01-02T00:00:00"),
+    ({"action": "fillna", "column": "amount", "value": "0"}, "amount", "FLOAT", 0),
+])
+@pytest.mark.parametrize("correction_upload", ["csv", "xlsx"], indirect=True)
+def test_upload_fix_returns_updated_columns_and_rows(client, correction_upload, action, column, dtype, cell):
+    on_loop = []
+
+    def respond(_prompt):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+        return f"Result:\n<think>reasoning</think>\n```json\n{json.dumps(action)}\n```\nDone."
+
+    llm = MagicMock()
+    llm.invoke.side_effect = respond
+    with patch("app.llm_provider._llm_instance", llm):
+        response = client.post("/api/upload/fix", json={
+            "session_id": correction_upload["session_id"], "prompt": "Update the column",
+        })
+    assert response.status_code == 200, response.text
+    assert on_loop == [False]
+    data = response.json()
+    if dtype is None:
+        assert column not in data["columns_info"]
+        assert all(column not in row for row in data["preview_rows"])
+    else:
+        assert data["columns_info"][column]["dtype"] == dtype
+        row = 0 if action["action"] == "convert_date" else 1
+        assert data["preview_rows"][row][column] == cell
+    if action["action"] == "rename":
+        assert "label" not in data["columns_info"]
+
+
+@pytest.mark.parametrize(("response", "detail"), [
+    ('{"action":"drop","column":"missing"}', "not found"),
+    ('{"action":"convert_date","column":"label"}', "could not be converted"),
+    ('{"action":"fillna","column":"amount","value":"unknown"}', "numeric"),
+    ('{"action":"fillna","column":"label","value":"unknown"}', "no empty values"),
+    ('{"action":"rename","old_name":"label","new_name":" "}', "non-empty"),
+    ('{"action":"rename","old_name":"label","new_name":"amount"}', "already exists"),
+    ('{"action":"rename","old_name":"label","new_name":"label"}', "already named"),
+    ('{"action":"sort"}', "Unsupported correction"),
+    ('{"action":"unsupported","reason":"Sorting is unavailable."}', "Sorting is unavailable"),
+    ('```json\ninvalid {"action":"drop","column":"label"}\n```', "Could not interpret"),
+])
+def test_upload_fix_returns_validation_errors(client, correction_upload, response, detail):
+    llm = _make_mock_llm([response])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": correction_upload["session_id"], "prompt": "Update the column",
+        })
+    assert result.status_code == 422, result.text
+    assert detail in result.json()["detail"]
+
+
+@pytest.mark.parametrize(("content", "response", "detail"), [
+    *REJECTED_CORRECTIONS,
+    *(
+        ("\n".join(["date", *(f'"{date}"' for date in dates)]).encode(), '{"action":"convert_date","column":"date"}', detail)
+        for dates, detail in REJECTED_DATES
+    ),
+])
+def test_upload_fix_explains_every_rejection(client, content, response, detail):
+    from app.data_loader import get_session
+
+    upload = client.post("/api/upload", files={"file": ("data.csv", content)})
+    assert upload.status_code == 200, upload.text
+    session = get_session(upload.json()["session_id"])
+    original = session["df"]
+    with patch("app.llm_provider._llm_instance", _make_mock_llm([response])):
+        result = client.post("/api/upload/fix", json={
+            "session_id": session["session_id"], "prompt": "Update the column",
+        })
+    assert result.status_code == 422, result.text
+    assert detail in result.json()["detail"]
+    assert session["df"] is original
+
+
+def test_upload_fix_rejects_converting_a_date_column_again(client, upload_with_empty_date):
+    llm = _make_mock_llm(['{"action":"convert_date","column":"date"}'])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": upload_with_empty_date, "prompt": "Convert date",
+        })
+    assert result.status_code == 422, result.text
+    assert "made no changes" in result.json()["detail"]
+
+
+def test_upload_fix_rejects_a_table_edited_while_the_model_responds(client, correction_upload):
+    session_id = correction_upload["session_id"]
+    llm = MagicMock()
+
+    def respond(_prompt):
+        edited = client.post("/api/upload/drop-column", json={"session_id": session_id, "column_name": "label"})
+        assert edited.status_code == 200, edited.text
+        return '{"action":"drop","column":"date"}'
+
+    llm.invoke.side_effect = respond
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={"session_id": session_id, "prompt": "Drop date"})
+    assert result.status_code == 422, result.text
+    assert "The columns changed" in result.json()["detail"]
+
+
+@pytest.mark.parametrize(("value", "stored"), [("false", 0), (True, 1)])
+def test_upload_fix_filled_flags_can_be_queried(client, tmp_path, monkeypatch, value, stored):
+    from app import main
+
+    monkeypatch.setattr("app.data_loader.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    monkeypatch.setattr(main, "_active_source", {"id": "sqlite_default", "type": "sqlite"})
+    upload = client.post("/api/upload", files={"file": ("flags.csv", b"id,flag\n1,True\n2,\n3,False\n")})
+    session_id = upload.json()["session_id"]
+    llm = _make_mock_llm([json.dumps({"action": "fillna", "column": "flag", "value": value})])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={"session_id": session_id, "prompt": "Fill the empty flag"})
+    assert result.status_code == 200, result.text
+    assert [row["flag"] for row in result.json()["preview_rows"]] == [True, bool(stored), False]
+    assert client.post("/api/upload/confirm", json={"source_id": session_id}).status_code == 200
+    rows, _ = _ask_rows(client, monkeypatch, "/api/ask", "SELECT flag, typeof(flag) FROM flags ORDER BY id")
+    assert rows == [[1, "integer"], [stored, "integer"], [0, "integer"]]
+
+
+@pytest.mark.parametrize(("dates", "expected"), [
+    ("03/04/2026\n13/04/2026\n05/04/2026\n", ["2026-04-03", "2026-04-13", "2026-04-05"]),
+    ("01.02.2026\n", "ambiguous day/month order"),
+    ("13/04/2026\n04/13/2026\n", "mixes day/month and month/day"),
+    ("5-7\n3-4\n", "four-digit year"),
+    ("Jan\nFeb\n", "four-digit year"),
+])
+def test_upload_fix_validates_date_order(client, dates, expected):
+    upload = client.post("/api/upload", files={"file": ("dates.csv", f"date\n{dates}".encode())})
+    assert upload.status_code == 200, upload.text
+    llm = _make_mock_llm(['{"action":"convert_date","column":"date"}'])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": upload.json()["session_id"], "prompt": "Convert date",
+        })
+    if isinstance(expected, str):
+        assert result.status_code == 422, result.text
+        assert expected in result.json()["detail"]
+    else:
+        assert result.status_code == 200, result.text
+        assert [row["date"] for row in result.json()["preview_rows"]] == [f"{date}T00:00:00" for date in expected]
+
+
+@pytest.fixture(params=["csv", "xlsx"])
+def upload_with_empty_date(client, request):
+    extension = request.param
+    content = b"id,date\n1,2026-01-02\n2,\n"
+    if extension == "xlsx":
+        buffer = io.BytesIO()
+        pd.read_csv(io.BytesIO(content), parse_dates=["date"]).to_excel(buffer, index=False)
+        content = buffer.getvalue()
+    upload = client.post("/api/upload", files={"file": (f"dated.{extension}", content)})
+    assert upload.status_code == 200, upload.text
+    data = upload.json()
+    if extension == "csv":
+        llm = _make_mock_llm(['{"action":"convert_date","column":"date"}'])
+        with patch("app.llm_provider._llm_instance", llm):
+            converted = client.post("/api/upload/fix", json={
+                "session_id": data["session_id"], "prompt": "Convert date",
+            })
+        assert converted.status_code == 200, converted.text
+        data = converted.json()
+    assert data["columns_info"]["date"]["dtype"] == "DATE"
+    return data["session_id"]
+
+
+@pytest.mark.parametrize("value", ["N/A", "unknown", 0, True, "01/02/2026", "Jan", "2026-02-30", "2026-04-03T12:00:00Z"])
+def test_upload_fix_rejects_invalid_date_fill_values(client, upload_with_empty_date, value):
+    from app.data_loader import get_session
+
+    session = get_session(upload_with_empty_date)
+    original = session["df"]
+    original_preview = session["preview_rows"]
+    llm = _make_mock_llm([json.dumps({"action": "fillna", "column": "date", "value": value})])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": upload_with_empty_date, "prompt": "Fill the empty date",
+        })
+    assert result.status_code == 422, result.text
+    assert "requires an unambiguous date" in result.json()["detail"]
+    assert session["df"] is original
+    assert session["preview_rows"] is original_preview
+    assert pd.isna(session["df"].loc[1, "date"])
+
+
+@pytest.mark.parametrize(("value", "date_format", "expected"), [
+    ("2026-04-03", None, "2026-04-03"),
+    ("13/04/2026", None, "2026-04-13"),
+    ("15-Jan-2026", None, "2026-01-15"),
+    ("20260115", None, "2026-01-15"),
+    ("03/04/2026", "DD/MM/YYYY", "2026-04-03"),
+    ("03/04/2026", "MM/DD/YYYY", "2026-03-04"),
+])
+def test_upload_fix_filled_dates_can_be_queried(client, upload_with_empty_date, tmp_path, monkeypatch, value, date_format, expected):
+    from app import main
+
+    monkeypatch.setattr("app.data_loader.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(main.limiter, "enabled", False)
+    monkeypatch.setattr(main, "_active_source", {"id": "sqlite_default", "type": "sqlite"})
+    action = {"action": "fillna", "column": "date", "value": value, "format": date_format}
+    llm = _make_mock_llm([json.dumps(action)])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": upload_with_empty_date, "prompt": "Fill the empty date",
+        })
+    assert result.status_code == 200, result.text
+    assert result.json()["columns_info"]["date"]["dtype"] == "DATE"
+    assert result.json()["preview_rows"][1]["date"] == f"{expected}T00:00:00"
+    assert client.post("/api/upload/confirm", json={"source_id": upload_with_empty_date}).status_code == 200
+    rows, source = _ask_rows(client, monkeypatch, "/api/ask", "SELECT date(date) AS date FROM dated ORDER BY id")
+    assert rows == [["2026-01-02"], [expected]]
+    assert source == upload_with_empty_date
+
+
+@pytest.mark.parametrize(("error", "status", "message"), [
+    (RuntimeError("Error code: 401"), 401, "INVALID_API_KEY_MESSAGE"),
+    (RuntimeError("Connection refused"), 503, "_CONNECTION_MESSAGE"),
+])
+def test_upload_fix_formats_provider_errors(client, correction_upload, error, status, message):
+    from app import main
+
+    llm = MagicMock()
+    llm.invoke.side_effect = error
+    with patch("app.llm_provider._llm_instance", llm):
+        response = client.post("/api/upload/fix", json={
+            "session_id": correction_upload["session_id"], "prompt": "Update the column",
+        })
+    assert response.status_code == status, response.text
+    assert response.json() == {"detail": getattr(main, message)}
+
+
+def test_upload_fix_returns_a_timeout_error(client, correction_upload, monkeypatch):
+    monkeypatch.setattr("app.main._UPLOAD_CORRECTION_TIMEOUT", 0)
+    llm = _make_mock_llm(['{"action":"drop","column":"label"}'])
+    with patch("app.llm_provider._llm_instance", llm):
+        response = client.post("/api/upload/fix", json={
+            "session_id": correction_upload["session_id"], "prompt": "Drop label",
+        })
+    assert response.status_code == 504
+    assert "timed out" in response.json()["detail"]
+
+
+def test_upload_fix_rejects_a_blank_instruction(client, correction_upload):
+    with patch("app.llm_provider.get_llm") as model:
+        response = client.post("/api/upload/fix", json={
+            "session_id": correction_upload["session_id"], "prompt": "   ",
+        })
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Describe a correction before applying it."
+    model.assert_not_called()
+
+
+def test_upload_fix_rejects_sqlite(client, simple_sqlite_bytes):
+    upload = client.post("/api/upload", files={"file": ("data.db", simple_sqlite_bytes)})
+    assert upload.status_code == 200, upload.text
+    with patch("app.llm_provider.get_llm") as model:
+        response = client.post("/api/upload/fix", json={
+            "session_id": upload.json()["session_id"], "prompt": "Drop label",
+        })
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Corrections are only supported for CSV and Excel sources."
+    model.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
