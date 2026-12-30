@@ -135,6 +135,14 @@ def _extract_json_object(raw: str, key: str) -> dict | None:
             return None
         return value if isinstance(value, dict) else None
 
+    # A response that is only JSON may hold backticks inside its values.
+    try:
+        value = json.loads(cleaned.strip())
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        return value
+
     # A block that opens straight into JSON wins; then the JSON outside the blocks is weighed against a
     # block that introduces its object, which may be an example. A block that does not open with JSON
     # or an introduction to it is rejected whole and never searched inside, even without its closing fence.

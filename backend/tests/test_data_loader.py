@@ -1213,7 +1213,7 @@ REJECTED_CORRECTIONS = [
     (_REJECTION_CSV, '{"action":"dr```text\nexample\n```op","column":"date"}', "Could not interpret"),
     (_REJECTION_CSV, 'not JSON', "Could not interpret"),
     (_REJECTION_CSV, '```json\nAn explanation: {"action":"drop","column":"date"}\n```', "Could not interpret"),
-    (_REJECTION_CSV, '{"action":"convert_date","column":"date","format":"%d/%m/%Y"}', "date format must be"),
+    (b"date\n03/04/2026\n", '{"action":"convert_date","column":"date","format":"%d/%m/%Y"}', "date format must be"),
     (b"date\n13/04/2026\n", '{"action":"convert_date","column":"date","format":"MM/DD/YYYY"}', "not MM/DD/YYYY"),
     (b"notes,id\n,1\n,2\n", '{"action":"convert_date","column":"notes"}', "no values to convert"),
     (b"due {date}\nbad\n", '{"action":"convert_date","column":"due {date}"}', "for example 'bad'"),
@@ -1949,3 +1949,107 @@ def test_tsv_keeps_a_wider_blank_header_above_a_blank_row():
 def test_tsv_blank_header_width_comes_from_all_sampled_rows(data):
     result = load_csv(f"\t\t\n\t\n{data}".encode(), "data.tsv", separator="tab")
     assert list(result["columns_info"]) == ["Unnamed: 0", "Unnamed: 1", "Unnamed: 2"]
+
+
+def _correct(content, action):
+    session_id = load_csv(content, "data.csv")["session_id"]
+    with patch("app.llm_provider._llm_instance", _mock_llm(json.dumps(action))):
+        apply_correction(session_id, "Update the column")
+    return get_session(session_id)["df"]
+
+
+def _dates_csv(*cells):
+    return pd.DataFrame({"date": cells, "id": range(len(cells))}).to_csv(index=False).encode()
+
+
+@pytest.mark.parametrize("cell", [
+    "2026-04-03 10:00-12:00", "13/04/2026 10:00-12:00", "2026-04-03 10-12", "2026-04-03 10:00 - 12:00",
+    "2026-04-03 10:00 PM-11:00", "2026-01-01 09:30, 11:00", "09:30 2026-01-01 11:00", "15 Jan 2026 10-12",
+    "2026-04-03 9am-11", "2026-04-03 9 AM-11", "2026-04-03 9 AM -11", "2026-04-03 10 AM -12",
+    "2026-04-03 10:00 -12", "2026-04-03 10:00 -12:00", "2026-04-03 10:00 -1200", "2026-04-03 10:00:00 AM -12",
+    "2026-04-03 - 10:00-12:00",
+])
+def test_correction_rejects_more_than_one_time(cell):
+    with pytest.raises(ValidationError, match="could not be converted"):
+        _correct(_dates_csv(cell), {"action": "convert_date", "column": "date"})
+
+
+@pytest.mark.parametrize(("cell", "expected"), [
+    ("January 15th, 2026", "2026-01-15 00:00:00"),
+    ("Thu, 15 Jan 2026", "2026-01-15 00:00:00"),
+    ("1/15/2026 14:30", "2026-01-15 14:30:00"),
+    ("25/12/2026 09:00", "2026-12-25 09:00:00"),
+    ("Jan 15, 2026 at 2 PM", "2026-01-15 14:00:00"),
+    ("2026-04-03T10", "2026-04-03 10:00:00"),
+    # A time zone is kept as UTC, which is what SQLite can hold.
+    ("2026-04-03 10:00:00-05:00", "2026-04-03 15:00:00+00:00"),
+    ("2026-04-03T10:00-05:00", "2026-04-03 15:00:00+00:00"),
+    ("2026-04-03 10:00 -0500", "2026-04-03 15:00:00+00:00"),
+    ("03/04/2026 00:30:00+02:00", "2026-04-02 22:30:00+00:00"),
+    ("2026-04-03 10:00:00-05", "2026-04-03 15:00:00+00:00"),
+    ("2026-04-03 10:00:00 AM -05:00", "2026-04-03 15:00:00+00:00"),
+    ("2026-04-03 10:00 GMT-05:00", "2026-04-03 15:00:00+00:00"),
+    ("2026-04-03T10-05", "2026-04-03 15:00:00+00:00"),
+    ("2026-04-03T100000-0500", "2026-04-03 15:00:00+00:00"),
+    ("Thu Jan 15 10:00:00 2026", "2026-01-15 10:00:00"),
+    ("2026-04-03 - 14:30", "2026-04-03 14:30:00"),
+    ("15/01/2026 - 14:30", "2026-01-15 14:30:00"),
+])
+def test_correction_reads_one_time_with_its_zone(cell, expected):
+    action = {"action": "convert_date", "column": "date"}
+    if cell.startswith("03/04"):
+        action["format"] = "DD/MM/YYYY"
+    assert str(_correct(_dates_csv(cell), action)["date"][0]) == expected
+
+
+@pytest.mark.parametrize(("cell", "date_format", "expected"), [
+    ("Jan 5, 2026", "", "2026-01-05"),
+    ("Jan 5, 2026", "MMM D, YYYY", "2026-01-05"),
+    ("13/4/2026", "D/M/YYYY", "2026-04-13"),
+    ("3/4/2026", "D/M/YYYY", "2026-04-03"),
+    ("03/\u00a004/2026", "DD/MM/YYYY", "2026-04-03"),
+])
+def test_correction_reads_the_format_only_when_it_is_needed(cell, date_format, expected):
+    action = {"action": "convert_date", "column": "date", "format": date_format}
+    assert str(_correct(_dates_csv(cell), action)["date"][0].date()) == expected
+
+
+@pytest.mark.parametrize(("cell", "date_format", "message"), [
+    ("03/\u00a004/2026", None, "ambiguous day/month order"),
+    ("03/04/2026", "DD/MM/YYYY or MM/DD/YYYY", "date format must be"),
+])
+def test_correction_does_not_guess_the_order(cell, date_format, message):
+    with pytest.raises(ValidationError, match=message):
+        _correct(_dates_csv(cell), {"action": "convert_date", "column": "date", "format": date_format})
+
+
+@pytest.mark.parametrize("cells", [(20260115, 20260102), (20260115, None, 20260102)])
+def test_correction_converts_columns_of_compact_date_numbers(cells):
+    converted = _correct(_dates_csv(*cells), {"action": "convert_date", "column": "date"})["date"]
+    assert [str(value.date()) for value in converted.dropna()] == ["2026-01-15", "2026-01-02"]
+
+
+@pytest.mark.parametrize("name", ["rename", "drop"])
+def test_correction_selects_a_blank_header_by_its_exact_name(name):
+    action = {"action": name, "column": " ", "old_name": " ", "new_name": "city"}
+    df = _correct(b" ,price\nA,1\n", action)
+    assert list(df.columns) == (["city", "price"] if name == "rename" else ["price"])
+
+
+def test_correction_rejects_an_empty_column_fill_that_sqlite_cannot_hold():
+    action = {"action": "fillna", "column": "notes", "value": 9223372036854775808}
+    with pytest.raises(ValidationError, match="incompatible"):
+        _correct(b"notes,id\n,1\n,2\n", action)
+
+
+def test_correction_prompt_shows_a_date_fill_with_its_format():
+    llm = _mock_llm('{"action":"drop","column":"col2"}')
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(_make_rename_session(), "Drop col2")
+    prompt = llm.invoke.call_args.args[0]
+    assert any('"fillna"' in line and '"format"' in line for line in prompt.splitlines())
+
+
+def test_correction_reads_plain_json_with_backticks_in_a_value():
+    df = _correct(b"a,b\n1,2\n", {"action": "rename", "old_name": "a", "new_name": "x ``` y"})
+    assert list(df.columns) == ["x ``` y", "b"]
