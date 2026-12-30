@@ -863,12 +863,23 @@ def resolve_source_name(session_id: str | None) -> str:
 
     for connection in list_external_connections():
         if connection["id"] == session_id and (name := connection["name"].strip()):
+            default = f"{connection['type']}://{connection['host']}:{connection['port']}/{connection['database']}"
+            # The default name is built without credentials, and '?' or '#' can be part of its database.
+            if name == default:
+                return name
             # Check the whole label before trimming a URL, since its delimiters can be part of a password.
-            if (
-                (":" in name and "@" in name)
-                or re.search(r"\S@\S|\b(?:user(?:name|[ _]+id)?|uid|password|passwd|pwd)\s*=", name, re.IGNORECASE)
+            if re.search(
+                r":\s*[^\s@][^@]*@\S"  # user:password@host
+                r"|[^\s/@]/[^\s@]+@\S"  # user/password@database
+                r"|\S@[^\s/:]+[/:]"  # user@host/database or user@host:port
+                # account:password, only for usual accounts since 'Sales:EU' is a name; 3306 and 5432 are ports
+                r"|(?<![\w.-])(?:admin(?:istrator)?|root|sa|postgres|mysql|mariadb):(?!//|(?:3306|5432)\b)\S"
+                # key=value, also PGUSER= or DB_PASSWORD=; a user followed by ':' alone is not a secret
+                r"|(?<![a-z])(?:pg)?(?:(?:user(?:name|[ _]+id)?|uid)\s*=|(?:password|passwd|pwd)\s*[=:])"
+                r"|\b(?:mysql|mariadb).*\s(?-i:-p)\S",  # -P is the port
+                name, re.IGNORECASE,
             ):
-                return f"{connection['type']}://{connection['host']}:{connection['port']}/{connection['database']}"
+                return default
             url = re.match(r"^[a-zA-Z][\w+.-]*://[^?#]*", name)
             return url[0] if url else name
 

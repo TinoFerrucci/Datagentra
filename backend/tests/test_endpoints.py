@@ -263,6 +263,86 @@ def test_ask_uses_safe_source_name_for_pasted_credentials(client, ask_model, mon
     assert stored["source_name"] == "postgres://catalog.test:5432/products"
 
 
+@pytest.mark.parametrize("name", [
+    "user=u", "username=u", "user id=u", "uid=u", "password=p", "passwd=p", "pwd=p",
+    "Server=h;Uid=u;Pwd=p",
+    "Prod (user: admin, password: s3cret)",
+    "user: admin password: s3cret",
+    "admin:s3cret",
+    "root:s3cret",
+    "PGUSER=admin PGPASSWORD=s3cret",
+    "PGPASSWORD=s3cret psql -h db",
+    "host=h DB_USER=u DB_PASSWORD=p",
+    "mysql -u admin -ps3cret",
+    "user@host:5432",
+    "Prod admin:s3cret@host",
+    "PGUSER=admin",
+    "admin: s3cret@db",
+    "admin/s3cret@db",
+    "Prod admin:s3cret",
+    "Prod (admin:s3cret)",
+    "administrator:s3cret",
+    "sa:s3cret",
+    "postgres:s3cret",
+    "mysql:s3cret",
+    "mariadb:s3cret",
+    "mariadb -u admin -ps3cret",
+    "mysqldump -u admin -ps3cret",
+])
+def test_source_name_hides_credentials(monkeypatch, test_engine, name):
+    from app.agent import resolve_source_name
+
+    _register_test_connection(monkeypatch, test_engine, "postgres_ab12cd34", "postgres", name)
+
+    assert resolve_source_name("postgres_ab12cd34") == "postgres://catalog.test:5432/products"
+
+
+@pytest.mark.parametrize(("name", "shown"), [
+    ("Sales@EU", "Sales@EU"),
+    ("analytics@prod", "analytics@prod"),
+    ("Ventas: equipo @ norte", "Ventas: equipo @ norte"),
+    ("Sales: EU @ HQ", "Sales: EU @ HQ"),
+    ("mysql -h db -P3306", "mysql -h db -P3306"),
+    ("localhost:5432", "localhost:5432"),
+    ("db.internal:5432/ventas", "db.internal:5432/ventas"),
+    ("Ventas:2024", "Ventas:2024"),
+    ("Sales:EU", "Sales:EU"),
+    ("jdbc:postgresql://host:5432/db", "jdbc:postgresql://host:5432/db"),
+    ("jdbc:mysql://host/db", "jdbc:mysql://host/db"),
+    ("postgres:5432", "postgres:5432"),
+    ("mysql:3306/ventas", "mysql:3306/ventas"),
+    ("mysql/ventas", "mysql/ventas"),
+    ("sysadmin:EU", "sysadmin:EU"),
+    ("Liquid: ventas", "Liquid: ventas"),
+    ("Druid: métricas", "Druid: métricas"),
+    ("GUID: clientes", "GUID: clientes"),
+    ("GUID=clientes", "GUID=clientes"),
+    ("Ventas por user: norte", "Ventas por user: norte"),
+    ("postgres://host/db?token=abc", "postgres://host/db"),
+    ("postgres://host/db#token=abc", "postgres://host/db"),
+])
+def test_source_name_keeps_names_without_credentials(monkeypatch, test_engine, name, shown):
+    from app.agent import resolve_source_name
+
+    _register_test_connection(monkeypatch, test_engine, "postgres_ab12cd34", "postgres", name)
+
+    assert resolve_source_name("postgres_ab12cd34") == shown
+
+
+@pytest.mark.parametrize("database_name", ["ventas#2", "ventas?2"])
+def test_source_name_keeps_whole_default_name(monkeypatch, test_engine, database_name):
+    from app import database
+    from app.agent import resolve_source_name
+
+    monkeypatch.setattr(database, "_external_connections", {})
+    monkeypatch.setattr(database, "_make_readonly_engine", lambda url: test_engine)
+    database.register_external_connection(
+        "postgres_ab12cd34", "postgres", "db", 5432, database_name, "test_user", "test_password", ""
+    )
+
+    assert resolve_source_name("postgres_ab12cd34") == f"postgres://db:5432/{database_name}"
+
+
 def test_ask_returns_required_fields(test_engine):
     mock_llm = _make_mock_llm([
         _PLAN_DEFAULT,
