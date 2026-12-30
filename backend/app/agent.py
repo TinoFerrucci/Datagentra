@@ -95,27 +95,63 @@ def _format_history(history: list[dict]) -> str:
 _JSON_BARE_BLOCK_START = re.compile(
     r"(?:[ \t]*+(?:[\w+.-]*+|application/json|(?:json[c5]?+[ \t]++)?+(?:[\w-]++=\"[^\"\n]*+\"|\{[.#][^{}\n]*+\}))"
     r"[ \t\r]*+\n\s*+"
-    r"|\s*+(?:json[c5]?+|application/json|\[json\]|\(json\))?+\s*+)(?=\{)",
+    r"|\s*+(?:json[c5]?+|application/json|\[json\]|\(json\))?+\s*+)(?=\{(?![.#]))",
     re.IGNORECASE,
 )
 # What else may precede the object in a fenced block; anything else is taken for code.
 # Quantifiers are possessive where giving characters back cannot help, so long blank lines stay fast.
 _JSON_BLOCK_START = re.compile(
-    # The object on a later line: the opening line may end in a comment or have {.class} or {#id} attributes;
-    # after it, only blank, comment or "json" lines.
-    r"(?:(?:[ \t]*+(?:json[c5]?+[ \t]*+)?+(?://|#)[^\n]*+|(?:[^{\n]|\{[.#][^{}\n]*+\})*+)\n"
+    # The object on a later line: the opening line may only have words, tags, {.class} or {#id} attributes
+    # and a final comment; after it, only blank, comment or "json" lines.
+    r"(?:(?:[ \t]*+(?:\w[\w-]*+=\"[^\"\n]*+\"|(?!//)[\w+./-]++|\[\w*+\]|\(\w*+\)|\{[.#][^{}\n]*+\}))*+"
+    r"[ \t]*+(?:(?://|#)[^\n]*+|\r)?+\n"
     r"(?:[ \t]*+(?:(?://|#)[^\n]*+|json[ \t]*+\r?+|\r)?+\n)*+[^\S\n]*+"
-    # The object after a list number ("1)") or words and a colon ("Result:", "For column b:") without a
-    # negation ("Do not apply this:") or a leading article ("An explanation:"), on the opening line or after
-    # one that is empty or says "json".
-    r"|(?:(?:[ \t]*+(?:json[ \t]*+)?+\r?\n)*+[ \t]*+(?:\d++\)[ \t]*+|(?:\d++\)[ \t]*+)?+(?:\*\*)?+(?!an?[ \t])"
-    r"(?:(?!(?:not|never|no)\b|\w*?n['’]t\b)[\w'’-]++[ \t,;]*+)++"
-    r"(?:\([^(){}\n]*+\))?+(?:\*\*)?+:(?:\*\*)?+\s*+)"
-    # The object after a tag such as "json", "[JSON]" or "application/json".
-    r"|(?:(?:[ \t]*+\r?\n)++[ \t]*+json|[ \t]*+(?:\[\w*+\]|\(\w*+\)|[\w+./-]*+))[^\S\n]*+))"
+    # The object after a list number ("1)") or words and a colon ("Result:", "For column `b`:") that do not
+    # say it is wrong or an example, on the opening line or after empty, comment or "json" lines.
+    r"|(?:[ \t]*+(?:json[ \t]*+|(?://|#)[^\n]*+)?+\r?+\n)*+[ \t]*+"
+    r"(?:\d++\)[ \t]*+|(?:\d++\)[ \t]*+)?+(?:\*\*)?+"
+    r"(?:(?![\"'`]?+(?:(?:not|never|no(?![ \t]++longer[ \t]++needed[ \t]*+(?:\*\*)?+:)|nunca|jamás|cannot|avoid"
+    r"|bad|wrong|incorrect|example|ejemplo|e\.g|an[ \t]++explanation)\b|pass[ \t]*+;|\w*?n['’]t\b))"
+    r"(?:\"[\w.-]++\"|`[\w.-]++`|[\w'’.-]++)[ \t,;]*+)++"
+    r"(?:\([^(){}\n]*+\))?+(?:\*\*)?+:(?:\*\*)?+\s*+(?:(?://|#)[^\n]*+\n\s*+)*+))"
     r"(?=\{)",
     re.IGNORECASE,
 )
+
+
+# A whole line of prose that says the block after it is not the answer. A longer sentence may mean anything.
+_NOT_TO_RUN_LABEL = re.compile(r"[ \t*]*+(?:do not use|example only)[ \t*]*+:?+[ \t*]*+", re.IGNORECASE)
+# Right after an object, these make it part of a line of code.
+_CODE_SUFFIX = re.compile(r"[\[(]|\.\w")
+# Where an object or a list of them starts; a lone "[" in prose is not one.
+_JSON_CONTAINER_START = re.compile(r"\{|\[(?=\s*+[\[{])")
+_JSON_STRING_OR_BRACKET = re.compile(r'"(?:[^"\\\n]|\\.)*+"|[{}\[\]]')
+
+
+def _json_objects(text: str) -> list[dict] | None:
+    """Objects at the top level of a text, or None when a broken one never closes."""
+    decoder = json.JSONDecoder()
+    objects = []
+    position = 0
+    while start := _JSON_CONTAINER_START.search(text, position):
+        try:
+            value, position = decoder.raw_decode(text, start.start())
+        except json.JSONDecodeError:
+            # Skip it whole: what it holds is not an answer on its own.
+            depth = 0
+            for token in _JSON_STRING_OR_BRACKET.finditer(text, start.start()):
+                depth += {"{": 1, "[": 1, "}": -1, "]": -1}.get(token[0], 0)
+                if not depth:
+                    break
+            if depth:
+                return None
+            position = token.end()
+            continue
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        if isinstance(value, dict):
+            objects.append(value)
+    return objects
 
 
 def _extract_json_object(raw: str, key: str) -> dict | None:
@@ -123,17 +159,6 @@ def _extract_json_object(raw: str, key: str) -> dict | None:
     if not isinstance(raw, str) or not raw:
         return None
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE)
-
-    def parse(text: str) -> dict | None:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1 or end <= start:
-            return None
-        try:
-            value = json.loads(text[start:end + 1])
-        except json.JSONDecodeError:
-            return None
-        return value if isinstance(value, dict) else None
 
     # A response that is only JSON may hold backticks inside its values.
     try:
@@ -143,30 +168,40 @@ def _extract_json_object(raw: str, key: str) -> dict | None:
     if isinstance(value, dict):
         return value
 
-    # A block that opens straight into JSON wins; then the JSON outside the blocks is weighed against a
-    # block that introduces its object, which may be an example. A block that does not open with JSON
-    # or an introduction to it is rejected whole and never searched inside, even without its closing fence.
+    # A block that does not open with JSON or an introduction to it is rejected whole and never
+    # searched inside, even without its closing fence.
     parts = cleaned.split("```")
+    decoder = json.JSONDecoder()
+    answers = []
+    for before, block in zip(parts[::2], parts[1::2], strict=False):
+        if _NOT_TO_RUN_LABEL.fullmatch(before.rstrip().rpartition("\n")[2]):
+            continue
+        if not (start := _JSON_BARE_BLOCK_START.match(block) or _JSON_BLOCK_START.match(block)):
+            continue
+        try:
+            value, end = decoder.raw_decode(block, start.end())
+        except json.JSONDecodeError:
+            continue
+        if _CODE_SUFFIX.match(block, end):
+            continue
+        answers.append(value)
+        # Later objects in the block are never run by themselves, but they can contradict the first.
+        if key in value:
+            if (later := _json_objects(block[end:])) is None:
+                return None
+            answers += [other for other in later if key in other]
+    # Objects outside the blocks are read one by one, so other braces in the prose do not hide them.
+    for part in parts[::2]:
+        if (loose := _json_objects(part)) is None:
+            return None
+        answers += loose
 
-    def from_blocks(pattern: re.Pattern) -> dict | None:
-        for block in parts[1::2]:
-            if start := pattern.match(block):
-                if (value := parse(block[start.end():])) is not None:
-                    return value
-        return None
-
-    if (value := from_blocks(_JSON_BARE_BLOCK_START)) is not None:
-        return value
-    # Do not assemble an action from fragments on opposite sides of a block.
-    candidates = [part for part in parts[::2] if "{" in part]
-    loose = parse(candidates[0]) if len(candidates) == 1 else None
-    block = from_blocks(_JSON_BLOCK_START)
-    if loose is None or block is None:
-        return block if loose is None else loose
     # With two different answers either could be the example, so neither is run.
-    if key in loose and key in block:
-        return loose if loose == block else None
-    return loose if key in loose else block
+    # They are compared as JSON text because Python takes true for 1 and false for 0.
+    marked = [value for value in answers if key in value]
+    if len({json.dumps(value, sort_keys=True) for value in marked}) > 1:
+        return None
+    return next(iter(marked or answers), None)
 
 
 def _normalize_plan(raw_plan: dict | None, question: str) -> dict:
