@@ -686,10 +686,11 @@ def _model_column_name(name: object) -> object:
 
 def _correction_column(df: pd.DataFrame, name: object) -> Any:
     name = _model_column_name(name)
+    # A header can be blank, such as " ": only an exact name selects it.
+    if isinstance(name, str) and name in df.columns:
+        return name
     if not isinstance(name, str) or not name.strip():
         raise ValidationError("The correction must specify a column name.")
-    if name in df.columns:
-        return name
     matches = [col for col in df.columns if str(col).casefold() == name.casefold()]
     if len(matches) == 1:
         return matches[0]
@@ -699,18 +700,62 @@ def _correction_column(df: pd.DataFrame, name: object) -> Any:
 
 
 # How the user can state the order of day and month; YYYY-MM-DD says nothing about it.
-_DAY_FIRST_FORMATS = {"DD/MM/YYYY": True, "MM/DD/YYYY": False, "YYYY/MM/DD": None}
+_STATED_FORMAT = re.compile(
+    r"(?:(DD?[-/. ]MM?)|(MM?[-/. ]DD?))[-/. ]YYYY(?:[ T]HH(?::MM(?::SS)?)?)?|YYYY[-/. ]MM?[-/. ]DD?", re.IGNORECASE
+)
 _DAY_MONTH_YEAR = r"(?<!\d)(\d{1,2})[-/., ]+(\d{1,2})[-/., ]+\d{4}(?!\d)"
+
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_DAY = r"(?<![\d:])\d{1,2}(?:st|nd|rd|th)?"
+_DATE = re.compile(
+    r"(?<!\d)(?:\d{4}[-/. ]\d{1,2}[-/. ]\d{1,2}|\d{4}[-/. ]" + _MONTH + r"[-/. ]\d{1,2}"
+    r"|(?<!:)\d{1,2}[-/., ]+\d{1,2}[-/., ]+\d{4}|\d{8}"
+    rf"|(?:{_DAY}[-/., ]+(?:of )?)?{_MONTH}[-/., ]+(?:{_DAY}[-/., ]+)?\d{{4}})(?!\d)",
+    re.IGNORECASE,
+)
+# What may surround the date: weekday names and at most one time, with its time zone.
+_TIME = (
+    r"(?:\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?: ?[ap]\.?m\.?)?|\d{1,2} ?[ap]\.?m\.?"
+    r"|(?<=T)\d{2}(?:\d{2}(?:\d{2}(?:\.\d+)?)?)?)"
+)
+_ZONE = r"(?: ?(?:Z|UTC|GMT))?(?: ?[+-]\d{2}(?::?\d{2})?)?"
+_FILLER = r"(?:[\s,.()]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*|at |of |T(?=\d))*"
+_ONE_TIME = re.compile(rf"{_FILLER}(?:{_TIME}{_ZONE})?{_FILLER}", re.IGNORECASE)
 _YEAR_FIRST_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+# The end of an interval, as in '10:00-12:00' or '9 AM -11', looks like a negative time zone.
+# These are the forms that can only be a time zone.
+_NEGATIVE_ZONE = re.compile(
+    r"(?:T\d{2}(?::?\d{2}){0,2}(?:\.\d+)?-\d{2}(?::?\d{2})?"
+    r"|:\d{2}:\d{2}(?:[.,]\d+)?(?:-\d{2}(?::?\d{2})?|(?: ?[ap]\.?m\.?)? -\d{2}:?\d{2})"
+    r"|:\d{2}(?: ?[ap]\.?m\.?)? -(?:0\d|10)\d{2}"
+    r"|(?:Z|UTC|GMT) ?-\d{2}(?::?\d{2})?)(?!\d)",
+    re.IGNORECASE,
+)
+# ctime writes the year after the time: 'Thu Jan 15 10:00:00 2026'.
+_CTIME = re.compile(rf"({_MONTH} \d{{1,2}}) (\d{{1,2}}:\d{{2}}:\d{{2}}) (\d{{4}})$", re.IGNORECASE)
 
 
-def _stated_day_first(date_format: object) -> bool | None:
-    if date_format is None:
-        return None
-    key = re.sub(r"[-. ]", "/", date_format.strip().upper())[:10] if isinstance(date_format, str) else ""
-    if key not in _DAY_FIRST_FORMATS:
-        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
-    return _DAY_FIRST_FORMATS[key]
+def _stated_day_first(date_format: object) -> tuple[bool | None, bool]:
+    """Return the order that the format states, and whether it could be read."""
+    if date_format is None or date_format == "":
+        return None, True
+    match = _STATED_FORMAT.fullmatch(date_format.strip()) if isinstance(date_format, str) else None
+    if match is None:
+        return None, False
+    return (True if match[1] else False if match[2] else None), True
+
+
+def _has_one_time(text: str) -> bool:
+    """Tell if nothing but one time goes with the date."""
+    text = _CTIME.sub(r"\1 \3 \2", text)
+    date_match = _DATE.search(text)
+    if date_match is None:
+        return False
+    after = re.sub(r"^ - (?=\d{1,2}:)", " ", text[date_match.end():])  # '2026-04-03 - 14:30'
+    rest = f"{text[:date_match.start()]} {after}"
+    if re.search(r"- ?\d", rest) and not _NEGATIVE_ZONE.search(rest):
+        return False
+    return _ONE_TIME.fullmatch(rest) is not None
 
 
 def _is_complete_date(text: str) -> bool:
@@ -735,17 +780,23 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     """Let pandas read the dates, and reject the ones it would have to guess."""
     if pd.api.types.is_datetime64_any_dtype(series.dtype):
         return series
-    stated = _stated_day_first(date_format)
+    stated, format_read = _stated_day_first(date_format)
     values = pd.Series(series.dropna().unique(), dtype=object)
     if values.empty:
         raise ValidationError(f"Column '{series.name}' has no values to convert to dates.")
-    # Numbers can be codes or amounts: only text and dates are read.
+    # Numbers can be codes or amounts: only text, dates and columns of YYYYMMDD numbers are read.
+    compact = pd.api.types.is_numeric_dtype(series.dtype) and all(
+        10_000_000 <= value <= 99_999_999 and value == int(value) for value in values
+    )
     text = values.map(
-        lambda value: value.isoformat() if isinstance(value, date) else value.strip() if isinstance(value, str) else ""
+        lambda value: str(int(value)) if compact
+        else value.isoformat() if isinstance(value, date)
+        else " ".join(value.split()) if isinstance(value, str)  # also no-break spaces
+        else ""
     ).astype(str)
 
-    year_first = text.str.count(_YEAR_FIRST_DATE)
-    day_month = text.mask(year_first.gt(0)).str.extract(_DAY_MONTH_YEAR).astype(float)
+    year_first = text.str.contains(_YEAR_FIRST_DATE)
+    day_month = text.mask(year_first).str.extract(_DAY_MONTH_YEAR).astype(float)
     needs_order = day_month[0].notna()
     day_first = stated is True or bool(day_month[0].gt(12).any())
     month_first = stated is False or bool(day_month[1].gt(12).any())
@@ -769,22 +820,30 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
 
     # Values that only differ in their digits have the same parts.
     shapes = text.str.replace(r"\d", "0", regex=True)
-    incomplete = [shape for shape, example in text.groupby(shapes).first().items() if not _is_complete_date(example)]
+    rejected = [
+        shape for shape, example in text.groupby(shapes).first().items()
+        if not (_is_complete_date(example) and _has_one_time(example))
+    ]
     has_year = pd.Series([str(day.year) in value for day, value in zip(dates, text, strict=True)])
     unread = values[
-        dates.isna() | shapes.isin(incomplete) | ~has_year | year_first.gt(1)  # two dates are a range
+        dates.isna() | shapes.isin(rejected) | ~has_year
     ]
     if len(unread):
         raise unreadable(f" (for example '{str(unread.iloc[0])[:40]}')")
 
+    ambiguous = not (day_first or month_first) and day_month[0].ne(day_month[1])[needs_order].any()
+    if ambiguous and not format_read:
+        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     if day_first and month_first:
         problem = "mixes day/month and month/day dates" if stated is None else f"has dates that are not {date_format}"
         raise ValidationError(f"Column '{series.name}' {problem}.")
-    if not (day_first or month_first) and day_month[0].ne(day_month[1])[needs_order].any():
+    if ambiguous:
         raise ValidationError(
             f"Column '{series.name}' has an ambiguous day/month order. "
             "Say how its dates are written: DD/MM/YYYY or MM/DD/YYYY."
         )
+    if dates.dt.tz is not None:
+        dates = dates.dt.tz_convert("UTC")  # SQLite keeps the clock time and drops the offset
     return series.map(dates.set_axis(pd.Index(values, dtype=object)))
 
 
@@ -812,9 +871,10 @@ def _filled_column(series: pd.Series, value: object, date_format: object = None)
             raise ValidationError(date_error) from exc
         if (series.dt.tz is None) != (value.tzinfo is None):
             raise ValidationError(f"{date_error} Match the column's time zone.")
+        if value.tzinfo is not None:
+            value = value.tz_convert(series.dt.tz)
     elif series.isna().all():
-        # Without values pandas calls it a numeric column, but there is no type to keep.
-        return pd.Series(value, index=series.index, name=series.name)
+        pass  # pandas calls it a numeric column, but there is no type to keep
     elif pd.api.types.is_numeric_dtype(series.dtype):
         try:
             if isinstance(value, bool):
@@ -834,7 +894,13 @@ def _filled_column(series: pd.Series, value: object, date_format: object = None)
 
     incompatible = f"The fill value is incompatible with the existing values of column '{series.name}'."
     try:
+        if series.isna().all():
+            filled = pd.Series(value, index=series.index, name=series.name)
+            _stored_cells(filled)  # SQLite has no integer beyond 64 bits
+            return filled
         filled = series.fillna(value)
+        if series.dtype == object:
+            filled = filled.astype(object)  # pandas 2 turns True/False with gaps into bool
         kept = filled.dtype.kind == series.dtype.kind
         if kept and series.dtype == object:
             # The type SQLite gives to an object column depends on all its cells.
@@ -889,6 +955,7 @@ Supported actions (use a JSON number for numeric fill values):
 - {{"action": "convert_date", "column": "<exact column name from the list>"}}
 - {{"action": "convert_date", "column": "<exact column name from the list>", "format": "<DD/MM/YYYY or MM/DD/YYYY>"}}
 - {{"action": "fillna", "column": "<exact column name from the list>", "value": 0}}
+- {{"action": "fillna", "column": "<exact column name from the list>", "value": "<date as written>", "format": "<DD/MM/YYYY or MM/DD/YYYY>"}}
 - {{"action": "unsupported", "reason": "<brief explanation in the same language as the instruction>"}}
 
 Add "format" to convert_date or fillna only when the instruction says how the dates are written now.

@@ -700,7 +700,7 @@ async def fix_upload(req: FixRequest):
         if detail := _friendly_llm_error(exc):
             raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
         logger.exception("Upload correction failed")
-        raise HTTPException(status_code=500, detail="Could not apply the correction. Please try again.") from exc
+        raise HTTPException(status_code=500, detail=str(exc)) from exc  # as /api/ask does
 
 
 @app.post("/api/upload/rename-column")

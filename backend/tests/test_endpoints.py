@@ -5,11 +5,13 @@ import asyncio
 import io
 import json
 import sqlite3
+from datetime import time as clock_time
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 from sqlalchemy import create_engine, text
 
 from tests.test_data_loader import REJECTED_CORRECTIONS, REJECTED_DATES
@@ -1347,3 +1349,29 @@ def test_ask_accepts_an_upload_id_while_an_external_source_is_active(
 
     assert rows == [["Mars"]]
     assert source == session_id
+
+
+def test_upload_fix_rejects_a_text_fill_next_to_excel_times(client):
+    workbook, buffer = Workbook(), io.BytesIO()
+    for row in [("time", "id"), (clock_time(9, 30), 1), (None, 2)]:
+        workbook.active.append(row)
+    workbook.save(buffer)
+    upload = client.post("/api/upload", files={"file": ("times.xlsx", buffer.getvalue())})
+    llm = _make_mock_llm(['{"action":"fillna","column":"time","value":"x"}'])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": upload.json()["session_id"], "prompt": "Fill the empty time",
+        })
+    assert result.status_code == 422, result.text
+    assert "incompatible with the existing values" in result.json()["detail"]
+
+
+def test_upload_fix_shows_the_provider_error_like_questions_do(client, correction_upload):
+    llm = MagicMock()
+    llm.invoke.side_effect = ValueError("model 'qwen2.5:7b' not found")
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": correction_upload["session_id"], "prompt": "Update the column",
+        })
+    assert result.status_code == 500
+    assert result.json()["detail"] == "model 'qwen2.5:7b' not found"

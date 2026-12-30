@@ -412,3 +412,37 @@ it('activates SQLite uploads without showing the correction field', async () => 
   expect(activated).not.toContain('Describe a correction')
   expect(fetchData.mock.calls.some(([url]) => new URL(url).pathname === '/api/upload/confirm')).toBe(true)
 })
+
+it.each(['rename', 'drop'])('keeps Apply disabled while a column %s is pending', async (action) => {
+  const uploaded = {
+    session_id: 'csv-preview', source_type: 'csv', filename: 'data.csv',
+    columns_info: { a: { dtype: 'INT', null_pct: 0 }, b: { dtype: 'INT', null_pct: 0 } },
+    preview_rows: [{ a: 1, b: 2 }],
+  }
+  let finish: (response: Response) => void = () => {}
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url).pathname
+    if (path === `/api/upload/${action}-column`) return new Promise<Response>((resolve) => { finish = resolve })
+    return Response.json(path === '/api/upload' ? uploaded : { sources: [], active: null })
+  }))
+  vi.useFakeTimers()
+  const disabledApply = /<button[^>]*type="submit"[^>]*disabled=""/
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([new File(['a,b\n1,2\n'], 'data.csv')])
+  render()
+  correction.change!({ target: { value: 'Drop a' } })
+  expect(render()).not.toMatch(disabledApply)
+  if (action === 'rename') {
+    clicks.get('Rename column')!()
+    render()
+    editName.current!({ target: { value: 'c' } })
+    render()
+  }
+  const pending = clicks.get(action === 'rename' ? 'Confirm rename' : 'Delete column')!()
+  expect(render()).toMatch(disabledApply)
+
+  finish(Response.json(uploaded))
+  await pending
+  expect(render()).not.toMatch(disabledApply)
+})
