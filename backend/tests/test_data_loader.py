@@ -339,6 +339,14 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         # Decimal commas are not row numbers, with or without a unit, when the header has three names.
         b"largo,cm; ancho,cm; precio\n1,5; 2,0\n2,5; 3,0\n",
         b"peso,kg; alto,cm; precio\n1,5 kg; 2,0 cm\n2,5 kg; 3,0 cm\n",
+        # One decimal comma is enough, also after a space, with an exponent or with a squared unit.
+        b"largo,cm; ancho,cm; precio\n1,5; 2,0\n2,5,x\n",
+        b"largo,cm; ancho,cm; precio\n 1,5; 2,0\n 2,5; 3,0\n",
+        b"masa,g; alto,cm; precio\n1,25E+08; 2,0\n2,5e-10; 3,0\n",
+        b"area,m2; alto,cm; precio\n1,5 m2 ; 2,0\n2,5 m2 ; 3,0\n",
+        b"volumen,m3; alto,cm; precio\n1,5 m3; 2,0\n2,5 m3; 3,0\n",
+        # Empty extra fields do not stop the comma from loading the file.
+        b"id;nombre, ciudad, pais\n1;Ana, Madrid, ES\n2;Luis, Bilbao, ES,\n",
         # Numbers that are not 1, 2, 3 do not number the rows.
         b"medidas,alto,ancho; nota; x\n10,20,30; ok\n12,30,40\n",
         b"id,name; surname; alias,price\n101,Ana,10\n102,Perez; Juan,20\n103,Eva,30\n",
@@ -379,6 +387,8 @@ def test_csv_rejects_competing_separators_instead_of_guessing(content):
         ("nombre; alias\tciudad, pais, zona\nAna\tMadrid, ES, Sur\nLuis\tBilbao, ES\n", ["nombre; alias", "ciudad, pais, zona"]),
         ("id,a; b; c,price,stock\n1,x,10,2\n", ["id", "a; b; c", "price", "stock"]),
         ('id;alt, name, qty\n1;2, Bolt, 5\n3;4,"Nut\n', ["id", "alt, name, qty"]),
+        # A row with extra values stops the comma from loading the file.
+        ("id;nombre, ciudad, pais\n1;Ana, Madrid, ES\n2;Luis, Bilbao, ES, norte\n", ["id", "nombre, ciudad, pais"]),
         # One short semicolon row does not take over a tab that already wins.
         ("a;b, c\tx\n1;2\t5\n3;4\t6\n7\t8\n", ["a;b, c", "x"]),
     ],
@@ -2025,6 +2035,15 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
             "3, c, d, e\topen\tEve\n4, f, g\topen\tZoe\n",
             None, ["id, label, notes", "status", "owner"], 4,
         ),
+        # A row number followed by a value that starts with digits is not a decimal comma.
+        ("id,medida; nota; ref,precio\n1,10x20; ok,5\n2,30x40; no,6\n", None, ["id", "medida; nota; ref", "precio"], 2),
+        ("id,age,name; surname; alias\n1,30,Ana\n2,41,Perez; Juan\n", None, ["id", "age", "name; surname; alias"], 2),
+        (
+            "id,date,name; surname; alias\n1,2024-01-05,Ana\n2,2024-02-07,Perez; Juan\n",
+            None, ["id", "date", "name; surname; alias"], 2,
+        ),
+        ("id,age,name; surname; alias\n1,30,Ana\n2,,Perez; Juan\n", None, ["id", "age", "name; surname; alias"], 2),
+        ("id,nombre; apellido; alias,cantidad\n1,25,10\n2,Perez; Juan,20\n", None, ["id", "nombre; apellido; alias", "cantidad"], 2),
     ],
 )
 def test_csv_prefers_the_separator_that_explains_more_rows(content, separator, columns, rows):
