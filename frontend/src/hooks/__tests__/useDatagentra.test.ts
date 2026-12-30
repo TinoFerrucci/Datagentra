@@ -60,6 +60,8 @@ const LOST = {
 let serverSource: { id: string; type: string }
 let askBodies: Record<string, unknown>[]
 let streamEvent: Record<string, unknown>
+let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+let historyA: { id: string; type: string; content: string }[]
 let streamReady: Promise<void>
 let reloadFailure: 'network' | 'http' | null
 let schemaSource: typeof DEFAULT_SOURCE | null
@@ -75,6 +77,8 @@ beforeEach(() => {
   serverSource = DEFAULT_SOURCE
   askBodies = []
   streamEvent = { event: 'error', detail: 'Failed.' }
+  historyA = []
+  stream = undefined
   streamReady = Promise.resolve()
   reloadFailure = null
   schemaSource = null
@@ -85,6 +89,9 @@ beforeEach(() => {
     if (url.endsWith('/api/ask/stream')) {
       askBodies.push(JSON.parse(init?.body as string))
       await streamReady
+      if (askBodies[askBodies.length - 1].conversation_id) {
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }))
+      }
       return new Response(`${JSON.stringify(streamEvent)}\n`)
     }
     const sources = (serverSource === DEFAULT_SOURCE ? [DEFAULT_SOURCE] : [DEFAULT_SOURCE, serverSource])
@@ -94,7 +101,11 @@ beforeEach(() => {
     if (url.endsWith('/api/schema')) {
       response = json({ source_id: sourceId, tables: tables ?? { [sourceId]: { columns: [], row_count: 0 } } })
     }
-    if (url.endsWith('/api/conversations')) response = json({ conversations: [] })
+    if (url.endsWith('/api/conversations')) {
+      response = init?.method === 'POST' ? json({ id: 'C' }) : json({ conversations: [] })
+    }
+    if (url.endsWith('/api/conversations/A')) response = json({ messages: historyA })
+    if (url.endsWith('/api/conversations/B')) response = json({ messages: [{ id: 'b', type: 'user', content: 'Other' }] })
     if (url.endsWith('/api/suggest')) response = suggestionResponse
     if (!init) {
       if (reloadFailure === 'network') throw new TypeError('Failed to fetch')
@@ -398,4 +409,141 @@ it('keeps the source after any other error', async () => {
 
   expect(fetch).toHaveBeenCalledTimes(1)
   expect(render().activeSource).toEqual({ id: 'uploaded-db', type: 'sqlite' })
+})
+
+function emit(event: Record<string, unknown>) {
+  stream!.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`))
+}
+
+const done = { event: 'done', conversation_id: 'A', question: 'Count?', summary: 'Four' }
+const failure = { event: 'error', detail: 'Invalid query', sql: 'SELECT missing', db_error: 'Missing column' }
+
+it('keeps a failed query and its SQL only in the originating conversation', async () => {
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  await render().loadConversation('B')
+  const before = render().messages
+  emit(failure)
+  stream!.close()
+  await asking
+  expect(render().messages).toEqual(before)
+
+  await render().loadConversation('A')
+  expect(render().messages).toMatchObject([
+    { type: 'user', content: 'Count?' },
+    { type: 'error', content: failure.detail, failedSql: failure.sql, dbError: failure.db_error },
+  ])
+})
+
+it.each(['existing', 'new'])('resumes progress after switching to a %s conversation', async (destination) => {
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  if (destination === 'new') await render().createConversation()
+  else await render().loadConversation('B')
+  emit({ event: 'summary_chunk', chunk: 'Fo' })
+  await flush()
+  expect(render().messages.map(m => m.content)).toEqual(destination === 'new' ? [] : ['Other'])
+  await render().loadConversation('A')
+  expect(render().messages).toMatchObject([{ content: 'Count?' }, { content: 'Fo', isStreaming: true }])
+  emit(done)
+  stream!.close()
+  await asking
+  expect(render().messages).toMatchObject([{ content: 'Count?' }, { content: 'Four', isStreaming: false }])
+})
+
+it('keeps the spinner and delayed placeholder out of a new conversation', async () => {
+  await render().loadConversation('A')
+  let release!: () => void
+  streamReady = new Promise(resolve => { release = resolve })
+  const asking = render().ask('Count?')
+  expect(render().isLoading).toBe(true)
+  await render().createConversation()
+  expect(render().isLoading).toBe(false)
+  release()
+  await flush()
+  expect(render().messages).toEqual([])
+  emit(done)
+  stream!.close()
+  await asking
+  expect(render().activeConversationId).toBe('C')
+  expect(render().messages).toEqual([])
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four'])
+})
+
+it('matches only newly saved messages when the same question is asked again', async () => {
+  historyA = [{ id: '1', type: 'user', content: 'Count?' }, { id: '2', type: 'agent', content: 'Four' }]
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  await render().loadConversation('B')
+  await render().loadConversation('A')
+  expect(render().messages).toHaveLength(4)
+  historyA = [...historyA, ...historyA.map(m => ({ ...m, id: m.id + 'a' }))]
+  await render().loadConversation('A')
+  expect(render().messages).toHaveLength(4)
+  emit(done)
+  stream!.close()
+  await asking
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Four'])
+})
+
+it('discards a late error after deletion', async () => {
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  await render().deleteConversation('A')
+  await render().createConversation()
+  emit(failure)
+  stream!.close()
+  await asking
+  expect(render().messages).toEqual([])
+})
+
+it('does not duplicate overlapping answers saved in completion order', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Total?')
+  await flush()
+  emit({ ...done, question: 'Total?', summary: 'Ten' })
+  stream!.close()
+  await second
+  stream = firstStream
+  emit(done)
+  stream.close()
+  await first
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Total?' },
+    { id: '2', type: 'agent', content: 'Ten' },
+    { id: '3', type: 'user', content: 'Count?' },
+    { id: '4', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Total?', 'Ten', 'Count?', 'Four'])
+})
+
+it('merges a delayed history snapshot taken between saving the question and answer', async () => {
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  await render().loadConversation('B')
+  historyA = [{ id: '1', type: 'user', content: 'Count?' }]
+  held = []
+  const loading = render().loadConversation('A')
+  emit(done)
+  stream!.close()
+  await asking
+  held.forEach(release => release())
+  await loading
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four'])
+})
+
+it('ignores a slow conversation load after creating a new conversation', async () => {
+  held = []
+  const loading = render().loadConversation('B')
+  await render().createConversation()
+  held.forEach(release => release())
+  await loading
+  expect(render().activeConversationId).toBe('C')
+  expect(render().messages).toEqual([])
 })
