@@ -255,15 +255,17 @@ def _comma_beats_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
     return (
         3 <= width <= len(comma.header)  # two names, or a wider header than the comma one, stay a doubt
         and all(len(row) != width for row in semicolon.rows)
+        and not any(len(row) > 1 and re.match(r"\s*\d+,\d", row[0]) for row in semicolon.rows)  # decimal commas
         and all(row[0].strip() == str(number) for number, row in enumerate(comma.rows, 1))
     )
 
 
 def _comma_disputes_semicolon(comma: _Sample, semicolon: _Sample) -> bool:
-    """A wider comma header that splits every row and fills some."""
+    """A wider comma header that splits every row and fills some, in a file that the comma can load."""
     width = len(comma.header)
     return (
-        width > len(semicolon.header)
+        not comma.unclosed
+        and width > len(semicolon.header)
         and all(len(row) > 1 for row in comma.rows)
         and any(len(row) == width for row in comma.rows)
     )

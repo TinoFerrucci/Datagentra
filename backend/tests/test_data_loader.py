@@ -336,6 +336,23 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\nA4,23,33\n",
         b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\nTotal,,\n",
         b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\n,,\n",
+        # Decimal commas are not row numbers, with or without a unit, when the header has three names.
+        b"largo,cm; ancho,cm; precio\n1,5; 2,0\n2,5; 3,0\n",
+        b"peso,kg; alto,cm; precio\n1,5 kg; 2,0 cm\n2,5 kg; 3,0 cm\n",
+        # Numbers that are not 1, 2, 3 do not number the rows.
+        b"medidas,alto,ancho; nota; x\n10,20,30; ok\n12,30,40\n",
+        b"id,name; surname; alias,price\n101,Ana,10\n102,Perez; Juan,20\n103,Eva,30\n",
+        # Row numbers do not discard the tab.
+        b"id,a\tb\tc,price\n1,x\ty,10\n2,z\tw,20\n",
+        # One short row is not enough: too few rows, two short ones, a longer one or an unclosed quote.
+        b"id;nombre, apellido\n1;Ana\n2\n",
+        b"id;nombre, apellido\n1;Ana\n2\n3\n",
+        b"id;nombre, apellido\n1;Ana\n2;Eva\n3\n4\n",
+        b"producto;precio, EUR, IVA\nTornillo;10\nTuerca, M4;20\nClavo\nArandela\n",
+        b"id;nombre, apellido\n1;Ana\n2;Eva\n3;Sol;x\n",
+        b'id;nombre, apellido\n1;Ana\n2;Eva\n3\n4;"x\n',
+        # Nor does it override a comma with even rows.
+        b'a;x,"\n1;y\n2\n3;w"\n',
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
@@ -358,6 +375,12 @@ def test_csv_rejects_competing_separators_instead_of_guessing(content):
         ("codigo, producto, tipo\tprecio\nA\t1\nB, x, y, z\t2\n", ["codigo, producto, tipo", "precio"]),
         ("id\tlast, first\n1\tDoe, J\n2\ta,b,c\n", ["id", "last, first"]),
         ("codigo, producto;variante, precio\nA, T;M4\nB, U;M5, 10, EUR\n", ["codigo, producto", "variante, precio"]),
+        # A wider comma header only disputes a semicolon that wins, and only if the comma can load the file.
+        ("nombre; alias\tciudad, pais, zona\nAna\tMadrid, ES, Sur\nLuis\tBilbao, ES\n", ["nombre; alias", "ciudad, pais, zona"]),
+        ("id,a; b; c,price,stock\n1,x,10,2\n", ["id", "a; b; c", "price", "stock"]),
+        ('id;alt, name, qty\n1;2, Bolt, 5\n3;4,"Nut\n', ["id", "alt, name, qty"]),
+        # One short semicolon row does not take over a tab that already wins.
+        ("a;b, c\tx\n1;2\t5\n3;4\t6\n7\t8\n", ["a;b, c", "x"]),
     ],
 )
 def test_csv_loads_the_only_separator_with_columns_and_even_rows(content, columns):
