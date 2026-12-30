@@ -864,6 +864,16 @@ def test_csv_infinite_values_are_loaded_as_text_and_respond_as_json(content, opt
     json.dumps(result, allow_nan=False)
 
 
+def test_csv_infinite_value_in_a_large_mixed_column_is_loaded_as_text():
+    content = b"a,b\n1,inf\n" + b"1,2\n" * 400_000 + b"1,x\n"
+    result = load_csv(content, "data.csv")
+    assert result["columns_info"]["b"]["dtype"] == "VARCHAR"
+    values = get_session(result["session_id"])["df"]["b"]
+    assert (values.iloc[0], values.iloc[-1]) == ("inf", "x")
+    assert result["preview_rows"][0] == {"a": 1, "b": "inf"}
+    json.dumps(result, allow_nan=False)
+
+
 def test_csv_single_column_of_booleans_stays_boolean():
     result = load_csv(b"activo\nTrue\nfalse\n", "data.csv")
     assert result["columns_info"]["activo"]["dtype"] == "BOOLEAN"
@@ -1448,6 +1458,21 @@ def test_correction_fills_true_false_columns_without_changing_the_other_cells(st
         apply_correction(session_id, "Fill the empty flag")
 
     assert stored_cells(session_id, "flag") == [(1, "integer"), (stored, "integer"), (0, "integer")]
+
+
+@pytest.mark.parametrize(("value", "stored"), [(False, 0), ("false", 0), (True, 1), (" true ", 1)])
+def test_correction_fills_a_nullable_boolean_column(stored_cells, value, stored):
+    session_id = load_csv(b'activo\nTrue\n""\nFalse\n', "editable.csv")["session_id"]
+    assert get_session(session_id)["df"]["activo"].dtype == "boolean"
+    assert stored_cells(session_id, "activo") == [(1, "integer"), (None, "null"), (0, "integer")]
+
+    llm = _mock_llm(json.dumps({"action": "fillna", "column": "activo", "value": value}))
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "Fill the empty activo")
+
+    assert result["columns_info"]["activo"]["dtype"] == "BOOLEAN"
+    assert [row["activo"] for row in result["preview_rows"]] == [True, bool(stored), False]
+    assert stored_cells(session_id, "activo") == [(1, "integer"), (stored, "integer"), (0, "integer")]
 
 
 @pytest.mark.parametrize(("value", "stored"), [("N/A", ("N/A", "text")), (0, (0, "integer"))])
