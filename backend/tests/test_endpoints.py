@@ -490,6 +490,18 @@ def test_upload_can_select_semicolon_when_comma_also_fits(client):
     assert response.json()["preview_rows"] == [{"a,b": 1.2, "c": 3}]
 
 
+def test_upload_reads_the_csv_outside_the_event_loop(client):
+    def load(*args, **kwargs):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return {"loaded": True}
+
+    with patch("app.data_loader.load_csv", side_effect=load):
+        response = client.post("/api/upload", files={"file": ("data.csv", b"a,b\n1,2\n")})
+
+    assert response.json() == {"loaded": True}
+
+
 @pytest.mark.parametrize("params", [{"separator": "pipe"}, {"skip_blank_header": "true"}])
 def test_upload_rejects_invalid_csv_format_options(client, params):
     from app.data_loader import list_sessions

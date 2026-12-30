@@ -152,6 +152,10 @@ _CSV_SAMPLE_ROWS = 32
 _CSV_SAMPLE_RECORD_CHARS = 256 * 1024
 _CSV_PREVIEW_ROWS = 5
 _CSV_PREVIEW_CHARS = 100
+_CSV_CONVERTED_PREVIEW_CHARS = 1024 * 1024  # a larger file is too slow to convert once per separator
+# What rules out a column of numbers: a word, a comma, or the leading zero of a code such as '007'.
+_NOT_PLAIN_NUMBERS = re.compile(r"[^0-9eE+. \t\n-]|^[ \t]*[+-]?0[0-9]", re.MULTILINE)
+_BOOLEANS = ("True", "TRUE", "true", "False", "FALSE", "false")
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
@@ -255,7 +259,9 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str |
         # One column, unless a separator splits two rows or more: that may be a table under a title.
         if any(sum(len(row) > 1 for row in sample.rows) + sample.unclosed > 1 for sample in samples.values()):
             return None, False
-        return _SINGLE_COLUMN, False
+        # A quote that one separator cannot close is not one column: loading with it reports the error.
+        unreadable = [separator for separator in _CSV_SEPARATORS.values() if separator not in samples]
+        return (unreadable[0] if unreadable else _SINGLE_COLUMN), False
 
     clear = [
         separator
@@ -283,6 +289,8 @@ def _preview_cell(value: Any) -> Any:
     """A loaded value as JSON can carry it, with long text cut."""
     if isinstance(value, float) and not math.isfinite(value):
         value = str(value)
+    elif isinstance(value, int) and abs(value) > 2**53 - 1:
+        value = str(value)  # the browser would round it
     return _preview_text(value) if isinstance(value, str) else value
 
 
@@ -302,14 +310,16 @@ def _separator_options(text: str, stream: io.StringIO, start: int, blank_header:
         if sample.unclosed or not sample.header:
             continue
         width = len(sample.header)
-        problem = None
-        try:
-            # The whole file, as loaded: a value further down can change how the first ones are converted.
-            df = _read_csv(text, stream, delimiter, offset)
-            columns = list(df.columns)
-            rows = df.head(_CSV_PREVIEW_ROWS).fillna("").to_dict(orient="split")["data"]
-        except Exception as exc:  # whatever stops the load: show how the file splits instead
-            problem = f"Cannot be loaded: {str(exc).strip()}"
+        columns = problem = None
+        if len(text) <= _CSV_CONVERTED_PREVIEW_CHARS:
+            try:
+                # The whole file, as loaded: a value further down can change how the first ones are converted.
+                df = _read_csv(text, stream, delimiter, offset)
+                columns = list(df.columns)
+                rows = df.head(_CSV_PREVIEW_ROWS).fillna("").to_dict(orient="split")["data"]
+            except Exception as exc:  # whatever stops the load
+                problem = f"Cannot be loaded: {str(exc).strip()}"
+        if columns is None:  # not converted: show how the file splits
             with io.StringIO(sample.header_text, newline="") as header:
                 names = pd.read_csv(header, sep=delimiter, index_col=False, nrows=0)
             _normalize_column_names(names)
@@ -404,6 +414,29 @@ def _apply_decimal_comma(df: pd.DataFrame, text_df: pd.DataFrame) -> None:
             df[column] = numbers
 
 
+def _convert_single_column(df: pd.DataFrame) -> None:
+    """Turn the text of a single column into numbers or booleans when no value loses anything."""
+    column = df.columns[0]
+    values = df[column].dropna()
+    if df.empty:
+        return
+    if len(values) == len(df) and values.iloc[0] in _BOOLEANS and values.isin(_BOOLEANS).all():
+        df[column] = values.str.lower() == "true"
+    # One search over all the values: a check per value is several times slower.
+    elif not _NOT_PLAIN_NUMBERS.search("\n".join(values.to_numpy())):
+        try:
+            numbers = df[column].astype("float64")  # much faster than pd.to_numeric on text
+        except ValueError:
+            return  # such as '1-2' or a blank value
+        # Larger numbers, such as long identifiers, would be rounded or not fit in SQLite.
+        if (numbers.abs() > 2**53 - 1).any():
+            return
+        if len(values) == len(df):  # an empty value needs a float column
+            with suppress(ValueError):  # a value with decimals or an exponent
+                numbers = df[column].astype("int64")
+        df[column] = numbers
+
+
 def _read_csv(text: str, stream: io.StringIO, delimiter: str, start: int) -> pd.DataFrame:
     """The data as one separator loads it: parsed, validated and converted."""
     skipped = text.count("\n", 0, start) + text.count("\r", 0, start) - text.count("\r\n", 0, start)
@@ -422,6 +455,8 @@ def _read_csv(text: str, stream: io.StringIO, delimiter: str, start: int) -> pd.
     if delimiter == ";":
         stream.seek(start)
         _apply_decimal_comma(df, pd.read_csv(stream, dtype=str, **options))
+    elif delimiter == _SINGLE_COLUMN:
+        _convert_single_column(df)
 
     if len(df.columns) > MAX_COLUMNS:
         logger.warning("CSV rejected: %d columns exceeds limit %d", len(df.columns), MAX_COLUMNS)

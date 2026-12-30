@@ -669,7 +669,10 @@ async def upload_file(file: UploadFile, separator: dl.CsvSeparator | None = None
 
     try:
         if ext == "csv":
-            result = dl.load_csv(content, filename, separator=separator, skip_blank_header=skip_blank_header)
+            # A doubtful file is read once per separator: keep the server answering meanwhile.
+            result = await asyncio.to_thread(
+                dl.load_csv, content, filename, separator=separator, skip_blank_header=skip_blank_header
+            )
         elif ext in ("xlsx", "xls"):
             result = dl.load_excel(content, filename)
         else:
