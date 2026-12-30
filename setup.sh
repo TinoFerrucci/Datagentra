@@ -52,36 +52,109 @@ warn()    { echo -e "${YELLOW}⚠ $1${NC}"; }
 info()    { echo -e "${CYAN}ℹ $1${NC}"; }
 error()   { echo -e "${RED}✗ $1${NC}" >&2; }
 
+read_backend_config() {
+    local remaining line prefix key value suffix is_quoted
+    local assignment_re="^[[:blank:]]*(export[[:blank:]]+)?('[^']+'|[^=#[:space:]]+)[[:blank:]]*=[[:blank:]]*"
+    local quoted_re="^('([^'\\\\]|\\\\.)*'|\"([^\"\\\\]|\\\\.)*\")"
+    local comment_re='[[:blank:]]+#.*$'
+
+    # The sentinel keeps command substitution from stripping trailing newlines.
+    backend_config=$(cat "$BACKEND_ENV" && printf '.')
+    backend_config=${backend_config%.}
+    remaining=$backend_config
+    while [[ -n "$remaining" ]]; do
+        line=${remaining%%$'\n'*}
+        if [[ $line =~ $assignment_re ]]; then
+            prefix=${BASH_REMATCH[0]}
+            key=${BASH_REMATCH[2]}
+            key=${key#\'}
+            key=${key%\'}
+            if [[ $key =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+                existing_keys+="$key "
+            fi
+
+            value=${line#"$prefix"}
+            suffix=${remaining#"$prefix"}
+            is_quoted=false
+            # A quoted value can span multiple lines, including lines that look like settings.
+            if [[ $suffix =~ $quoted_re ]]; then
+                value=${BASH_REMATCH[0]}
+                remaining=${suffix#"$value"}
+                is_quoted=true
+            elif [[ $value =~ $comment_re ]]; then
+                value=${value%"${BASH_REMATCH[0]}"}
+            fi
+
+            if [[ $key == MAX_UPLOAD_SIZE_MB ]]; then
+                upload_before=${backend_config%"$suffix"}
+                upload_raw=${value%"${value##*[![:blank:]]}"}
+                upload_after=${suffix#"$upload_raw"}
+                upload_default=$upload_raw
+                upload_quote=
+                if [[ $is_quoted == true && $upload_raw == \'* ]]; then
+                    upload_quote="'"
+                    upload_default=${upload_raw#\'}
+                    upload_default=${upload_default%\'}
+                elif [[ $is_quoted == true ]]; then
+                    upload_quote='"'
+                    upload_default=${upload_raw#\"}
+                    upload_default=${upload_default%\"}
+                fi
+            fi
+        fi
+        if [[ $remaining == *$'\n'* ]]; then
+            remaining=${remaining#*$'\n'}
+        else
+            break
+        fi
+    done
+}
+
+save_backend_config() (
+    local temp_env
+    temp_env=$(mktemp "${BACKEND_ENV}.XXXXXX")
+    trap 'rm -f "$temp_env"' EXIT
+    cp -p "$BACKEND_ENV" "$temp_env"
+    printf '%s' "$updated_config" > "$temp_env"
+    if ! cmp -s "$BACKEND_ENV" <(printf '%s' "$backend_config"); then
+        error "backend/.env changed during setup. Run ./setup.sh again."
+        exit 1
+    fi
+    mv -f "$temp_env" "$BACKEND_ENV"
+)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
 
 banner
 
+SQLITE_DB_PATH="${SCRIPT_DIR}/db/datagentra.db"
+BACKEND_ENV="${SCRIPT_DIR}/backend/.env"
+backend_env_exists=false
+upload_default=50
+# Space-delimited, not an associative array: macOS ships bash 3.2.
+existing_keys=" "
+if [[ -f "$BACKEND_ENV" ]]; then
+    backend_env_exists=true
+    read_backend_config
+fi
+
 # ── App config ────────────────────────────────────────────────────────────────
 section "General configuration"
-ask MAX_UPLOAD_SIZE_MB "Maximum upload file size (MB)" "50"
+ask MAX_UPLOAD_SIZE_MB "Maximum upload file size (MB)" "${upload_default:-50}"
 ask VITE_API_URL       "Backend URL (for the frontend)" "http://localhost:8000"
-
-SQLITE_DB_PATH="${SCRIPT_DIR}/db/datagentra.db"
 
 # ── Write backend/.env ────────────────────────────────────────────────────────
 section "Writing .env files"
 
-# Preserve existing OPENAI_API_KEY if already set
-EXISTING_ENV="${SCRIPT_DIR}/backend/.env"
-EXISTING_OPENAI_KEY=""
-if [[ -f "$EXISTING_ENV" ]]; then
-    EXISTING_OPENAI_KEY=$(grep -E '^OPENAI_API_KEY=' "$EXISTING_ENV" | cut -d'=' -f2- || true)
-fi
-
-cat > "${EXISTING_ENV}" <<EOF
+default_config=$(cat <<EOF
 # SQLite database
 SQLITE_DB_PATH=${SQLITE_DB_PATH}
 
 # LLM Provider — configured from the UI on first launch
 LLM_PROVIDER=openai
-OPENAI_API_KEY=${EXISTING_OPENAI_KEY}
+OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4o-mini
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=qwen2.5:7b
@@ -89,8 +162,32 @@ OLLAMA_MODEL=qwen2.5:7b
 # App config
 MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB}
 EOF
+)
 
-success "backend/.env created"
+if [[ $backend_env_exists == true ]]; then
+    updated_config=$backend_config
+    if [[ $existing_keys == *" MAX_UPLOAD_SIZE_MB "* && $MAX_UPLOAD_SIZE_MB != "$upload_default" ]]; then
+        updated_config="${upload_before}${upload_quote}${MAX_UPLOAD_SIZE_MB}${upload_quote}${upload_after}"
+    fi
+    while IFS= read -r setting; do
+        if [[ $setting == *=* && $existing_keys != *" ${setting%%=*} "* ]]; then
+            if [[ -n $updated_config && $updated_config != *$'\n' ]]; then
+                updated_config+=$'\n'
+            fi
+            updated_config+="$setting"$'\n'
+        fi
+    done <<< "$default_config"
+    if [[ $updated_config != "$backend_config" ]]; then
+        save_backend_config
+    fi
+    success "backend/.env configuration saved"
+else
+    (
+        set -o noclobber
+        printf '%s\n' "$default_config" > "$BACKEND_ENV"
+    )
+    success "backend/.env created"
+fi
 
 cat > "${SCRIPT_DIR}/frontend/.env" <<EOF
 VITE_API_URL=${VITE_API_URL}
@@ -104,7 +201,7 @@ section "Creating SQLite database"
 if [[ -f "$SQLITE_DB_PATH" ]]; then
     warn "Database already exists at: ${SQLITE_DB_PATH}"
     ask RESEED "Recreate it? (this will delete all data) [y/N]" "N"
-    if [[ "${RESEED,,}" == "y" ]]; then
+    if [[ "$RESEED" == [yY] ]]; then
         rm -f "$SQLITE_DB_PATH"
         info "Database deleted, recreating..."
     else
