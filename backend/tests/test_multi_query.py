@@ -108,10 +108,32 @@ def test_follow_up_and_history(ask, mock_llm, monkeypatch, stream):
     f"Next step:\n```JSON\n{NEXT}\n```\nThe price is still missing.",
     f"<think>Check {{price}}.</think>\n```\n{NEXT}\n```",
     f"Another query is needed. {NEXT} This will fetch the price.",
+    f'```{NEXT}\n```',
+    f'```json {NEXT}\n```',
+    f'```json{NEXT}```',
+    f'```Result: {NEXT}```',
+    f'```// next query\n{NEXT}\n```',
+    f'```\nResult: {NEXT}\n```',
 ])
 def test_wrapped_decision(ask, decision):
     result = ask(PLAN, FIRST, decision, SECOND, STOP, "Combined").json()
     assert [q["sql"] for q in result["queries"]] == [FIRST, SECOND]
+
+
+@pytest.mark.parametrize("plan, decision", [
+    (f"```{PLAN}\n```", f"```json{NEXT}```"),
+    (f"```\nResult: {PLAN}\n```", f"```\nResult: {NEXT}\n```"),
+], ids=["opening-line", "empty-fence"])
+def test_stream_runs_second_query_with_wrapped_plan_and_decision(ask, plan, decision):
+    events = ask(plan, FIRST, decision, SECOND, STOP, "Combined", stream=True)
+    assert [(e["event"], e.get("query_index")) for e in events] == [
+        ("plan", None), ("sql", 0), ("data", 0), ("sql", 1), ("data", 1),
+        ("summary_chunk", None), ("chart", 0), ("chart", 1), ("done", None),
+    ]
+    result = events[-1]
+    assert [q["sql"] for q in result["queries"]] == [FIRST, SECOND]
+    stored = conversations.get_conversation(result["conversation_id"])["messages"][-1]["response"]
+    assert [q["sql"] for q in stored["queries"]] == [FIRST, SECOND]
 
 
 def test_limit_excludes_repairs(ask, monkeypatch):

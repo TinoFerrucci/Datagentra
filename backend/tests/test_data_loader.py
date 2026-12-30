@@ -754,6 +754,69 @@ def test_correction_accepts_loose_json_with_a_non_json_code_block(read_edited_ta
     assert result["preview_rows"] == read_edited_table(session_id) == [{"a": 1}]
 
 
+@pytest.mark.parametrize("response", [
+    '```{"action": "drop", "column": "b"}\n```',
+    '```json {"action": "drop", "column": "b"}\n```',
+    '```json {\n"action": "drop", "column": "b"\n}\n```',
+    '```json{"action": "drop", "column": "b"}```',
+    '```Result: {"action": "drop", "column": "b"}```',
+    '```Result (drop b): {"action": "drop", "column": "b"}```',
+    '```// drop b\n{"action": "drop", "column": "b"}```',
+    '```\njson\n{"action": "drop", "column": "b"}\n```',
+    '```json\n// drop b\n\n{"action": "drop", "column": "b"}\n```',
+    '```json\r\n# drop b\r\n{"action": "drop", "column": "b"}\r\n```',
+    '```json title="action"\n{"action": "drop", "column": "b"}\n```',
+    '```\nResult: {"action": "drop", "column": "b"}\n```',
+    '```\r\n\r\nResult:\r\n{"action": "drop", "column": "b"}\r\n```',
+    '```json\nResult: {"action": "drop", "column": "b"}\n```',
+])
+def test_correction_accepts_json_in_block_with_opening_line_or_text(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(response)
+
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "Drop b")
+
+    assert result["preview_rows"] == read_edited_table(session_id) == [{"a": 1}]
+
+
+def test_correction_prefers_loose_json_over_json_inside_code(read_edited_table):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(
+        '{"action": "drop", "column": "b"}\n'
+        '```bash\necho \'{"action": "drop", "column": "a"}\'\n```'
+    )
+
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "Drop b")
+
+    assert result["preview_rows"] == read_edited_table(session_id) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("response", [
+    '```python\nconfig = {"action": "drop", "column": "b"}\n```',
+    '```json\nconfig = {"action": "drop", "column": "b"}\n```',
+    '```python\nprint({"action": "drop", "column": "b"})\n```',
+    '```bash\ncurl -X POST http://host/api -d \'{"action":"drop","column":"b"}\'\n```',
+    '```bash\necho \'{"action":"drop","column":"b"}\' > a.json\n```',
+    '```js\nexport default {"action":"drop","column":"b"}\n```',
+    '```text\nDo not apply this:\n{"action":"drop","column":"b"}\n```',
+    '```Do not apply this: {"action":"drop","column":"b"}```',
+    '```yaml\nexample: {"action":"drop","column":"b"}\n```',
+    '```\nDo not apply this: {"action":"drop","column":"b"}\n```',
+    '```\nbash {"action":"drop","column":"b"}\n```',
+])
+def test_correction_rejects_json_that_is_part_of_code_in_a_block(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(response)
+
+    with patch("app.llm_provider._llm_instance", llm):
+        with pytest.raises(ValidationError, match="Could not interpret"):
+            apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
 def test_correction_renames_to_a_numeric_name(read_edited_table):
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
     llm = _mock_llm('{"action": "rename", "old_name": "a", "new_name": 2023}')
