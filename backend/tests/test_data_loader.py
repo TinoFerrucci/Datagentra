@@ -19,12 +19,14 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 
 from app.data_loader import (
+    AmbiguousCsvError,
     ValidationError,
     _detect_separator,
     apply_correction,
     drop_column,
     get_engine_for_session,
     get_session,
+    list_sessions,
     load_csv,
     load_excel,
     load_sqlite,
@@ -82,6 +84,15 @@ def test_csv_dtype_inference():
     assert cols["age"]["dtype"] in ("INT", "FLOAT")
     assert cols["score"]["dtype"] == "FLOAT"
     assert cols["name"]["dtype"] == "VARCHAR"
+
+
+def _load_after_asking(content, separator, **options):
+    """A doubtful file loads nothing on its own; the chosen separator loads it."""
+    before = list_sessions()
+    with pytest.raises(AmbiguousCsvError):
+        load_csv(content, "data.csv")
+    assert list_sessions() == before
+    return load_csv(content, "data.csv", separator=separator, **options)
 
 
 def test_csv_semicolon_with_decimal_comma():
@@ -164,15 +175,21 @@ def test_csv_single_column():
 
 @pytest.mark.parametrize(
     "content",
-    ["a,b\n1,2,3\n", "a,b\n1,2\n3,4,5\n", "a,b\n1,2,\n3,4,5\n", "precio\n1,50\n", '""\na,b\nc,d\n'],
+    ["a,b\n1,2,3\n", "a,b\n1,2\n3,4,5\n", "a,b\n1,2,\n3,4,5\n"],
 )
 def test_csv_row_with_extra_fields_is_rejected(content):
     with pytest.raises(ValidationError, match="fields"):
-        load_csv(content.encode(), "ragged.csv")
+        _load_after_asking(content.encode(), "comma")
+
+
+@pytest.mark.parametrize("content", [b"precio\n1,50\n", b'""\na,b\nc,d\n'])
+def test_csv_explicit_comma_still_rejects_extra_fields_in_a_single_column(content):
+    with pytest.raises(ValidationError, match="fields"):
+        load_csv(content, "data.csv", separator="comma")
 
 
 def test_csv_short_row_and_trailing_comma_are_accepted():
-    result = load_csv(b"a,b\n1,2,\n3\n", "short.csv")
+    result = _load_after_asking(b"a,b\n1,2,\n3\n", "comma")
     assert result["preview_rows"] == [{"a": 1, "b": 2.0}, {"a": 3, "b": ""}]
 
 
@@ -205,21 +222,24 @@ def test_csv_tab_separated():
 
 
 @pytest.mark.parametrize(
-    ("content", "expected"),
+    ("content", "separator", "expected"),
     [
-        ("\t\na,b\n1,2\n", {"a": 1, "b": 2}),
-        ('status;"not,available"\n1,2\n', {'status;"not': 1, 'available"': 2}),
-        ("ciudad;regi\u00f3n\tprecio\nA\t10\n", {"ciudad;regi\u00f3n": "A", "precio": 10}),
-        ('name;"price, EUR"\nA;1,50\n', {"name": "A", "price, EUR": 1.5}),
-        ('name; "price, EUR"\nA;10\n', {"name": "A", ' "price, EUR"': 10}),
+        ("\t\na,b\n1,2\n", None, {"a": 1, "b": 2}),
+        ('status;"not,available"\n1,2\n', None, {'status;"not': 1, 'available"': 2}),
+        ("ciudad;regi\u00f3n\tprecio\nA\t10\n", None, {"ciudad;regi\u00f3n": "A", "precio": 10}),
+        ('name;"price, EUR"\nA;1,50\n', "semicolon", {"name": "A", "price, EUR": 1.5}),
+        ('name; "price, EUR"\nA;10\n', None, {"name": "A", ' "price, EUR"': 10}),
         # A quote after a space is literal for the CSV reader.
-        (' "apellido, nombre"\tprecio\nAna\t10\n', {' "apellido, nombre"': "Ana", "precio": 10}),
-        (' "apellido,nombre"\nP\u00e9rez,Ana\n', {' "apellido': "P\u00e9rez", 'nombre"': "Ana"}),
-        ("\tfirst\tsecond\nA\tB\tC\n", {"Unnamed: 0": "A", "first": "B", "second": "C"}),
+        (' "apellido, nombre"\tprecio\nAna\t10\n', None, {' "apellido, nombre"': "Ana", "precio": 10}),
+        (' "apellido,nombre"\nP\u00e9rez,Ana\n', None, {' "apellido': "P\u00e9rez", 'nombre"': "Ana"}),
+        ("\tfirst\tsecond\nA\tB\tC\n", None, {"Unnamed: 0": "A", "first": "B", "second": "C"}),
     ],
 )
-def test_csv_separator_preserves_columns_and_values(content, expected):
-    result = load_csv(content.encode(), "separators.csv")
+def test_csv_separator_preserves_columns_and_values(content, separator, expected):
+    if separator:
+        result = _load_after_asking(content.encode(), separator)
+    else:
+        result = load_csv(content.encode(), "separators.csv")
     assert list(result["columns_info"]) == list(expected)
     assert result["preview_rows"] == [expected]
     assert get_session(result["session_id"])["df"].to_dict("records") == [expected]
@@ -230,7 +250,7 @@ def test_csv_separator_preserves_columns_and_values(content, expected):
     [
         (
             'nombre;"precio, EUR"\nA;1,50;\nB;2,75\n',
-            None,
+            "semicolon",
             [{"nombre": "A", "precio, EUR": 1.5}, {"nombre": "B", "precio, EUR": 2.75}],
             {"nombre": "VARCHAR", "precio, EUR": "FLOAT"},
         ),
@@ -253,7 +273,7 @@ def test_csv_separator_preserves_empty_fields(content, separator, expected, type
 
 def test_csv_ambiguous_header_preserves_short_first_row():
     content = 'nombre;"precio, EUR"\nP\u00e9rez, Ana\nB;2,75\n'
-    result = load_csv(content.encode(), "short.csv")
+    result = _load_after_asking(content.encode(), "semicolon")
     df = get_session(result["session_id"])["df"]
     expected = [
         {"nombre": "P\u00e9rez, Ana", "precio, EUR": ""},
@@ -267,11 +287,8 @@ def test_csv_ambiguous_header_preserves_short_first_row():
     "content",
     [
         b"a,b;c\n1,2;3\n4,5;6\n", b"a,b;c\n1,2\n3;4\n", b"a,b;c\n3;4\n1,2\n",
-        b"name,city\tregion\nAna,Paris\tNorth\nBob,NY,EXTRA\tEast\n",
-        b"name,city,region;area\nLyon,South;France\nParis,North;France\n",
         # A space after both separators does not tell which one belongs to the names.
         b"id; nombre; precio, EUR\n1; Tornillo, M4; 10\n2; Tuerca, M4\n",
-        b"id, nombre; alias, ciudad\n1, Ana; Anita, Madrid\n2, Roberto; Beto\n",
         b"id; nombre; precio, EUR\n1; Tornillo, M4; 10\nTuerca, M4\n",
         # The rival has a short row of its own.
         b"id; nombre; precio,EUR\n1; Tornillo,M4; 10\n2; Tuerca,M4\n",
@@ -280,50 +297,69 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"producto; precio,EUR\nTornillo,M4; 10\nTuerca,M5\n",
         # More short rows do not help a winner with fewer columns than the rival.
         b"id; nombre; precio,EUR\n1; Tornillo,M4; 10\nTuerca,M4\nArandela,M5\n",
-        b"id, tag;code, qty\n1, a;b, 5\n2, c;d\n",
-        # Nothing in the header tells the names apart from the separator.
-        b"producto;precio,EUR\nTornillo,M4;10\nTuerca;20\n",
         # The semicolon explains one row completely and the others in part: the comma cannot discard it.
         b"ref; medidas,alto,ancho; precio\nA1; 10,20,30; 5\nA2; 11,21,31\nA3; 12,22,32\n",
         # A comma first in the header does not make one short row enough.
         "producto,código; precio\nTornillo,M4; 10\nTuerca,M5\n".encode(),
-        b"id, notes\tstatus\n1,note\topen\n2,other\tclosed,extra\n",
         # Row numbers do not count when the semicolon reading shows decimal commas.
         b"largo,cm; precio\n1,5; 10\n2,5\n",
         # A wider header is not discarded when it splits every row, or for a winner other than the semicolon.
         b"producto; precio,EUR; stock\nA; 10,50\nB; 20,50\n",
-        "nombre, notas, precio;EUR\nAna, liquidación; 10\nLuis, oferta; 20\n".encode(),
-        b"codigo, producto\tvariante, precio\nA, Tornillo\tM4\nB, Tuerca\tM5, 10, EUR\nC\tM6\n",
-        b"codigo, producto;variante, precio\nA, Tornillo;M4\nB, Tuerca;M5, 10, EUR\n",
-        # One row of advantage is not enough unless the first column counts 1, 2, 3 and no number follows it.
+        # The comma leaves every row even, but the semicolon splits the header and some row.
         b"talla,color; precio\n38,rojo; 10\n40,azul\n",
         b"codigo,producto; precio\n101,Tornillo; 10\n102,Tuerca\n",
         b"portal,piso; titular\n12,3B; Ana\n14,1A\n",
         b"medidas,alto,ancho; nota\n10,20,30; ok\n12,30,40\n",
         b"peso,kg; precio\n1,5 kg; 10 EUR\n2,5 kg\n",
-        # The semicolon splits every row, even if it completes none.
         b"ref; medidas,alto,ancho; precio\nA1; 10,20,30\nA2; 11,21,31\nA3; 12,22,32\n",
-        # Only a semicolon can beat a wider header.
         b"id,nombre; apellido; alias; apodo,precio\n1,Ana,10\n2,Perez; Juan,20\n3,Eva,30\n",
-        # The width exceptions are for the comma and the semicolon, not for a tab.
-        b"codigo, producto, tipo\tprecio\nA\t1\nB, x, y, z\t2\n",
-        # Row numbers count only for the comma, not for a tab.
-        b"id\tlast, first\n1\tDoe, J\n2\ta,b,c\n",
-        # Row numbers do not count when the semicolon reading has a decimal comma in another row.
         b"id,nota; total,iva\n1,ok; 2,5\n2,y,z\n",
-        # A semicolon with a short row of its own does not beat a wider header that splits its full rows.
-        "id;nombre, apellido, alias, apodo;precio\n1;Garc\u00eda, Ana;10\n2;P\u00e9rez, Juan;20\n3;Eva\n".encode(),
-        # One comma row without any semicolon does not outweigh two rows that the semicolon splits in part.
         b"ref; medidas,alto,ancho; precio\nA1; 10,20,30; 5\nA2; 11,21,31\nA3; 12,22,32\nA4,23,33\n",
-        # A row of a single field is also a row that the semicolon does not complete.
-        b"estado;detalle, comentario, total\nabierto; nuevo, Ana, 10\ncerrado; final, Juan\npendiente\n",
-        # The comma completes every row, but the semicolon splits them in part.
         "id,nombre; apellido; alias; apodo,precio\n1,Garc\u00eda; Ana,10\n2,P\u00e9rez; Juan,20\n".encode(),
+        # No separator that splits the header leaves every row even.
+        "id;nombre, apellido, alias, apodo;precio\n1;Garc\u00eda, Ana;10\n2;P\u00e9rez, Juan;20\n3;Eva\n".encode(),
+        b"estado;detalle, comentario, total\nabierto; nuevo, Ana, 10\ncerrado; final, Juan\npendiente\n",
     ],
 )
 def test_csv_rejects_competing_separators_instead_of_guessing(content):
     with pytest.raises(ValidationError, match=r"Ambiguous CSV separator.*separator=comma.*semicolon"):
         load_csv(content, "data.csv")
+
+
+@pytest.mark.parametrize(
+    ("content", "columns"),
+    [
+        # The semicolon or the tab splits the header too, but leaves some row short.
+        ("ciudad;regi\u00f3n\tprecio\nA\t10\n", ["ciudad;regi\u00f3n", "precio"]),
+        ("producto;precio, EUR\nTornillo, M4;10\nTuerca;20\n", ["producto", "precio, EUR"]),
+        ("producto;precio,EUR\nTornillo,M4;10\nTuerca;20\n", ["producto", "precio,EUR"]),
+        ("name,city\tregion\nAna,Paris\tNorth\nBob,NY,EXTRA\tEast\n", ["name,city", "region"]),
+        ("name,city,region;area\nLyon,South;France\nParis,North;France\n", ["name,city,region", "area"]),
+        ("id, nombre; alias, ciudad\n1, Ana; Anita, Madrid\n2, Roberto; Beto\n", ["id, nombre", " alias, ciudad"]),
+        ("id, tag;code, qty\n1, a;b, 5\n2, c;d\n", ["id, tag", "code, qty"]),
+        ("id, notes\tstatus\n1,note\topen\n2,other\tclosed,extra\n", ["id, notes", "status"]),
+        ("nombre, notas, precio;EUR\nAna, x; 10\nLuis, y; 20\n", ["nombre, notas, precio", "EUR"]),
+        ("codigo, producto\tvariante, precio\nA, T\tM4\nB, U\tM5, 10, EUR\nC\tM6\n", ["codigo, producto", "variante, precio"]),
+        ("codigo, producto, tipo\tprecio\nA\t1\nB, x, y, z\t2\n", ["codigo, producto, tipo", "precio"]),
+        ("id\tlast, first\n1\tDoe, J\n2\ta,b,c\n", ["id", "last, first"]),
+        ("codigo, producto;variante, precio\nA, T;M4\nB, U;M5, 10, EUR\n", ["codigo, producto", "variante, precio"]),
+    ],
+)
+def test_csv_loads_the_only_separator_with_columns_and_even_rows(content, columns):
+    result = load_csv(content.encode(), "data.csv")
+    assert list(result["columns_info"]) == columns
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # The only reading with even rows is the comma one, and the semicolon splits the header and a row.
+        b"producto; precio,EUR; stock\nA; 10,50\nB; 20,50\n",
+        b'nombre;"precio, EUR"\nA;texto, libre;EXTRA\n',
+    ],
+)
+def test_csv_comma_does_not_win_while_another_separator_splits_the_rows(content):
+    assert {"comma", "semicolon"} <= {option["separator"] for option in _options(content)}
 
 
 @pytest.mark.parametrize("filename", ["data.csv", "data.tsv"])
@@ -354,7 +390,7 @@ def test_csv_rejects_an_ambiguous_tab_header_regardless_of_filename(content, fil
 )
 def test_csv_reports_extra_fields_without_changing_separator_or_row_number(content, row):
     with pytest.raises(ValidationError, match=rf"CSV row {row} has 3 fields but the header has 2"):
-        load_csv(content, "extra.csv")
+        _load_after_asking(content, "semicolon")
 
 
 @pytest.mark.parametrize(
@@ -385,7 +421,7 @@ def test_csv_tab_only_file_preserves_unnamed_columns():
     [
         (
             b"city;region\tprice\nA\t10\nB;C\t20\n",
-            {},
+            {"separator": "tab"},
             [{"city;region": "A", "price": 10}, {"city;region": "B;C", "price": 20}],
         ),
         (b"\t\nname\nAlice\nBob\n", {"separator": "comma"}, [{"name": "Alice"}, {"name": "Bob"}]),
@@ -417,46 +453,51 @@ def test_csv_large_blank_prefix_does_not_exhaust_memory():
 
 
 @pytest.mark.parametrize(
-    ("content", "expected"),
+    ("content", "separator", "expected"),
     [
-        (b"cliente;precio, EUR\nA;1,50\nB;10\n", [
+        (b"cliente;precio, EUR\nA;1,50\nB;10\n", None, [
             {"cliente": "A", "precio, EUR": 1.5}, {"cliente": "B", "precio, EUR": 10.0},
         ]),
-        (b'product;"price, currency" USD\nA;1,50\nB,2\n', [
+        (b'product;"price, currency" USD\nA;1,50\nB,2\n', "comma", [
             {'product;"price': "A;1", ' currency" USD': 50}, {'product;"price': "B", ' currency" USD': 2},
         ]),
-        (b'label;"comment,price\nA,10\nB,20\nC;value,30"\nD\n', [
+        (b'label;"comment,price\nA,10\nB,20\nC;value,30"\nD\n', "comma", [
             {'label;"comment': "A", "price": "10"}, {'label;"comment': "B", "price": "20"},
             {'label;"comment': "C;value", "price": '30"'}, {'label;"comment': "D", "price": ""},
         ]),
-        (b'tags;"label, en"\nalpha,ok\na;b,good\n', [
+        (b'tags;"label, en"\nalpha,ok\na;b,good\n', "comma", [
             {'tags;"label': "alpha", ' en"': "ok"}, {'tags;"label': "a;b", ' en"': "good"},
         ]),
-        (b'tags;"label, en"\na;b;c,ok\n', [{'tags;"label': "a;b;c", ' en"': "ok"}]),
-        (b'nombre;"precio, EUR\nneto, bruto\n' + b"nota\n" * 30 + b'fin"\nA;1,50\nB;2,75\n', [
+        (b'tags;"label, en"\na;b;c,ok\n', "comma", [{'tags;"label': "a;b;c", ' en"': "ok"}]),
+        (b'nombre;"precio, EUR\nneto, bruto\n' + b"nota\n" * 30 + b'fin"\nA;1,50\nB;2,75\n', None, [
             {"nombre": "A", "precio, EUR\nneto, bruto\n" + "nota\n" * 30 + "fin": 1.5},
             {"nombre": "B", "precio, EUR\nneto, bruto\n" + "nota\n" * 30 + "fin": 2.75},
         ]),
-        (b' "nombre, alias";precio\nAna;1,50\nB;2,75\n', [
+        (b' "nombre, alias";precio\nAna;1,50\nB;2,75\n', "semicolon", [
             {' "nombre, alias"': "Ana", "precio": 1.5}, {' "nombre, alias"': "B", "precio": 2.75},
         ]),
-        (b'nombre;"precio, EUR" neto\nA;1,50\n', [{"nombre": "A", "precio, EUR neto": 1.5}]),
-        (b"city;region;zone\tprice\nA;B\t10\nC\t20\n", [
+        (b'nombre;"precio, EUR" neto\nA;1,50\n', "semicolon", [{"nombre": "A", "precio, EUR neto": 1.5}]),
+        (b"city;region;zone\tprice\nA;B\t10\nC\t20\n", None, [
             {"city;region;zone": "A;B", "price": 10}, {"city;region;zone": "C", "price": 20},
         ]),
-        (b"city;region\tprice\nB;C;D\t20\nA\t10\n", [
+        (b"city;region\tprice\nB;C;D\t20\nA\t10\n", None, [
             {"city;region": "B;C;D", "price": 20}, {"city;region": "A", "price": 10},
         ]),
-        (b"city;region\tprice\n" + b"\n" * 40 + b"Madrid\nA\t10\n", [
+        (b"city;region\tprice\n" + b"\n" * 40 + b"Madrid\nA\t10\n", "tab", [
             {"city;region": "Madrid", "price": ""}, {"city;region": "A", "price": 10.0},
         ]),
-        (b" \t \ncity\tprice\nA\nB\t20\n", [
+        (b" \t \ncity\tprice\nA\nB\t20\n", "tab", [
             {"city": "A", "price": ""}, {"city": "B", "price": 20.0},
         ]),
     ],
 )
-def test_csv_compares_row_widths_and_preserves_records(content, expected):
-    result = load_csv(content, "data.csv")
+def test_csv_compares_row_widths_and_preserves_records(content, separator, expected):
+    # A blank tab line on top is skipped, as the second tab option offers.
+    skip = content.startswith(b" \t ")
+    if separator:
+        result = _load_after_asking(content, separator, skip_blank_header=skip)
+    else:
+        result = load_csv(content, "data.csv")
     assert result["preview_rows"] == expected
     assert get_session(result["session_id"])["df"].fillna("").to_dict("records") == expected
 
@@ -488,8 +529,8 @@ def test_tsv_keeps_unnamed_header_with_text_values():
 
 @pytest.mark.parametrize("tail", [b"", b"Bob,NY;East,EXTRA\n"])
 def test_csv_does_not_let_a_separator_inside_a_short_value_win(tail):
-    with pytest.raises(ValidationError, match="Ambiguous CSV separator"):
-        load_csv(b"name,city;region\nAna,Paris;North\nLyon;South\n" + tail, "data.csv")
+    result = load_csv(b"name,city;region\nAna,Paris;North\nLyon;South\n" + tail, "data.csv")
+    assert list(result["columns_info"]) == ["name,city", "region"]
 
 
 def test_csv_unclosed_quote_in_rival_dialect_cannot_swallow_data():
@@ -497,12 +538,9 @@ def test_csv_unclosed_quote_in_rival_dialect_cannot_swallow_data():
     assert result["preview_rows"] == [{'a;"b': 1, "c": 2}, {'a;"b': 3, "c": 4}]
 
 
-def test_csv_long_multiline_header_requires_an_explicit_separator():
+def test_csv_reads_a_multiline_header_longer_than_the_sample():
     label = "precio, EUR\n" + "x" * 262_144
-    content = f'nombre;"{label}"\nA;10\n'.encode()
-    with pytest.raises(ValidationError, match=r"Ambiguous CSV separator.*sampling limit"):
-        load_csv(content, "data.csv")
-    result = load_csv(content, "data.csv", separator="semicolon")
+    result = load_csv(f'nombre;"{label}"\nA;10\n'.encode(), "data.csv")
     assert result["preview_rows"] == [{"nombre": "A", label: 10}]
 
 
@@ -579,6 +617,237 @@ def test_csv_cr_line_endings():
 def test_csv_utf16_is_rejected():
     with pytest.raises(ValidationError, match="UTF-8"):
         load_csv("a;b\n1;2\n".encode("utf-16"), "unicode.csv")
+
+
+def _options(content: bytes) -> list[dict]:
+    before = list_sessions()
+    with pytest.raises(AmbiguousCsvError) as asked:
+        load_csv(content, "data.csv")
+    assert list_sessions() == before
+    return asked.value.options
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"name,price\nA,1\nB,2\n", b"name;price\nA;1\nB;2\n", b"name\tprice\nA\t1\nB\t2\n"],
+    ids=["comma", "semicolon", "tab"],
+)
+def test_csv_clear_separator_loads_without_asking(content):
+    result = load_csv(content, "clear.csv")
+    assert result["preview_rows"] == [{"name": "A", "price": 1}, {"name": "B", "price": 2}]
+
+
+def test_csv_question_shows_each_reading_with_the_best_fit_first():
+    options = _options(b"id;name, alias;n\n1;Ana, Anita;2\n3\n")
+    assert options == [
+        {"separator": "semicolon", "skip_blank_header": False, "columns": ["id", "name, alias", "n"],
+         "rows": [[1, "Ana, Anita", 2], [3, "", ""]], "mismatched_rows": 1, "problem": None},
+        {"separator": "comma", "skip_blank_header": False, "columns": ["id;name", " alias;n"],
+         "rows": [["1;Ana", " Anita;2"], ["3", ""]], "mismatched_rows": 1, "problem": None},
+        {"separator": "tab", "skip_blank_header": False, "columns": ["id;name, alias;n"],
+         "rows": [["1;Ana, Anita;2"], ["3"]], "mismatched_rows": 0, "problem": None},
+    ]
+
+
+def _loaded_rows(content: bytes, separator: str) -> list[list]:
+    result = load_csv(content, "data.csv", separator=separator)
+    return [list(row.values()) for row in result["preview_rows"][:5]]
+
+
+@pytest.mark.parametrize(
+    ("content", "rows"),
+    [
+        (b"codigo;precio, EUR\n007;1,50\n008;2,75\n", [[7, 1.5], [8, 2.75]]),
+        (b"codigo;precio, EUR;nota\nNA;1,50;a\n008;1.234;b, c\n", [["", 1.5, "a"], [8, 1234, "b, c"]]),
+        # A value below the sample decides the type of the whole column.
+        (b"codigo;precio, EUR\n" + b"007;1,50\n" * 40 + b"A7;pendiente\n", [["007", "1,50"]] * 5),
+    ],
+    ids=["numbers", "empty and thousands", "text further down"],
+)
+def test_csv_preview_shows_the_values_that_would_be_loaded(content, rows):
+    options = {option["separator"]: option for option in _options(content)}
+    assert options["semicolon"]["rows"] == rows
+    for name, option in options.items():
+        assert option["columns"] == list(load_csv(content, "data.csv", separator=name)["columns_info"])
+        assert option["rows"] == _loaded_rows(content, name)
+
+
+def test_csv_preview_tells_about_a_row_below_the_sample_that_stops_the_load():
+    content = b"a,b;c\n" + b"1,2;3\n" * 40 + b"1;2;3\n"
+    options = _options(content)
+    assert [option["separator"] for option in options] == ["comma", "tab", "semicolon"]
+    assert "CSV row 42 has 3 fields" in options[-1]["problem"]
+
+
+def test_csv_short_rows_are_counted_and_filled_in_the_preview():
+    best = _options(b"a;b;c\n1;2;3;\n4\n5;6\n7;8;9\n")[0]
+    assert best["separator"] == "semicolon"
+    assert best["rows"] == [[1, 2, 3], [4, "", ""], [5, 6, ""], [7, 8, 9]]
+    assert best["mismatched_rows"] == 3
+
+
+def test_csv_preview_tells_when_the_parser_cannot_load_a_reading():
+    content = b"a;b;c\n1;2;3\n4\n7;8;9;\n"
+    semicolon = _options(content)[-1]
+    assert semicolon["separator"] == "semicolon"
+    assert semicolon["problem"].startswith("Cannot be loaded: Error tokenizing data")
+    with pytest.raises(ValidationError, match="Error tokenizing data"):
+        load_csv(content, "data.csv", separator="semicolon")
+
+
+def test_csv_preview_is_bounded():
+    header = "a;a;" + ";".join(f"c{i}" for i in range(28))
+    rows = "".join(f"{'x' * 500};{i}\n" for i in range(50))
+    best = _options(f"{header}\n{rows}".encode())[0]
+    assert best["columns"][:2] == ["a", "a.1"]
+    assert len(best["columns"]) == 30
+    assert [row[1] for row in best["rows"]] == [0, 1, 2, 3, 4]
+    assert best["rows"][0][0] == "x" * 100 + "\u2026"
+    assert best["mismatched_rows"] == 32  # only the sampled rows are counted, not all 50
+
+
+@pytest.mark.parametrize(
+    ("content", "problem"),
+    [
+        (b"a,b;c\n1,2,3;4\n5,6\n", "CSV row 2 has 3 fields but the header has 2"),
+        (f"{','.join(f'c{i}' for i in range(31))};z\n{'1,' * 30}1;2\n".encode(), "31 columns but maximum allowed is 30"),
+    ],
+    ids=["extra values", "too many columns"],
+)
+def test_csv_question_puts_last_what_cannot_be_loaded(content, problem):
+    options = _options(content)
+    assert [option["separator"] for option in options] == ["semicolon", "tab", "comma"]
+    assert problem in options[-1]["problem"]
+    with pytest.raises(ValidationError):
+        load_csv(content, "data.csv", separator="comma")
+    for option in options[:-1]:
+        assert option["problem"] is None
+        load_csv(content, "data.csv", separator=option["separator"])
+
+
+def test_csv_preview_names_duplicate_columns_as_the_load_does():
+    content = b"a,A,a,nota;extra\n1,2,3,4;5\n"
+    comma = next(option for option in _options(content) if option["separator"] == "comma")
+    result = load_csv(content, "data.csv", separator="comma")
+    assert comma["columns"] == list(result["columns_info"]) == ["a", "A.2", "a.1", "nota;extra"]
+    assert comma["rows"] == [[1, 2, 3, "4;5"]]
+
+
+@pytest.mark.parametrize(
+    ("content", "columns", "rows"),
+    [
+        (b"Notas\nTraer peras; manzanas\n", ["Notas"], [{"Notas": "Traer peras; manzanas"}]),
+        (b"Notas\nuno\tdos\n", ["Notas"], [{"Notas": "uno\tdos"}]),
+        (b'" "\nx;y\n', [" "], [{" ": "x;y"}]),
+        (b'" "\nx;y,z\n', [" "], [{" ": "x;y,z"}]),
+        (b'precio\n"1,50"\n"2,75"\n', ["precio"], [{"precio": "1,50"}, {"precio": "2,75"}]),
+        (b"precio\n100\n2,75\n", ["precio"], [{"precio": "100"}, {"precio": "2,75"}]),
+        (b"Notas\nTraer peras, manzanas\n", ["Notas"], [{"Notas": "Traer peras, manzanas"}]),
+        (b"Notas\nuno, dos; tres\n", ["Notas"], [{"Notas": "uno, dos; tres"}]),
+        (b"Notas\na, b; c\td\n", ["Notas"], [{"Notas": "a, b; c\td"}]),
+        (b'""\n"a,b"\n"c,d"\n', ["Unnamed: 0"], [{"Unnamed: 0": "a,b"}, {"Unnamed: 0": "c,d"}]),
+        (b"code\n007\n008\n", ["code"], [{"code": "007"}, {"code": "008"}]),
+        (b"code\nNA\n", ["code"], [{"code": "NA"}]),
+    ],
+)
+def test_csv_single_column_loads_without_asking(content, columns, rows):
+    result = load_csv(content, "data.csv")
+    assert list(result["columns_info"]) == columns
+    assert result["preview_rows"] == rows
+
+
+def test_csv_single_column_preserves_text_after_the_sample():
+    result = load_csv(b"Notes\n" + b"x\n" * 32 + b"a,b\n", "data.csv")
+    assert get_session(result["session_id"])["df"]["Notes"].iloc[-1] == "a,b"
+
+
+def test_csv_single_column_keeps_empty_values_that_a_correction_can_fill():
+    session_id = load_csv(b'quantity\n007\n""\nNA\n', "data.csv")["session_id"]
+    llm = _mock_llm('{"action": "fillna", "column": "quantity", "value": 0}')
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "fill empty quantity values with 0")
+    assert result["preview_rows"] == [{"quantity": "007"}, {"quantity": "0"}, {"quantity": "NA"}]
+
+
+def test_csv_single_column_rejects_the_reserved_delimiter():
+    with pytest.raises(ValidationError, match="unit separator"):
+        load_csv(b"Notes\na\x1fb\n", "data.csv")
+
+
+def test_csv_title_above_a_table_with_an_unclosed_quote_is_not_one_column():
+    _options(b'Extracto\nFecha;Concepto\n01/01;"Pago\n02/01;Luz\n')
+
+
+def test_csv_uniform_comma_rows_could_be_amounts_or_two_columns():
+    content = b"precio\n1,50\n2,75\n"
+    result = _load_after_asking(content, "semicolon")
+    assert result["preview_rows"] == [{"precio": 1.5}, {"precio": 2.75}]
+    result = load_csv(content, "data.csv", separator="tab")
+    assert result["preview_rows"] == [{"precio": "1,50"}, {"precio": "2,75"}]
+
+
+@pytest.mark.parametrize("blank", ['""', '" "'])
+def test_csv_quoted_blank_cell_is_a_row_in_the_sample(blank):
+    for header in ("a,b", "a,b;c"):
+        content = f"{header}\n1,2\n{blank}\n3,4\n".encode()
+        comma = next(o for o in _options(content) if o["separator"] == "comma")
+        assert len(comma["rows"]) == 3
+        assert comma["mismatched_rows"] == 1
+        assert comma["rows"] == _loaded_rows(content, "comma")
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t", " \t "])
+def test_csv_unquoted_blank_line_is_not_a_row_in_the_sample(blank):
+    result = load_csv(f"a,b\n1,2\n{blank}\n3,4\n".encode(), "data.csv")
+    assert result["preview_rows"] == [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+
+
+def test_csv_reading_with_an_unclosed_quote_in_a_row_is_not_offered():
+    assert [o["separator"] for o in _options(b'a,b;c\n1,2;3\n7\n4,"5;6\n')] == ["semicolon", "tab"]
+
+
+def test_csv_loads_when_the_only_rival_has_an_unclosed_quote():
+    result = load_csv(b'a,b;c\n1,2;3\n4,"5;6\n', "data.csv")
+    assert list(result["columns_info"]) == ["a,b", "c"]
+
+
+_LONG_CELL = '"x\n' + "y" * 270_000 + '"'
+
+
+def test_csv_preview_reads_past_a_field_longer_than_the_sample():
+    comma = next(o for o in _options(f"a,b;c\n1,{_LONG_CELL}\n2\n".encode()) if o["separator"] == "comma")
+    assert [row[0] for row in comma["rows"]] == [1, 2]
+    assert comma["mismatched_rows"] == 1
+
+
+def test_csv_preview_reads_a_header_longer_than_the_sample():
+    comma = next(o for o in _options(f"a,b;c,{_LONG_CELL}\n1\n".encode()) if o["separator"] == "comma")
+    assert comma["columns"][:2] == ["a", "b;c"]
+    assert len(comma["columns"]) == 3
+    assert comma["mismatched_rows"] == 1
+
+
+def test_csv_asks_about_a_short_row_after_a_long_field():
+    assert _options(f"a,b\n1,{_LONG_CELL}\n2\n".encode())[0]["mismatched_rows"] == 1
+
+
+def test_csv_blank_tab_line_offers_to_keep_or_skip_it():
+    options = _options(b" \t \ncity\tprice\nA\t10\n")
+    tabs = {option["skip_blank_header"]: option["columns"] for option in options if option["separator"] == "tab"}
+    assert tabs == {False: [" ", " .1"], True: ["city", "price"]}
+
+
+def test_csv_question_leaves_out_a_reading_with_an_unclosed_quote():
+    assert [o["separator"] for o in _options(b'x;"y,z\n1;2,3\n4\n')] == ["comma", "tab"]
+
+
+@pytest.mark.parametrize("content", [b'a,b\n1,"2\n', b'a;b\n"1;2\n', b'"a,b\n1,2\n'])
+def test_csv_unclosed_quote_is_an_error_and_not_a_question(content):
+    before = list_sessions()
+    with pytest.raises(ValidationError, match="Could not parse CSV") as error:
+        load_csv(content, "quote.csv")
+    assert not isinstance(error.value, AmbiguousCsvError)
+    assert list_sessions() == before
 
 
 # ---------------------------------------------------------------------------
@@ -1195,7 +1464,7 @@ def test_rename_to_an_invalid_name_preserves_the_original_data(read_edited_table
     with pytest.raises(ValidationError, match="Choose a non-empty column name"):
         rename_column(session_id, "a", new_name)
 
-    assert read_edited_table(session_id) == [{"a": 1}]
+    assert read_edited_table(session_id) == [{"a": "1"}]
 
 
 @pytest.mark.parametrize("correction", [False, True], ids=["direct", "correction"])
@@ -1210,7 +1479,7 @@ def test_drop_last_column_preserves_the_original_data(read_edited_table, correct
             else:
                 drop_column(session_id, "a")
 
-    assert read_edited_table(session_id) == [{"a": 1}]
+    assert read_edited_table(session_id) == [{"a": "1"}]
 
 
 def test_failed_preview_preserves_the_original_data(read_edited_table):
@@ -1324,74 +1593,76 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
 
 
 @pytest.mark.parametrize(
-    ("content", "columns", "rows"),
+    ("content", "separator", "columns", "rows"),
     [
-        ("nombre;ciudad, país;precio\nAna;París;10\nBob;Lyon, Francia;20\n", ["nombre", "ciudad, país", "precio"], 2),
-        ("producto;precio, EUR\nTornillo, M4;10\nTuerca;20\n", ["producto", "precio, EUR"], 2),
-        ("id,notes; comments\n1,ok\n2,late; call back\n3,fine\n", ["id", "notes; comments"], 3),
+        ("nombre;ciudad, país;precio\nAna;París;10\nBob;Lyon, Francia;20\n", None, ["nombre", "ciudad, país", "precio"], 2),
+        ("producto;precio, EUR\nTornillo, M4;10\nTuerca;20\n", None, ["producto", "precio, EUR"], 2),
+        ("id,notes; comments\n1,ok\n2,late; call back\n3,fine\n", "comma", ["id", "notes; comments"], 3),
         # The rival has rows with extra fields, or explains one only in part.
-        ("producto;precio, EUR\nTornillo, M4, zinc;10\nTuerca;20\n", ["producto", "precio, EUR"], 2),
-        ("id,notes; comments\n1,ok\n2,late; call; back\n3,fine\n", ["id", "notes; comments"], 3),
+        ("producto;precio, EUR\nTornillo, M4, zinc;10\nTuerca;20\n", None, ["producto", "precio, EUR"], 2),
+        ("id,notes; comments\n1,ok\n2,late; call; back\n3,fine\n", "comma", ["id", "notes; comments"], 3),
         (
             "id;nombre, apellido, alias;precio\n1;Ana;10\n2;Pérez, Juan;20\n3;Eva;30\n",
-            ["id", "nombre, apellido, alias", "precio"], 3,
+            None, ["id", "nombre, apellido, alias", "precio"], 3,
         ),
         (
             "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Eva,30\n",
-            ["id", "name; surname; alias", "price"], 3,
+            "comma", ["id", "name; surname; alias", "price"], 3,
         ),
         # The rival is wider than the real header, but explains no row completely.
         (
             "id;nombre, apellido, alias, apodo;precio\n1;Ana;10\n2;Pérez, Juan;20\n3;Eva;30\n",
-            ["id", "nombre, apellido, alias, apodo", "precio"], 3,
+            None, ["id", "nombre, apellido, alias, apodo", "precio"], 3,
         ),
-        ("producto;precio, EUR, IVA\nTornillo, M4, zinc, inox;10\nTuerca;20\n", ["producto", "precio, EUR, IVA"], 2),
-        # Row numbers before text: the comma needs only one row of advantage.
-        ("id,notes; comments\n1,ok\n2,late; call back\n", ["id", "notes; comments"], 2),
-        ("id,description; details\n1,a; b\n2,c; d\n3,plain\n", ["id", "description; details"], 3),
-        # A semicolon that leaves some row unsplit does not stop a comma two rows ahead.
+        ("producto;precio, EUR, IVA\nTornillo, M4, zinc, inox;10\nTuerca;20\n", None, ["producto", "precio, EUR, IVA"], 2),
+        # The semicolon splits the header and some row, so the comma has to be chosen.
+        ("id,notes; comments\n1,ok\n2,late; call back\n", "comma", ["id", "notes; comments"], 2),
+        ("id,description; details\n1,a; b\n2,c; d\n3,plain\n", "comma", ["id", "description; details"], 3),
         (
             "id,name; surname; alias,price\n1,Ana,10\n2,Perez; Juan,20\n3,Eva; Evita; E,30\n4,Luis,40\n5,Sol,50\n",
-            ["id", "name; surname; alias", "price"], 5,
+            "comma", ["id", "name; surname; alias", "price"], 5,
         ),
         (
             "id,notes; comments; followup,status\n1,late; call; tomorrow,open\n2,call; back,open\n3,ok,closed\n",
-            ["id", "notes; comments; followup", "status"], 3,
+            "comma", ["id", "notes; comments; followup", "status"], 3,
         ),
-        # Commas or semicolons inside values never stop a tab.
+        # Commas or semicolons inside values do not stop a tab.
         (
             "apellido, nombre, alias\tciudad\tedad\tnota\nPérez, Ana, Anita\tMadrid\t30\tok\nGil, Luis\tBilbao\t41\tok\n"
             "Sanz, Eva, Evi, E.\tVigo\t25\tok\nRuiz\tJaén\t33\tok\nMora\tLugo\t52\tok\n",
-            ["apellido, nombre, alias", "ciudad", "edad", "nota"], 5,
+            None, ["apellido, nombre, alias", "ciudad", "edad", "nota"], 5,
         ),
         (
             "apellido; nombre; alias\tciudad\tedad\tnota\nPérez; Ana; Anita\tMadrid\t30\tok\nGil; Luis\tBilbao\t41\tok\n"
             "Sanz; Eva; Evi; E.\tVigo\t25\tok\nRuiz\tJaén\t33\tok\nMora\tLugo\t52\tok\n",
-            ["apellido; nombre; alias", "ciudad", "edad", "nota"], 5,
+            None, ["apellido; nombre; alias", "ciudad", "edad", "nota"], 5,
         ),
         (
             "id, label, notes\tstatus\towner\n1, a, x\topen\tAna\n2, b\topen\tBob\n3, c, z\tclosed\tEve, archived\n",
-            ["id, label, notes", "status", "owner"], 3,
+            None, ["id, label, notes", "status", "owner"], 3,
         ),
-        # A semicolon first in the header that explains every row beats a wider comma header.
-        ("producto;precio, EUR, IVA\nTornillo, M4;10\nTuerca, M5;20\n", ["producto", "precio, EUR, IVA"], 2),
+        # The comma header is wider, but leaves some row short.
+        ("producto;precio, EUR, IVA\nTornillo, M4;10\nTuerca, M5;20\n", None, ["producto", "precio, EUR, IVA"], 2),
         (
             "id;nombre, apellido, alias, apodo;precio\n1;García, Ana;10\n2;Pérez, Juan;20\n",
-            ["id", "nombre, apellido, alias, apodo", "precio"], 2,
+            None, ["id", "nombre, apellido, alias, apodo", "precio"], 2,
         ),
         (
             "id;nombre, apellido, alias, apodo;precio\n1;Ana;10\n2;a, b, c, d;20\n3;Eva;30\n",
-            ["id", "nombre, apellido, alias, apodo", "precio"], 3,
+            None, ["id", "nombre, apellido, alias, apodo", "precio"], 3,
         ),
-        # A comma first in the header that completes every row beats a wider semicolon header matched by chance.
+        # The semicolon header is wider and fits one row by chance.
         (
             "id,nombre; apellido; alias; apodo,precio\n1,Ana,10\n2,a; b; c; d,20\n3,Eva,30\n",
-            ["id", "nombre; apellido; alias; apodo", "precio"], 3,
+            "comma", ["id", "nombre; apellido; alias; apodo", "precio"], 3,
         ),
     ],
 )
-def test_csv_prefers_the_separator_that_explains_more_rows(content, columns, rows):
-    result = load_csv(content.encode(), "data.csv")
+def test_csv_prefers_the_separator_that_explains_more_rows(content, separator, columns, rows):
+    if separator:
+        result = _load_after_asking(content.encode(), separator)
+    else:
+        result = load_csv(content.encode(), "data.csv")
     assert list(result["columns_info"]) == columns
     assert len(result["preview_rows"]) == rows
 
@@ -1416,7 +1687,7 @@ def test_csv_numbers_after_a_blank_tab_line_are_ambiguous(content):
 
 
 def test_csv_quoted_empty_header_is_not_a_blank_line():
-    result = load_csv(b'""\na;b\nc;d\n', "data.csv")
+    result = _load_after_asking(b'""\na;b\nc;d\n', "comma")
     assert result["preview_rows"] == [{"Unnamed: 0": "a;b"}, {"Unnamed: 0": "c;d"}]
 
 

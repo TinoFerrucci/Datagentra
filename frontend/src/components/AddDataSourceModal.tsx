@@ -7,7 +7,8 @@ import {
   ChevronDown, ChevronUp, HardDrive,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import type { CsvUploadOptions, ExternalConnection, UploadResult } from '@/hooks/useDatagentra'
+import { CsvSeparatorQuestion } from '@/hooks/useDatagentra'
+import type { CsvSeparatorOption, CsvUploadOptions, ExternalConnection, UploadResult } from '@/hooks/useDatagentra'
 
 interface AddDataSourceModalProps {
   onClose: () => void
@@ -23,9 +24,11 @@ interface AddDataSourceModalProps {
   onSwitchSource: (sourceId: string) => Promise<void>
   onUpload: (file: File, options?: CsvUploadOptions) => Promise<UploadResult>
   onFixUpload: (sessionId: string, prompt: string) => Promise<UploadResult>
-  onConfirm: (sessionId: string) => Promise<void>
+  onConfirm: (sessionId: string, replaces?: string) => Promise<void>
   onRenameColumn: (sessionId: string, oldName: string, newName: string) => Promise<UploadResult>
   onDropColumn: (sessionId: string, columnName: string) => Promise<UploadResult>
+  /** The uploaded source that a new CSV file takes the place of. */
+  replaces?: { id: string; name: string }
 }
 
 type Tab = 'local' | 'postgres' | 'mysql'
@@ -47,6 +50,7 @@ export function AddDataSourceModal({
   onConfirm,
   onRenameColumn,
   onDropColumn,
+  replaces,
 }: AddDataSourceModalProps) {
   const [tab, setTab] = useState<Tab>('local')
   const [applying, setApplying] = useState(false)
@@ -55,7 +59,9 @@ export function AddDataSourceModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/20 dark:bg-black/55 backdrop-blur-[2px]">
       <div className="w-full max-w-lg bg-card border border-border rounded-xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-          <h2 className="font-semibold text-base tracking-tight">Add data source</h2>
+          <h2 className="min-w-0 truncate font-semibold text-base tracking-tight">
+            {replaces ? `Replace ${replaces.name}` : 'Add data source'}
+          </h2>
           <button
             onClick={onClose}
             title="Close"
@@ -67,8 +73,8 @@ export function AddDataSourceModal({
           </button>
         </div>
 
-        {/* Tab selector */}
-        <div className="flex border-b border-border px-5 pt-3 gap-1">
+        {/* Tab selector: a source is only replaced by a local file */}
+        <div className={cn('flex border-b border-border px-5 pt-3 gap-1', replaces && 'hidden')}>
           {([
             { id: 'local' as const, icon: <HardDrive className="w-4 h-4" />, label: 'Local' },
             { id: 'postgres' as const, icon: <Database className="w-4 h-4" />, label: 'PostgreSQL' },
@@ -101,6 +107,7 @@ export function AddDataSourceModal({
               onDropColumn={onDropColumn}
               applying={applying}
               setApplying={setApplying}
+              replaces={replaces}
             />
           )}
           {(tab === 'postgres' || tab === 'mysql') && <RemoteTab dbType={tab} onConnect={onConnect} onSwitchSource={onSwitchSource} />}
@@ -116,13 +123,6 @@ export function AddDataSourceModal({
 
 type LocalStep = 'drop' | 'uploading' | 'editing' | 'confirming' | 'done'
 
-const CSV_RETRY_OPTIONS: [string, CsvUploadOptions][] = [
-  ['Comma', { separator: 'comma' }],
-  ['Semicolon', { separator: 'semicolon' }],
-  ['Tab (keep blank header)', { separator: 'tab' }],
-  ['Tab (skip blank header)', { separator: 'tab', skipBlankHeader: true }],
-]
-
 function LocalTab({
   onUpload,
   onFixUpload,
@@ -131,7 +131,8 @@ function LocalTab({
   onDropColumn,
   applying,
   setApplying,
-}: Pick<AddDataSourceModalProps, 'onUpload' | 'onFixUpload' | 'onConfirm' | 'onRenameColumn' | 'onDropColumn'> & {
+  replaces,
+}: Pick<AddDataSourceModalProps, 'onUpload' | 'onFixUpload' | 'onConfirm' | 'onRenameColumn' | 'onDropColumn' | 'replaces'> & {
   applying: boolean
   setApplying: (applying: boolean) => void
 }) {
@@ -139,7 +140,7 @@ function LocalTab({
   const [progress, setProgress] = useState(0)
   const [result, setResult] = useState<UploadResult | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [failedCsv, setFailedCsv] = useState<File | null>(null)
+  const [question, setQuestion] = useState<{ file: File; options: CsvSeparatorOption[] } | null>(null)
   const [correction, setCorrection] = useState('')
   const [pendingColumnEdits, setPendingColumnEdits] = useState(0)
 
@@ -149,15 +150,15 @@ function LocalTab({
   const upload = useCallback(async (file: File, options?: CsvUploadOptions) => {
     setStep('uploading')
     setError(null)
-    // A retry keeps the options on screen until one of them loads the file.
-    if (!options) setFailedCsv(null)
+    // A chosen separator keeps the question until it loads the file.
+    if (!options) setQuestion(null)
     setProgress(20)
     try {
       const fakeProgress = setInterval(() => setProgress((p) => Math.min(p + 15, 85)), 300)
       const data = await onUpload(file, options).finally(() => clearInterval(fakeProgress))
       setProgress(100)
       setResult(data)
-      setFailedCsv(null)
+      setQuestion(null)
 
       if (data.source_type === 'sqlite') {
         await onConfirm(data.session_id)
@@ -166,10 +167,10 @@ function LocalTab({
         setStep('editing')
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Upload failed'
-      setError(message)
-      if (!options && /\.csv$/i.test(file.name) && /^Ambiguous CSV (separator|header)\b/.test(message)) {
-        setFailedCsv(file)
+      if (err instanceof CsvSeparatorQuestion) {
+        setQuestion({ file, options: err.options })
+      } else {
+        setError(err instanceof Error ? err.message : 'Upload failed')
       }
       setStep('drop')
     }
@@ -181,7 +182,7 @@ function LocalTab({
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
-    accept: {
+    accept: replaces ? { 'text/csv': ['.csv'] } : {
       'text/csv': ['.csv'],
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
       'application/vnd.ms-excel': ['.xls'],
@@ -196,7 +197,7 @@ function LocalTab({
     if (!result || applying) return
     setStep('confirming')
     try {
-      await onConfirm(result.session_id)
+      await onConfirm(result.session_id, replaces?.id)
       setStep('done')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to activate source')
@@ -242,6 +243,18 @@ function LocalTab({
     return {}
   }
 
+  if (step === 'drop' && question) {
+    return (
+      <SeparatorQuestion
+        filename={question.file.name}
+        options={question.options}
+        error={error}
+        onChoose={(options) => upload(question.file, options)}
+        onCancel={() => { setQuestion(null); setError(null) }}
+      />
+    )
+  }
+
   if (step === 'drop') {
     return (
       <div className="p-5 space-y-4">
@@ -256,8 +269,8 @@ function LocalTab({
         >
           <input {...getInputProps()} />
           <Upload className="w-10 h-10 mx-auto mb-3 text-muted-foreground" />
-          <p className="text-sm font-medium">Drop your file here or click to browse</p>
-          <p className="text-xs text-muted-foreground mt-1">.csv · .xlsx · .db (SQLite)</p>
+          <p className="text-sm font-medium">{replaces ? 'Drop the new CSV file here or click to browse' : 'Drop your file here or click to browse'}</p>
+          <p className="text-xs text-muted-foreground mt-1">{replaces ? '.csv' : '.csv · .xlsx · .db (SQLite)'}</p>
           <p className="text-[11px] text-muted-foreground mt-1">Max 50 MB</p>
         </div>
         {error && (
@@ -265,24 +278,6 @@ function LocalTab({
             <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
             <span>{error}</span>
           </div>
-        )}
-        {failedCsv && (
-          <fieldset className="min-w-0 space-y-2">
-            <legend className="text-sm font-medium">Retry with a CSV separator</legend>
-            <p className="truncate text-xs text-muted-foreground" title={failedCsv.name}>{failedCsv.name}</p>
-            <div className="grid grid-cols-2 gap-2">
-              {CSV_RETRY_OPTIONS.map(([label, options]) => (
-                <button
-                  key={label}
-                  type="button"
-                  onClick={() => upload(failedCsv, options)}
-                  className="px-2 py-2 rounded-lg border border-border text-sm font-medium hover:bg-muted focus-visible:ring-2 focus-visible:ring-accent transition-colors"
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </fieldset>
         )}
       </div>
     )
@@ -406,9 +401,118 @@ function LocalTab({
           className="flex-1 px-4 py-2.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-medium transition-colors active:scale-[0.98] disabled:opacity-50 flex items-center justify-center gap-2"
         >
           {step === 'confirming' ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-          {step === 'confirming' ? 'Activating...' : 'Use this source'}
+          {step === 'confirming' ? 'Activating...' : replaces ? 'Replace source' : 'Use this source'}
         </button>
       </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// CSV SEPARATOR QUESTION
+// ---------------------------------------------------------------------------
+
+const SEPARATOR_NAMES = { comma: 'Comma', semicolon: 'Semicolon', tab: 'Tab' }
+
+function SeparatorQuestion({
+  filename,
+  options,
+  error,
+  onChoose,
+  onCancel,
+}: {
+  filename: string
+  options: CsvSeparatorOption[]
+  error: string | null
+  onChoose: (options: CsvUploadOptions) => Promise<void>
+  onCancel: () => void
+}) {
+  // A blank line with tabs on top makes two tab readings.
+  const twoTabs = options.filter((option) => option.separator === 'tab').length > 1
+
+  return (
+    <div className="p-5 space-y-4">
+      <div className="space-y-1">
+        <h3 className="text-sm font-medium">Which table looks right?</h3>
+        <p className="text-xs text-muted-foreground break-words">
+          The separator of <span className="font-medium">{filename}</span> is not clear, so nothing has been loaded. The best match comes first.
+        </p>
+        <p className="text-xs text-muted-foreground">
+          If there is a title above the table, no option will look right: cancel, delete the lines above the column names and upload the file again.
+        </p>
+      </div>
+
+      {error && (
+        <div role="alert" className="flex gap-2 items-start p-3 rounded-lg bg-destructive/5 border border-destructive/25 text-sm text-destructive">
+          <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+          <span className="min-w-0 break-words">{error}</span>
+        </div>
+      )}
+
+      {options.map((option, index) => {
+        const blank = twoTabs && option.separator === 'tab' ? ` (${option.skip_blank_header ? 'skip' : 'keep'} blank header)` : ''
+        const name = `${SEPARATOR_NAMES[option.separator]}${blank}`
+        const mismatched = option.mismatched_rows
+        return (
+          <section key={name} aria-label={name} className="rounded-lg border border-border overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-muted/60">
+              <div>
+                <h4 className="text-xs font-medium">{name}</h4>
+                <p className="text-[11px] text-muted-foreground">
+                  {`${option.columns.length} ${option.columns.length === 1 ? 'column' : 'columns'} · ${
+                    mismatched === 0 ? 'all sample rows match' : `${mismatched} sample ${mismatched === 1 ? 'row does' : 'rows do'} not match`
+                  }`}
+                </p>
+                {option.problem && <p className="text-[11px] text-destructive">{option.problem}</p>}
+              </div>
+              <button
+                type="button"
+                autoFocus={index === 0}
+                disabled={option.problem !== null}
+                onClick={() => onChoose({ separator: option.separator, skipBlankHeader: option.skip_blank_header })}
+                className="px-3 py-1.5 rounded-lg border border-border bg-background text-xs font-medium hover:bg-muted focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 transition-colors"
+              >
+                {`Use ${name.toLowerCase()}`}
+              </button>
+            </div>
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label={`Preview with ${name.toLowerCase()}`}
+              className="overflow-x-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+            >
+              <table className="w-full text-[11px] font-mono tabular-nums">
+                <thead className="bg-muted">
+                  <tr>
+                    {option.columns.map((column, i) => (
+                      <th key={i} className="px-2 py-1.5 text-left font-medium text-muted-foreground whitespace-nowrap">{column}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {option.rows.map((row, i) => (
+                    <tr key={i} className="border-t border-border">
+                      {row.map((cell, j) => (
+                        <td key={j} className="px-2 py-1.5 text-muted-foreground whitespace-nowrap">
+                          {cell === '' ? <span className="italic opacity-40">—</span> : String(cell)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )
+      })}
+
+      <button
+        type="button"
+        onClick={onCancel}
+        className="w-full px-4 py-2.5 rounded-lg border border-border text-sm font-medium hover:bg-muted focus-visible:ring-2 focus-visible:ring-accent transition-colors"
+      >
+        Cancel
+      </button>
     </div>
   )
 }

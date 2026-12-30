@@ -14,6 +14,7 @@ import {
   Settings,
   Code2,
   Copy,
+  Upload,
 } from 'lucide-react'
 import logoUrl from '../statics/logo.png'
 import datagentraUrl from '../statics/datagentra.png'
@@ -24,7 +25,7 @@ import { SetupWizard } from './components/SetupWizard'
 import { SettingsModal } from './components/SettingsModal'
 import { AddDataSourceModal } from './components/AddDataSourceModal'
 import { cn } from './lib/utils'
-import type { Conversation } from './hooks/useDatagentra'
+import type { Conversation, DataSource } from './hooks/useDatagentra'
 
 type RightPanel = 'schema' | 'sql'
 
@@ -119,6 +120,7 @@ export default function App() {
   const [editingTitle, setEditingTitle] = useState('')
   const [showSettings, setShowSettings] = useState(false)
   const [showDBConnect, setShowDBConnect] = useState(false)
+  const [replaceSource, setReplaceSource] = useState<DataSource | null>(null)
   const editInputRef = useRef<HTMLInputElement>(null)
 
   const {
@@ -323,6 +325,16 @@ export default function App() {
                       <span className="ml-auto w-1.5 h-1.5 rounded-full bg-accent flex-shrink-0" />
                     )}
                   </button>
+                  {(source.type === 'csv' || source.type === 'xlsx') && (
+                    <button
+                      onClick={() => setReplaceSource(source)}
+                      title="Replace with a new CSV"
+                      aria-label={`Replace ${source.name} with a new CSV`}
+                      className="absolute right-1 hidden group-hover:flex group-focus-within:flex p-0.5 rounded-md bg-muted text-muted-foreground hover:text-foreground transition-colors"
+                    >
+                      <Upload className="w-3 h-3" />
+                    </button>
+                  )}
                   {(source.type === 'postgres' || source.type === 'mysql') && (
                     <button
                       onClick={() => deleteDatabaseConnection(source.id)}
@@ -500,9 +512,10 @@ export default function App() {
       )}
 
       {/* Add data source modal */}
-      {showDBConnect && (
+      {(showDBConnect || replaceSource) && (
         <AddDataSourceModal
-          onClose={() => setShowDBConnect(false)}
+          replaces={replaceSource ?? undefined}
+          onClose={() => { setShowDBConnect(false); setReplaceSource(null) }}
           onConnect={connectDatabase}
           onSwitchSource={switchDataSource}
           onUpload={uploadFile}

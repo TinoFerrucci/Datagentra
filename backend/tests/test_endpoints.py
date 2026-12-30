@@ -343,6 +343,31 @@ def test_upload_valid_csv_returns_200(client):
     assert "session_id" in data
 
 
+@pytest.mark.parametrize(("content", "separator", "mismatched"), [
+    (b"Extracto de cuenta\nFecha;Concepto;Importe\n01/01;Pago;-5,50\n", "semicolon", 2),
+    (b"Reporte de ventas\nfecha,producto,total\n1,a,2\n", "comma", 2),
+    (b'Reporte\r\n"fecha"\t"producto"\r\n\r\n1\t"a\nb"\r\n', "tab", 2),
+    (b'""\na,b\nc,d\n', "comma", 2),
+    # More lines above, a total below, or rows of another width.
+    (b"Extracto\nCuenta 123\nFecha;Concepto;Importe\n01/01;Pago;-5,50\n02/01;Luz;-7,25\n", "semicolon", 3),
+    (b"Reporte\nfecha,producto,total\n1,a,2\n2,b,3\nTotal\n", "comma", 3),
+    (b"Extracto\nFecha;Concepto;Importe\n01/01;Pago;-5,50;\n", "semicolon", 2),
+])
+def test_upload_asks_about_a_title_above_a_table(client, content, separator, mismatched):
+    from app.data_loader import list_sessions
+
+    before = set(list_sessions())
+    files = {"file": ("report.csv", content, "text/csv")}
+    response = client.post("/api/upload", files=files)
+    assert response.status_code == 422
+    assert set(list_sessions()) == before
+    assert "title above the table" in response.json()["detail"]
+    options = {option["separator"]: option for option in response.json()["options"]}
+    assert options[separator]["mismatched_rows"] == mismatched
+    assert options[separator]["problem"]
+    assert not options["tab" if separator != "tab" else "comma"]["problem"]
+
+
 def test_upload_resolves_ambiguous_tab_prefix_without_renaming_file(client):
     from app.data_loader import get_session, list_sessions
 
@@ -388,10 +413,63 @@ def test_upload_rejects_extra_fields_without_creating_a_session(client):
 
     before = set(list_sessions())
     files = {"file": ("data.csv", b'nombre;"precio, EUR"\nA;1,50;EXTRA\nB;2,75\n', "text/csv")}
-    response = client.post("/api/upload", files=files)
+    response = client.post("/api/upload", params={"separator": "semicolon"}, files=files)
     assert response.status_code == 422
     assert response.json()["detail"].startswith("CSV row 2 has 3 fields but the header has 2")
     assert set(list_sessions()) == before
+
+
+def test_upload_asks_with_options_and_loads_nothing(client):
+    from app.data_loader import list_sessions
+
+    before = set(list_sessions())
+    files = {"file": ("data.csv", b"a,b;c\n1,2;3\n", "text/csv")}
+    response = client.post("/api/upload", files=files)
+    assert response.status_code == 422
+    body = response.json()
+    assert body["detail"].startswith("Ambiguous CSV separator.")
+    assert [(o["separator"], o["columns"], o["rows"], o["mismatched_rows"]) for o in body["options"]] == [
+        ("comma", ["a", "b;c"], [[1, "2;3"]], 0),
+        ("semicolon", ["a,b", "c"], [[1.2, 3]], 0),
+        ("tab", ["a,b;c"], [["1,2;3"]], 0),
+    ]
+    assert set(list_sessions()) == before
+
+
+def test_confirming_a_replacement_leaves_only_the_new_source(client):
+    def upload(content, **params):
+        response = client.post("/api/upload", params=params, files={"file": ("ventas.csv", content, "text/csv")})
+        assert response.status_code == 200
+        return response.json()["session_id"]
+
+    def source_ids():
+        return [source["id"] for source in client.get("/api/datasource").json()["sources"]]
+
+    old = upload(b"a,b\n1,2\n")
+    new = upload(b"a,b;c\n1,2;3\n", separator="semicolon")
+    assert {old, new} <= set(source_ids())
+
+    response = client.post("/api/upload/confirm", json={"source_id": new, "replaces": old})
+    assert response.status_code == 200
+    assert response.json()["active_source"]["id"] == new
+    assert new in source_ids() and old not in source_ids()
+
+
+@pytest.mark.parametrize("replaces", [None, "same", "sqlite_default", "unknown"])
+def test_confirm_keeps_the_source_that_is_not_an_older_upload(client, replaces):
+    upload = client.post("/api/upload", files={"file": ("ventas.csv", b"a,b\n1,2\n", "text/csv")})
+    source_id = upload.json()["session_id"]
+    body = {"source_id": source_id, "replaces": source_id if replaces == "same" else replaces}
+    assert client.post("/api/upload/confirm", json=body).status_code == 200
+    ids = [source["id"] for source in client.get("/api/datasource").json()["sources"]]
+    assert source_id in ids and "sqlite_default" in ids
+
+
+def test_upload_asks_when_a_reading_has_an_infinite_number(client):
+    response = client.post("/api/upload", files={"file": ("data.csv", b"a,b;c\ninf,1;2\n", "text/csv")})
+    assert response.status_code == 422
+    comma = next(option for option in response.json()["options"] if option["separator"] == "comma")
+    assert comma["rows"] == [["inf", "1;2"]]
 
 
 def test_upload_can_skip_a_blank_tab_header_explicitly(client):
