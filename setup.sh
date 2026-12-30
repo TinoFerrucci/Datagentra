@@ -53,7 +53,7 @@ info()    { echo -e "${CYAN}ℹ $1${NC}"; }
 error()   { echo -e "${RED}✗ $1${NC}" >&2; }
 
 read_backend_config() {
-    local remaining line prefix key value suffix is_quoted
+    local remaining line first_line prefix key value suffix is_quoted
     local assignment_re="^[[:blank:]]*(export[[:blank:]]+)?('[^']+'|[^=#[:space:]]+)[[:blank:]]*=[[:blank:]]*"
     local quoted_re="^('([^'\\\\]|\\\\.)*'|\"([^\"\\\\]|\\\\.)*\")"
     local comment_re='[[:blank:]]+#.*$'
@@ -61,9 +61,17 @@ read_backend_config() {
     # The sentinel keeps command substitution from stripping trailing newlines.
     backend_config=$(cat "$BACKEND_ENV" && printf '.')
     backend_config=${backend_config%.}
+    backend_config_eol=$'\n'
+    if [[ $backend_config == *$'\n'* ]]; then
+        first_line=${backend_config%%$'\n'*}
+        if [[ $first_line == *$'\r' ]]; then
+            backend_config_eol=$'\r\n'
+        fi
+    fi
     remaining=$backend_config
     while [[ -n "$remaining" ]]; do
         line=${remaining%%$'\n'*}
+        line=${line%$'\r'}
         if [[ $line =~ $assignment_re ]]; then
             prefix=${BASH_REMATCH[0]}
             key=${BASH_REMATCH[2]}
@@ -100,6 +108,15 @@ read_backend_config() {
                     upload_default=${upload_raw#\"}
                     upload_default=${upload_default%\"}
                 fi
+            elif [[ $key == SQLITE_DB_PATH ]]; then
+                saved_sqlite_db_path=${value%"${value##*[![:blank:]]}"}
+                if [[ $is_quoted == true && $saved_sqlite_db_path == \'* ]]; then
+                    saved_sqlite_db_path=${saved_sqlite_db_path#\'}
+                    saved_sqlite_db_path=${saved_sqlite_db_path%\'}
+                elif [[ $is_quoted == true ]]; then
+                    saved_sqlite_db_path=${saved_sqlite_db_path#\"}
+                    saved_sqlite_db_path=${saved_sqlite_db_path%\"}
+                fi
             fi
         fi
         if [[ $remaining == *$'\n'* ]]; then
@@ -120,7 +137,11 @@ save_backend_config() (
         error "backend/.env changed during setup. Run ./setup.sh again."
         exit 1
     fi
-    mv -f "$temp_env" "$BACKEND_ENV"
+    if [[ -L "$BACKEND_ENV" ]]; then
+        cat "$temp_env" > "$BACKEND_ENV"
+    else
+        mv -f "$temp_env" "$BACKEND_ENV"
+    fi
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -132,6 +153,8 @@ banner
 SQLITE_DB_PATH="${SCRIPT_DIR}/db/datagentra.db"
 BACKEND_ENV="${SCRIPT_DIR}/backend/.env"
 backend_env_exists=false
+saved_sqlite_db_path=
+backend_config_eol=$'\n'
 upload_default=50
 # Space-delimited, not an associative array: macOS ships bash 3.2.
 existing_keys=" "
@@ -172,9 +195,9 @@ if [[ $backend_env_exists == true ]]; then
     while IFS= read -r setting; do
         if [[ $setting == *=* && $existing_keys != *" ${setting%%=*} "* ]]; then
             if [[ -n $updated_config && $updated_config != *$'\n' ]]; then
-                updated_config+=$'\n'
+                updated_config+=$backend_config_eol
             fi
-            updated_config+="$setting"$'\n'
+            updated_config+="$setting"$backend_config_eol
         fi
     done <<< "$default_config"
     if [[ $updated_config != "$backend_config" ]]; then
@@ -198,9 +221,26 @@ success "frontend/.env created"
 # ── Create SQLite database ────────────────────────────────────────────────────
 section "Creating SQLite database"
 
+backend_db_path=$SQLITE_DB_PATH
+db_note=
+if [[ -n "$saved_sqlite_db_path" ]]; then
+    saved_db_file=$saved_sqlite_db_path
+    # The backend starts in backend/, so relative paths are resolved from there.
+    if [[ $saved_db_file != /* && $saved_db_file != [a-zA-Z]:* ]]; then
+        saved_db_file="${SCRIPT_DIR}/backend/${saved_db_file}"
+    fi
+    # -ef compares files through symlinks. A database not created yet is matched by folder and name.
+    if [[ ! "$saved_db_file" -ef "$SQLITE_DB_PATH" ]] &&
+        ! [[ "${saved_db_file##*/}" == "${SQLITE_DB_PATH##*/}" && "${saved_db_file%/*}" -ef "${SQLITE_DB_PATH%/*}" ]]; then
+        backend_db_path=$saved_db_file
+        db_note=" (not used by the backend)"
+        warn "backend/.env sets SQLITE_DB_PATH=${saved_sqlite_db_path}, but setup prepares ${SQLITE_DB_PATH}"
+    fi
+fi
+
 if [[ -f "$SQLITE_DB_PATH" ]]; then
-    warn "Database already exists at: ${SQLITE_DB_PATH}"
-    ask RESEED "Recreate it? (this will delete all data) [y/N]" "N"
+    warn "Database already exists at: ${SQLITE_DB_PATH}${db_note}"
+    ask RESEED "Recreate it${db_note}? (this will delete all data) [y/N]" "N"
     if [[ "$RESEED" == [yY] ]]; then
         rm -f "$SQLITE_DB_PATH"
         info "Database deleted, recreating..."
@@ -220,7 +260,7 @@ if [[ ! -f "$SQLITE_DB_PATH" ]]; then
         error "Neither 'uv' nor 'python3' found. Install Python 3.12+ to create the database."
         exit 1
     fi
-    success "Database created: ${SQLITE_DB_PATH}"
+    success "Database created: ${SQLITE_DB_PATH}${db_note}"
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────────────
@@ -228,7 +268,7 @@ section "Setup complete"
 
 echo
 echo -e "${BOLD}Configuration saved:${NC}"
-echo -e "  Database:  ${YELLOW}${SQLITE_DB_PATH}${NC}"
+echo -e "  Database:  ${YELLOW}${backend_db_path}${NC}"
 echo -e "  Frontend:  ${YELLOW}http://localhost:5173${NC}"
 echo -e "  Backend:   ${YELLOW}http://localhost:8000${NC}"
 echo -e "  LLM:       ${CYAN}configurable from the UI on first launch${NC}"
