@@ -159,8 +159,8 @@ _BOOLEANS = ("True", "TRUE", "true", "False", "FALSE", "false")
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
-# '1,5', '2,5 kg' or '1,5 m2'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
-_DECIMAL_COMMA_VALUE = r"\s*\d+,\d+(?:[eE][+-]?\d+)?[^\d,]*(?:[23]\s*)?"
+# '1,5', '2,5 kg', '1,5 m2', '1,5 m3/s' or '1,5 g/100ml'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
+_DECIMAL_COMMA_VALUE = r"\s*\d+,\d+(?:[eE][+-]?\d+)?[^\d,]*(?:(?:[23](?=/)|/100)[^\d,]*)*(?:[23]\s*)?"
 
 # The standard library stops at 128KB per field; the upload size limit already bounds it.
 csv.field_size_limit(2**31 - 1)
