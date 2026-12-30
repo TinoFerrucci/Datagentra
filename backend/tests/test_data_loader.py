@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import threading
+import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -1391,6 +1392,25 @@ def test_correction_accepts_loose_json_with_a_non_json_code_block(read_edited_ta
     '```json\nExplanation: {"action": "drop", "column": "b"}\n```',
     '```jsonc {"action": "drop", "column": "b"}```',
     'Result:\n```json\n{"action": "drop", "column": "b"}',
+    '```[JSON] {"action": "drop", "column": "b"}```',
+    '```(json) {"action": "drop", "column": "b"}```',
+    '```application/json {"action": "drop", "column": "b"}```',
+    '```**Result:** {"action": "drop", "column": "b"}```',
+    '```\n**Resultado**: {"action": "drop", "column": "b"}\n```',
+    '```json {#action}\n{"action": "drop", "column": "b"}\n```',
+    '```{.json #resultado}\n{"action": "drop", "column": "b"}\n```',
+    '```// drop {b}\n{"action": "drop", "column": "b"}\n```',
+    '```json // drop {b}\n{"action": "drop", "column": "b"}\n```',
+    '```jsonc // {b}\n{"action": "drop", "column": "b"}\n```',
+    '```For column b: {"action": "drop", "column": "b"}```',
+    '```With b removed: {"action": "drop", "column": "b"}```',
+    '```json\nNew action: {"action": "drop", "column": "b"}\n```',
+    '```Drop b; result: {"action": "drop", "column": "b"}```',
+    '```json\n1) {"action": "drop", "column": "b"}\n```',
+    '```\njson {"action": "drop", "column": "b"}\n```',
+    '```json\n\u00a0{"action": "drop", "column": "b"}\n```',
+    '```\r\n// drop b\r\njson\r\n{"action": "drop", "column": "b"}\r\n```',
+    '```json\r\n// drop b\r\n\r\n{"action": "drop", "column": "b"}\r\n```',
 ])
 def test_correction_accepts_json_in_block_with_opening_line_or_text(read_edited_table, response):
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
@@ -1400,6 +1420,87 @@ def test_correction_accepts_json_in_block_with_opening_line_or_text(read_edited_
         result = apply_correction(session_id, "Drop b")
 
     assert result["preview_rows"] == read_edited_table(session_id) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("block", [
+    '```json\nWrong: {example}\n```',
+    '```\nExample: {example}\n```',
+    '```example: {example}\n```',
+    '```example: {example}["action"]\n```',
+    '```return{example}```',
+    '```print("Example")\n# Example\n{example}\n```',
+    '```json\n// wrong\n{example}\n```',
+])
+def test_correction_rejects_an_introduced_block_that_differs_from_loose_json(read_edited_table, block):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    example = '{"action": "drop", "column": "a"}'
+    llm = _mock_llm('{"action": "drop", "column": "b"}\n' + block.replace("{example}", example))
+
+    with patch("app.llm_provider._llm_instance", llm):
+        with pytest.raises(ValidationError, match="Could not interpret"):
+            apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+@pytest.mark.parametrize("opening", [
+    "```json\n// corrected\n", "```\nResult: ", "```Result: ", "```// drop b\n", "```json\nExplanation: ",
+])
+def test_correction_never_runs_the_loose_example_of_an_introduced_block(read_edited_table, opening):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(
+        'Not {"action": "drop", "column": "a"} but:\n'
+        + opening + '{"action": "drop", "column": "b"}\n```'
+    )
+
+    with patch("app.llm_provider._llm_instance", llm):
+        with pytest.raises(ValidationError, match="Could not interpret"):
+            apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+@pytest.mark.parametrize("response", [
+    'Column {"name": "b"}:\n```Result: {"action": "drop", "column": "b"}```',
+    '{"action": "drop", "column": "b"}\n```Result: {"columns": 1}```',
+    '{"action": "drop", "column": "b"}\n```Result: {"action": "drop", "column": "b"}```',
+])
+def test_correction_picks_the_action_among_loose_and_introduced_json(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(response)):
+        result = apply_correction(session_id, "Drop b")
+
+    assert result["preview_rows"] == read_edited_table(session_id) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("opening", [
+    "```\n", "```json\n", "```json ", "```javascript\n", "```application/json ", "```application/json\n",
+    "```[JSON] ", "```(json) ", '```json title="action"\n', "```{.json #result}\n", "```json {#action}\n",
+])
+def test_correction_prefers_a_bare_block_over_loose_json(read_edited_table, opening):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm(
+        'Not {"action": "drop", "column": "a"} but:\n'
+        + opening + '{"action": "drop", "column": "b"}\n```'
+    )
+
+    with patch("app.llm_provider._llm_instance", llm):
+        result = apply_correction(session_id, "Drop b")
+
+    assert result["preview_rows"] == read_edited_table(session_id) == [{"a": 1}]
+
+
+def test_correction_discards_a_blank_block_quickly(read_edited_table):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+    llm = _mock_llm('{"action": "drop", "column": "b"}\n```' + " " * 50_000 + "```")
+
+    started = time.monotonic()
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Drop b")
+
+    assert time.monotonic() - started < 5
+    assert read_edited_table(session_id) == [{"a": 1}]
 
 
 def test_correction_prefers_loose_json_over_json_inside_code(read_edited_table):
@@ -1426,6 +1527,9 @@ def test_correction_prefers_loose_json_over_json_inside_code(read_edited_table):
     '```Do not apply this: {"action":"drop","column":"b"}```',
     '```yaml\nexample: {"action":"drop","column":"b"}\n```',
     '```\nDo not apply this: {"action":"drop","column":"b"}\n```',
+    '```Never run: {"action":"drop","column":"b"}```',
+    '```No change: {"action":"drop","column":"b"}```',
+    '```Don\'t apply: {"action":"drop","column":"b"}```',
     '```\nbash {"action":"drop","column":"b"}\n```',
 ])
 def test_correction_rejects_json_that_is_part_of_code_in_a_block(read_edited_table, response):

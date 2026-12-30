@@ -115,8 +115,12 @@ def test_follow_up_and_history(ask, mock_llm, monkeypatch, stream):
     f'```// next query\n{NEXT}\n```',
     f'```\nResult: {NEXT}\n```',
 ])
-def test_wrapped_decision(ask, decision):
-    result = ask(PLAN, FIRST, decision, SECOND, STOP, "Combined").json()
+@pytest.mark.parametrize("stream", [False, True])
+def test_wrapped_decision(ask, decision, stream):
+    response = ask(PLAN, FIRST, decision, SECOND, STOP, "Combined", stream=stream)
+    if stream:
+        assert [e["query_index"] for e in response if e["event"] == "data"] == [0, 1]
+    result = final_result(response, stream)
     assert [q["sql"] for q in result["queries"]] == [FIRST, SECOND]
 
 
