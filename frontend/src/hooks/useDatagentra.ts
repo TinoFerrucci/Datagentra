@@ -73,6 +73,13 @@ export interface ChatMessage {
   streamingStep?: string
 }
 
+interface LocalExchange {
+  index: number
+  historyLength: number
+  user: ChatMessage
+  reply?: ChatMessage
+}
+
 export interface Conversation {
   id: string
   title: string
@@ -433,6 +440,33 @@ function apiMessageToChat(m: Record<string, unknown>): ChatMessage {
   }
 }
 
+// The server assigns new IDs and saves concurrent answers in completion order.
+// Match each pair only once, excluding history seen before the ask.
+function reconcileExchanges(history: ChatMessage[], local: LocalExchange[]) {
+  const matched = new Set<number>()
+  const remaining: LocalExchange[] = []
+  for (const exchange of local) {
+    const { user, reply, historyLength } = exchange
+    if (reply?.type !== 'error') {
+      const index = history.findIndex((message, i) => {
+        if (i < historyLength || matched.has(i)) return false
+        if (message.type !== 'user' || message.content !== user.content) return false
+        const answer = history[i + 1]
+        return !answer || (answer.type === 'agent' && (!reply || reply.isStreaming || answer.content === reply.content))
+      })
+      if (index >= 0 && history[index + 1]) {
+        matched.add(index)
+        continue
+      }
+      // A reload between the two writes has only the question. Keep the local pair.
+      if (index >= 0) history.pop()
+      exchange.historyLength = history.length
+    }
+    remaining.push(exchange)
+  }
+  return remaining
+}
+
 function schemaSuggestions(schema: Record<string, SchemaTable>): string[] {
   return Object.entries(schema).slice(0, 2).flatMap(([table, { columns }]) => {
     const questions = [
@@ -480,47 +514,69 @@ export function useDatagentra() {
     }
   }, [])
 
+  const visible = useRef<{ id: string | null; history: ChatMessage[] }>({ id: null, history: [] })
+  const exchanges = useRef(new Map<string | null, LocalExchange[]>())
+  const navigation = useRef(0)
+
+  const showMessages = useCallback((id: string | null) => {
+    if (visible.current.id !== id) return
+    const messages = [...visible.current.history]
+    const local = exchanges.current.get(id) ?? []
+    for (const { index, user, reply } of local) {
+      messages.splice(index, 0, user, ...(reply ? [reply] : []))
+    }
+    setMessages(messages)
+    setIsLoading(local.some(exchange => !exchange.reply))
+  }, [])
+
+  const openConversation = useCallback((id: string | null, history: ChatMessage[]) => {
+    const local = exchanges.current.get(id)
+    if (local) exchanges.current.set(id, reconcileExchanges(history, local))
+    visible.current = { id, history }
+    setActiveConversationId(id)
+    showMessages(id)
+  }, [showMessages])
+
   const loadConversation = useCallback(async (convId: string) => {
+    const request = ++navigation.current
     try {
       const res = await fetch(`${API_URL}/api/conversations/${convId}`)
       if (!res.ok) return
       const data = await res.json()
-      setActiveConversationId(convId)
-      setMessages((data.messages as Record<string, unknown>[]).map(apiMessageToChat))
+      if (request !== navigation.current) return
+      openConversation(convId, (data.messages as Record<string, unknown>[]).map(apiMessageToChat))
       logger.info('Conversation loaded', { convId, messageCount: data.messages?.length })
     } catch (err) {
       logger.error('loadConversation failed', { convId, error: String(err) })
     }
-  }, [])
+  }, [openConversation])
 
   const createConversation = useCallback(async () => {
+    const request = ++navigation.current
     try {
       const res = await fetch(`${API_URL}/api/conversations`, { method: 'POST' })
       const data: Conversation = await res.json()
       setConversations((prev) => [data, ...prev])
-      setActiveConversationId(data.id)
-      setMessages([])
+      if (request === navigation.current) openConversation(data.id, [])
       logger.info('Conversation created', { convId: data.id })
       return data
     } catch (err) {
       logger.error('createConversation failed', { error: String(err) })
       return null
     }
-  }, [])
+  }, [openConversation])
 
   const deleteConversation = useCallback(async (convId: string) => {
     try {
       await fetch(`${API_URL}/api/conversations/${convId}`, { method: 'DELETE' })
       setConversations((prev) => prev.filter((c) => c.id !== convId))
-      if (activeConversationId === convId) {
-        setActiveConversationId(null)
-        setMessages([])
-      }
+      exchanges.current.delete(convId)
+      if (visible.current.id === convId) openConversation(null, [])
       logger.info('Conversation deleted', { convId })
     } catch (err) {
       logger.error('deleteConversation failed', { convId, error: String(err) })
     }
-  }, [activeConversationId])
+  }, [openConversation])
 
   const renameConversation = useCallback(async (convId: string, title: string) => {
     try {
@@ -665,7 +721,7 @@ export function useDatagentra() {
     fetchSetupStatus()
     Promise.all([fetchDataSources(), fetchLLMInfo(), fetchConversations()]).then(
       ([, , convs]) => {
-        if (convs && convs.length > 0) {
+        if (navigation.current === 0 && convs && convs.length > 0) {
           loadConversation(convs[0].id)
         }
       }
@@ -683,10 +739,25 @@ export function useDatagentra() {
       content: question,
       timestamp: new Date(),
     }
-    setMessages((prev) => [...prev, userMsg])
-    setIsLoading(true)
+    const origin = activeConversationId
+    const exchange: LocalExchange = {
+      index: messages.length,
+      historyLength: visible.current.history.length,
+      user: userMsg,
+    }
+    const local = exchanges.current.get(origin) ?? []
+    local.push(exchange)
+    exchanges.current.set(origin, local)
+    showMessages(origin)
 
-    const agentId = crypto.randomUUID()
+    const updateReply = (patch: Partial<ChatMessage>) => {
+      const previous = exchange.reply ?? {
+        id: crypto.randomUUID(), type: 'agent', content: '', timestamp: new Date(),
+      }
+      exchange.reply = { ...previous, ...patch }
+      showMessages(origin)
+      return exchange.reply
+    }
     const t0 = performance.now()
     logger.info('Ask started', { question, convId: activeConversationId, source: activeSource?.id })
 
@@ -713,22 +784,17 @@ export function useDatagentra() {
       }
 
       // Connection established — replace spinner with streaming agent message
-      setIsLoading(false)
-      setMessages((prev) => [...prev, {
-        id: agentId,
-        type: 'agent',
-        content: '',
-        isStreaming: true,
-        streamingStep: 'Planning query...',
-        timestamp: new Date(),
-      }])
+      updateReply({ isStreaming: true, streamingStep: 'Planning query...' })
 
       await consumeAskStream(
         res.body!,
         (patch, convId) => {
-          setMessages((prev) => prev.map((m) => (m.id === agentId ? { ...m, ...patch } : m)))
+          const reply = updateReply(patch)
           if (convId !== undefined) {
-            if (convId !== activeConversationId) setActiveConversationId(convId)
+            if (origin === null && visible.current.id === null) {
+              exchanges.current.delete(null)
+              openConversation(convId, [userMsg, reply])
+            }
             fetchConversations()
           }
         },
@@ -754,25 +820,9 @@ export function useDatagentra() {
         }
         fetchDataSources()
       }
-      setMessages((prev) => {
-        const hasPlaceholder = prev.some((m) => m.id === agentId)
-        if (hasPlaceholder) {
-          return prev.map((m) => m.id === agentId
-            ? { ...m, ...errorDetails, type: 'error' as const, content: msg, isStreaming: false, streamingStep: undefined }
-            : m)
-        }
-        return [...prev, {
-          id: crypto.randomUUID(),
-          type: 'error' as const,
-          content: msg,
-          ...errorDetails,
-          timestamp: new Date(),
-        }]
-      })
-    } finally {
-      setIsLoading(false)
+      updateReply({ ...errorDetails, type: 'error', content: msg, isStreaming: false, streamingStep: undefined })
     }
-  }, [activeSource, activeConversationId, fetchConversations, fetchDataSources, fetchSchema, selectSource])
+  }, [activeSource, activeConversationId, messages.length, showMessages, openConversation, fetchConversations, fetchDataSources, fetchSchema, selectSource])
 
   // ---------------------------------------------------------------------------
   // File uploads
