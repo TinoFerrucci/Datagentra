@@ -11,12 +11,12 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import date, datetime
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
 from tempfile import gettempdir
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from unicodedata import decimal
 
 import pandas as pd
@@ -37,6 +37,14 @@ MAX_FILE_SIZE_MB = int(os.getenv("MAX_UPLOAD_SIZE_MB", "50"))
 
 class ValidationError(Exception):
     pass
+
+
+class AmbiguousCsvError(ValidationError):
+    """The separator is not clear: the options show how the file reads with each one."""
+
+    def __init__(self, message: str, options: list[dict]) -> None:
+        super().__init__(message)
+        self.options = options
 
 
 # ---------------------------------------------------------------------------
@@ -139,12 +147,13 @@ def _analyze_dataframe(df: pd.DataFrame) -> dict:
 
 CsvSeparator = Literal["comma", "semicolon", "tab"]
 _CSV_SEPARATORS = {"comma": ",", "semicolon": ";", "tab": "\t"}
+_SINGLE_COLUMN = "\x1f"
 _CSV_SAMPLE_ROWS = 32
 _CSV_SAMPLE_RECORD_CHARS = 256 * 1024
+_CSV_PREVIEW_ROWS = 5
+_CSV_PREVIEW_CHARS = 100
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
-# Any digits with dots or commas, whichever of the two marks the decimals.
-_ANY_NUMBER = r"[+-]?\d[\d.,]*(?:[eE][+-]?\d+)?"
 
 # The standard library stops at 128KB per field; the upload size limit already bounds it.
 csv.field_size_limit(2**31 - 1)
@@ -164,13 +173,14 @@ def _line_start(text: str, offset: int) -> int:
     return max(text.rfind("\r", 0, offset), text.rfind("\n", 0, offset)) + 1
 
 
-class _SampleLimit(Exception):
+class _UnclosedQuote(Exception):
     pass
 
 
-def _sample_records(stream: io.StringIO, separator: str, start: int, *, header: bool = False) -> Iterator[tuple[int, list[str]]]:
-    """Bound what a speculative reader can consume before it returns a record."""
+def _sample_records(text: str, stream: io.StringIO, separator: str, start: int) -> Iterator[tuple[int, list[str]]]:
+    """Yield the records that the load would read; bound what an unclosed quote can consume."""
     stream.seek(start)
+    blank = " \t\r\n".replace(separator, "")  # pandas skips unquoted lines made of these
     remaining: int | None = None
     reached_eof = False
 
@@ -185,155 +195,142 @@ def _sample_records(stream: io.StringIO, separator: str, start: int, *, header: 
             line = stream.readline(remaining + 1)
             remaining -= len(line)
             if remaining < 0:
-                raise _SampleLimit(continuation)
+                # Past the sample size, only a quote that can still close is worth reading.
+                if text.find('"', continuation) == -1:
+                    raise _UnclosedQuote
+                stream.seek(continuation)
+                line, remaining = stream.readline(), len(text)
         reached_eof = not line
         return line
 
     rows = csv.reader(iter(read_line, ""), delimiter=separator)
     for _ in range(_CSV_SAMPLE_ROWS):
-        try:
-            while True:
-                offset = stream.tell()
-                remaining = None
-                row = next(rows, None)
-                if row is None or reached_eof:
-                    return
-                # A header written as "" is a column, not a blank line.
-                if row and (len(row) > 1 or row[0].strip() or (header and row == [""])):
-                    break
-        except _SampleLimit:
-            if header:
-                raise
-            return
+        while True:
+            offset = stream.tell()
+            remaining = None
+            row = next(rows, None)
+            if row is None:
+                return
+            if reached_eof:  # the file ended inside a quoted value
+                raise _UnclosedQuote
+            if text[offset:stream.tell()].strip(blank):
+                break
         yield offset, row
 
 
-def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str, bool]:
-    """Compare widths on data records and use header quotes to resolve ties."""
-    headers: dict[str, tuple[int, int, set[str]]] = {}
-    spaced: dict[str, set[str]] = {}
-    plain_first: set[str] = set()
+class _Sample(NamedTuple):
+    header_text: str  # as written in the file
+    header: list[str]
+    rows: list[list[str]]
+    unclosed: bool  # a data row has a quote that never closes: the file cannot load this way
+
+
+def _read_sample(text: str, stream: io.StringIO, separator: str, start: int) -> _Sample:
+    """Read the sample with one separator. An unclosed quote in the header raises."""
+    offset, header = next(_sample_records(text, stream, separator, start), (start, []))
+    end = stream.tell()
+    rows: list[list[str]] = []
+    try:
+        for _, row in _sample_records(text, stream, separator, end):
+            rows.append(row)
+    except _UnclosedQuote:
+        return _Sample(text[offset:end], header, rows, True)
+    return _Sample(text[offset:end], header, rows, False)
+
+
+def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str | None, bool]:
+    """Return the separator only when it is clear, and whether it has data rows that back it.
+
+    Clear: it is the only one with two columns or more and every sampled row as wide as the header.
+    The comma is common inside names and values, so it also needs that no other separator splits both
+    the header and some row.
+    """
+    samples: dict[str, _Sample] = {}
     for separator in _CSV_SEPARATORS.values():
+        with suppress(_UnclosedQuote):
+            samples[separator] = _read_sample(text, stream, separator, start)
+
+    splitting = {separator: sample for separator, sample in samples.items() if len(sample.header) > 1}
+    if not splitting:
+        # One column, unless a separator splits two rows or more: that may be a table under a title.
+        if any(sum(len(row) > 1 for row in sample.rows) + sample.unclosed > 1 for sample in samples.values()):
+            return None, False
+        return _SINGLE_COLUMN, False
+
+    clear = [
+        separator
+        for separator, sample in splitting.items()
+        if not sample.unclosed and all(len(row) == len(sample.header) for row in sample.rows)
+    ]
+    if not clear and all(sample.unclosed for sample in splitting.values()):
+        return next(iter(splitting)), False  # the load reports the unclosed quote
+    if len(clear) != 1:
+        return None, False
+    if clear[0] == "," and any(
+        len(row) > 1
+        for separator, sample in splitting.items() if separator != ","
+        for row in sample.rows
+    ):
+        return None, False
+    return clear[0], bool(splitting[clear[0]].rows)
+
+
+def _preview_text(value: str) -> str:
+    return value if len(value) <= _CSV_PREVIEW_CHARS else value[:_CSV_PREVIEW_CHARS] + "\u2026"
+
+
+def _preview_cell(value: Any) -> Any:
+    """A loaded value as JSON can carry it, with long text cut."""
+    if isinstance(value, float) and not math.isfinite(value):
+        value = str(value)
+    return _preview_text(value) if isinstance(value, str) else value
+
+
+def _separator_options(text: str, stream: io.StringIO, start: int, blank_header: int) -> list[dict]:
+    """How the file would read with each possible separator, the best fit first."""
+    readings = [("comma", start, False), ("semicolon", start, False), ("tab", blank_header, False)]
+    if blank_header != start:  # a blank tab line on top: TSV can also skip it
+        readings.append(("tab", start, True))
+
+    options = []
+    for name, offset, skip_blank_header in readings:
+        delimiter = _CSV_SEPARATORS[name]
         try:
-            _, header = next(_sample_records(stream, separator, start, header=True), (start, []))
-        except _SampleLimit as exc:
-            # A dialect that cannot close its quote is not a candidate. If it might
-            # close beyond the sample, require an explicit separator instead of guessing.
-            if text.find('"', exc.args[0]) != -1:
-                raise ValidationError(
-                    "Ambiguous CSV separator: a multiline header exceeds the sampling limit. "
-                    "Retry with separator=comma, separator=semicolon, or separator=tab."
-                ) from None
+            sample = _read_sample(text, stream, delimiter, offset)
+        except _UnclosedQuote:
             continue
-        if len(header) < 2:
+        if sample.unclosed or not sample.header:
             continue
-        end = stream.tell()
-        raw = text[start:end]
-        sep = re.escape(separator)
-        unquoted = re.sub(rf'(?:^|(?<={sep})) *"(?:[^"]|"")*+"', "", raw)
-        hidden = {other for other in _CSV_SEPARATORS.values() if other in raw and other not in unquoted}
-        headers[separator] = (len(header), end, hidden)
-        # Its first name holds no comma or semicolon of the other kind.
-        if ("," if separator == ";" else ";") not in header[0]:
-            plain_first.add(separator)
-        # A comma or semicolon always followed by a space reads as part of a column name.
-        spaced[separator] = {
-            other for other in ",;" if other in unquoted and not re.search(f"{other}(?! )", unquoted)
-        }
-
-    if not headers:
-        return ",", False
-
-    exact: dict[str, set[int]] = {}
-    partial: dict[str, set[int]] = {}
-    excess: dict[str, dict[int, set[str]]] = {}
-    decimal_comma: set[int] = set()
-    numeric_comma: set[int] = set()
-    numbered_comma: set[int] = set()
-    incomplete: set[str] = set()  # separators with some row narrower than the header
-    for separator, (width, end, _) in headers.items():
-        exact[separator], partial[separator], excess[separator] = set(), set(), {}
-        for offset, row in _sample_records(stream, separator, end):
-            if len(row) < width:
-                incomplete.add(separator)
-            surplus = row[width:]
-            if any(surplus):
-                excess[separator][offset] = {
-                    other for other in headers if any(other in field for field in surplus)
-                }
-            elif len(row) >= width:
-                exact[separator].add(offset)
-                if separator == "," and re.fullmatch(_EUROPEAN_NUMBER, row[-1].strip()):
-                    numeric_comma.add(offset)
-                # Rows counted 1, 2, 3 and followed by text: "1,5 kg" would be a decimal number.
-                if separator == "," and row[0].strip() == str(len(exact[separator])) and not re.match(r"\s*\d", row[1]):
-                    numbered_comma.add(offset)
-            elif len(row) > 1:
-                partial[separator].add(offset)
-            if separator == ";" and any(
-                "," in cell and re.fullmatch(_EUROPEAN_NUMBER, cell.strip()) for cell in row[:width]
-            ):
-                decimal_comma.add(offset)
-
-    backed = {sep for sep in headers if exact[sep] or partial[sep] or excess[sep]}
-    candidates = backed or set(headers)
-    losers = set()
-    for separator in candidates:
-        for other in candidates - {separator}:
-            if other in headers[separator][2]:
-                # A quote only explains rival records inside the header when the
-                # quoted interpretation also has evidence in its own data.
-                end = headers[separator][1]
-                rival = {offset for offset in exact[other] if offset >= end or separator not in backed}
-                # A full comma row with its own numeric value is evidence
-                # independent of the decimal commas shared by both candidates.
-                if separator == ";" and other == "," and not (rival - exact[separator]) & numeric_comma:
-                    rival -= decimal_comma
-                independent_excess = any(other not in delimiters for delimiters in excess[separator].values())
-                if (independent_excess and rival <= exact[separator] | excess[separator].keys()) or (
-                    len(rival) <= len(exact[separator])
-                    and (not excess[other] or excess[other].keys() <= exact[separator])
-                ):
-                    losers.add(other)
-                elif not independent_excess and exact[separator] | partial[separator] | excess[separator].keys() <= rival:
-                    losers.add(separator)
-            elif not excess[separator] and exact[separator] > exact[other]:
-                if separator == "\t" and (
-                    not excess[other] or (
-                        other == ";" and not exact[other]
-                        and all("\t" in delimiters for delimiters in excess[other].values())
-                    )
-                ) and exact[other] | partial[other] | excess[other].keys() <= exact[separator]:
-                    losers.add(other)
-                elif separator == ";" and other == "," and (
-                    exact[other] <= decimal_comma and not partial[other] and not excess[other]
-                ):
-                    losers.add(other)
-                elif other in spaced[separator] and separator not in spaced[other] and (
-                    # Short rows fill a narrower header by chance: it cannot beat a wider one, with two exceptions.
-                    # A comma or semicolon that comes before the other in the header and completes every row can
-                    # (the comma only if the semicolon splits no row in part). So can a semicolon if the comma has
-                    # no full row and does not even split some of the semicolon's rows.
-                    (headers[separator][0] >= headers[other][0]
-                    or (separator in plain_first and separator not in incomplete and (
-                        separator == ";" or (separator == "," and not partial[other])
-                    ))
-                    or (separator == ";" and not exact[other] and exact[separator] - partial[other] - excess[other].keys()))
-                    and partial[other] | excess[other].keys() <= exact[separator]
-                    # A comma is common inside a value: it cannot discard a semicolon that splits more rows in part
-                    # than it leaves whole, and needs two rows of advantage unless its rows start with row numbers.
-                    and (separator != "," or len(partial[other]) <= len(exact[separator] - exact[other] - partial[other]))
-                    and (separator == ";" or len(exact[separator] - exact[other]) > 1 or (
-                        exact[separator] <= numbered_comma and not decimal_comma
-                    ))
-                ):
-                    losers.add(other)
-
-    winners = candidates - losers
-    if len(winners) != 1:
-        raise ValidationError("Ambiguous CSV separator. Retry with separator=comma, separator=semicolon, or separator=tab.")
-    winner = winners.pop()
-    return winner, winner in backed
+        width = len(sample.header)
+        problem = None
+        try:
+            # The whole file, as loaded: a value further down can change how the first ones are converted.
+            df = _read_csv(text, stream, delimiter, offset)
+            columns = list(df.columns)
+            rows = df.head(_CSV_PREVIEW_ROWS).fillna("").to_dict(orient="split")["data"]
+        except Exception as exc:  # whatever stops the load: show how the file splits instead
+            problem = f"Cannot be loaded: {str(exc).strip()}"
+            with io.StringIO(sample.header_text, newline="") as header:
+                names = pd.read_csv(header, sep=delimiter, index_col=False, nrows=0)
+            _normalize_column_names(names)
+            columns = list(names.columns)
+            # Short rows are filled and empty extra fields dropped. Extra values stay visible.
+            rows = [
+                row if any(row[width:]) else row[:width] + [""] * (width - len(row))
+                for row in sample.rows[:_CSV_PREVIEW_ROWS]
+            ]
+        options.append({
+            "separator": name,
+            "skip_blank_header": skip_blank_header,
+            "columns": [_preview_text(column) for column in columns[:MAX_COLUMNS]],
+            "rows": [[_preview_cell(value) for value in row[:MAX_COLUMNS]] for row in rows],
+            "mismatched_rows": sum(len(row) != width for row in sample.rows),
+            "problem": problem,
+        })
+    return sorted(
+        options,
+        key=lambda o: (o["problem"] is not None, len(o["columns"]) < 2, o["mismatched_rows"], -len(o["columns"])),
+    )
 
 
 def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, skip_blank_header: bool) -> tuple[str, int]:
@@ -343,7 +340,10 @@ def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, 
     blank_header = _line_start(text, tab) if tab != -1 else start
     if tab != -1:
         # A blank tab line too narrow for the first row is a data row below the header.
-        widest = max((len(row) for _, row in _sample_records(stream, "\t", start)), default=0)
+        widest = 0
+        with suppress(_UnclosedQuote):
+            for _, row in _sample_records(text, stream, "\t", start):
+                widest = max(widest, len(row))
         needed = widest - 1
         for line in re.compile(r"[^\r\n]+").finditer(text, 0, start):
             if line[0].count("\t") >= max(needed, 1):
@@ -357,28 +357,22 @@ def _csv_format(text: str, stream: io.StringIO, separator: CsvSeparator | None, 
         return "\t", blank_header
 
     delimiter, supported = _detect_separator(text, stream, start)
-    if tab == -1 or (delimiter != "\t" and supported):
+    # A blank tab line may be an unnamed TSV header: only comma or semicolon data rules that out.
+    if delimiter is not None and (tab == -1 or (delimiter != "\t" and supported)):
         return delimiter, start
 
-    if delimiter == "\t":
-        rows = _sample_records(stream, delimiter, start)
-        _, first = next(rows)
-        _, second = next(rows, (start, []))
-        # Numbers may be data below an unnamed header or the column names: only the user can tell.
-        first_has_numbers = any(
-            re.fullmatch(_ANY_NUMBER, cell.strip()) for cell in first
+    if tab == -1:
+        message = "Ambiguous CSV separator. Retry with separator=comma, separator=semicolon, or separator=tab."
+    else:
+        message = (
+            "Ambiguous CSV header: a leading blank line contains tabs. Retry with separator=tab to keep it, "
+            "separator=tab&skip_blank_header=true to skip it in TSV, or separator=comma or separator=semicolon for CSV."
         )
-        if not first_has_numbers and second and len(second) < len(first) and any(
-            len(row) == len(first)
-            and any(re.fullmatch(_ANY_NUMBER, cell.strip()) for cell in row)
-            for _, row in rows
-        ):
-            return delimiter, start
-
-    raise ValidationError(
-        "Ambiguous CSV header: a leading blank line contains tabs. Retry with separator=tab to keep it, "
-        "separator=tab&skip_blank_header=true to skip it in TSV, or separator=comma or separator=semicolon for CSV."
-    )
+    options = _separator_options(text, stream, start, blank_header)
+    if not options:
+        raise ValidationError("Could not parse CSV: a quoted value is never closed.")
+    message += " If there is a title above the table, delete the lines above the column names and upload the file again."
+    raise AmbiguousCsvError(message, options)
 
 
 def _reject_extra_fields(stream: io.StringIO, separator: str, expected: int, skipped: int) -> None:
@@ -410,6 +404,36 @@ def _apply_decimal_comma(df: pd.DataFrame, text_df: pd.DataFrame) -> None:
             df[column] = numbers
 
 
+def _read_csv(text: str, stream: io.StringIO, delimiter: str, start: int) -> pd.DataFrame:
+    """The data as one separator loads it: parsed, validated and converted."""
+    skipped = text.count("\n", 0, start) + text.count("\r", 0, start) - text.count("\r\n", 0, start)
+    # index_col=False: no column of the file ever becomes the index, which is not persisted.
+    options: dict[str, Any] = {"sep": delimiter, "index_col": False}
+    if delimiter == _SINGLE_COLUMN:
+        if delimiter in text:
+            raise ValidationError("Remove the unit separator control character from the CSV and try again.")
+        options.update(dtype=str, keep_default_na=False, na_values=[""])  # only empty values are missing
+    stream.seek(start)
+    header = pd.read_csv(stream, nrows=0, **options)  # the header as pandas reads it
+    stream.seek(start)
+    _reject_extra_fields(stream, delimiter, len(header.columns), skipped)
+    stream.seek(start)
+    df = pd.read_csv(stream, **options)
+    if delimiter == ";":
+        stream.seek(start)
+        _apply_decimal_comma(df, pd.read_csv(stream, dtype=str, **options))
+
+    if len(df.columns) > MAX_COLUMNS:
+        logger.warning("CSV rejected: %d columns exceeds limit %d", len(df.columns), MAX_COLUMNS)
+        raise ValidationError(
+            f"CSV has {len(df.columns)} columns but maximum allowed is {MAX_COLUMNS}. "
+            "Please reduce the number of columns before uploading."
+        )
+
+    _normalize_column_names(df)
+    return df
+
+
 def load_csv(
     content: bytes, filename: str, *, separator: CsvSeparator | None = None, skip_blank_header: bool = False
 ) -> dict:
@@ -428,32 +452,13 @@ def load_csv(
         text = _decode_csv(content)
         with io.StringIO(text, newline="") as stream:
             delimiter, start = _csv_format(text, stream, separator, skip_blank_header)
-            skipped = text.count("\n", 0, start) + text.count("\r", 0, start) - text.count("\r\n", 0, start)
-            # index_col=False: no column of the file ever becomes the index, which is not persisted.
-            options: dict[str, Any] = {"sep": delimiter, "index_col": False}
-            stream.seek(start)
-            header = pd.read_csv(stream, nrows=0, **options)  # the header as pandas reads it
-            stream.seek(start)
-            _reject_extra_fields(stream, delimiter, len(header.columns), skipped)
-            stream.seek(start)
-            df = pd.read_csv(stream, **options)
-            if delimiter == ";":
-                stream.seek(start)
-                _apply_decimal_comma(df, pd.read_csv(stream, dtype=str, **options))
+            df = _read_csv(text, stream, delimiter, start)
     except ValidationError:
         raise
     except Exception as exc:
         logger.error("CSV parse error | filename=%s | error=%s", filename, exc)
         raise ValidationError(f"Could not parse CSV: {exc}") from exc
 
-    if len(df.columns) > MAX_COLUMNS:
-        logger.warning("CSV rejected: %d columns exceeds limit %d", len(df.columns), MAX_COLUMNS)
-        raise ValidationError(
-            f"CSV has {len(df.columns)} columns but maximum allowed is {MAX_COLUMNS}. "
-            "Please reduce the number of columns before uploading."
-        )
-
-    _normalize_column_names(df)
     session_id = str(uuid.uuid4())
     columns_info = _analyze_dataframe(df)
     preview = df.head(10).fillna("").to_dict(orient="records")

@@ -113,6 +113,24 @@ export interface CsvUploadOptions {
   skipBlankHeader?: boolean
 }
 
+/** How a CSV would read with one separator, as the server sends it when the separator is not clear. */
+export interface CsvSeparatorOption {
+  separator: CsvUploadOptions['separator']
+  skip_blank_header: boolean
+  columns: string[]
+  /** The values as they would be loaded. */
+  rows: (string | number | boolean)[][]
+  mismatched_rows: number
+  /** Why the file cannot be loaded this way, if it cannot. */
+  problem: string | null
+}
+
+export class CsvSeparatorQuestion extends Error {
+  constructor(message: string, readonly options: CsvSeparatorOption[]) {
+    super(message)
+  }
+}
+
 export interface SchemaColumn {
   name: string
   type: string
@@ -772,6 +790,7 @@ export function useDatagentra() {
     if (!res.ok) {
       const err = await res.json()
       logger.error('File upload failed', { filename: file.name, error: err.detail })
+      if (err.options) throw new CsvSeparatorQuestion(err.detail, err.options)
       throw new Error(err.detail || 'Upload failed')
     }
     const data = await res.json()
@@ -793,11 +812,11 @@ export function useDatagentra() {
     return res.json()
   }, [])
 
-  const confirmUpload = useCallback(async (sessionId: string) => {
+  const confirmUpload = useCallback(async (sessionId: string, replaces?: string) => {
     const res = await fetch(`${API_URL}/api/upload/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source_id: sessionId }),
+      body: JSON.stringify({ source_id: sessionId, replaces }),
     })
     if (!res.ok) throw new Error('Confirm failed')
     const data = await res.json()

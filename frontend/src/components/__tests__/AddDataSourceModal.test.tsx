@@ -50,8 +50,9 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
         'aria-label'?: string
       }
       if (args[0] === 'button') {
-        const { children, onClick } = props
-        const name = props['aria-label'] ?? children
+        const { children, onClick, 'aria-label': label } = props
+        // A button with a spinner has its text as the last child.
+        const name = label ?? (Array.isArray(children) ? children[children.length - 1] : children)
         if (typeof name === 'string' && onClick) clicks.set(name, onClick)
         if (props['aria-expanded'] !== undefined && onClick) clicks.set('Preview', onClick)
       } else if (args[0] === 'input' && props.id === 'upload-correction') {
@@ -66,10 +67,11 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   }
 })
 
-function UploadDialog() {
+function UploadDialog({ replaces }: { replaces?: { id: string; name: string } }) {
   const upload = useDatagentra()
   return (
     <AddDataSourceModal
+      replaces={replaces}
       onClose={() => {}}
       onConnect={upload.connectDatabase}
       onSwitchSource={upload.switchDataSource}
@@ -82,13 +84,13 @@ function UploadDialog() {
   )
 }
 
-function render() {
+function render(replaces?: { id: string; name: string }) {
   cursor.index = 0
   clicks.clear()
   editName.current = undefined
   correction.change = undefined
   correction.submit = undefined
-  return renderToStaticMarkup(<UploadDialog />)
+  return renderToStaticMarkup(<UploadDialog replaces={replaces} />)
 }
 
 afterEach(() => {
@@ -98,81 +100,147 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+const QUESTION = 'Which table looks right?'
+
+type Cell = string | number | boolean
+type Option = [separator: string, skip: boolean, columns: string[], rows: Cell[][], mismatched: number, problem?: string]
+
+function ambiguous(...options: Option[]) {
+  return Response.json({
+    detail: 'Ambiguous CSV separator.',
+    options: options.map(([separator, skip_blank_header, columns, rows, mismatched_rows, problem = null]) => (
+      { separator, skip_blank_header, columns, rows, mismatched_rows, problem }
+    )),
+  }, { status: 422 })
+}
+
 it.each([
-  ['\t\nA\nB\n', 'Tab (keep blank header)', '?separator=tab', [
-    { 'Unnamed: 0': 'A', 'Unnamed: 1': '' }, { 'Unnamed: 0': 'B', 'Unnamed: 1': '' },
-  ]],
-  [' \t \ncity\tprice\nA\t10\n', 'Tab (keep blank header)', '?separator=tab', [
-    { ' ': 'city', ' .1': 'price' }, { ' ': 'A', ' .1': '10' },
-  ]],
-  ['\t\nname\nAlice\nBob\n', 'Comma', '?separator=comma', [{ name: 'Alice' }, { name: 'Bob' }]],
-  [' \t \ncity\tprice\nA\t10\n', 'Tab (skip blank header)', '?separator=tab&skip_blank_header=true', [{ city: 'A', price: 10 }]],
-  ['a,b;c\n1,2;3\n', 'Semicolon', '?separator=semicolon', [{ 'a,b': 1.2, c: 3 }]],
-] as const)('retries %j as %s and opens the preview', async (content, choice, query, rows) => {
-  const file = new File([content], 'datos.CSV', { type: 'text/csv' })
-  const detail = content.startsWith('a,b;c') ? 'Ambiguous CSV separator.' : 'Ambiguous CSV header.'
-  const columns = Object.fromEntries(Object.keys(rows[0]).map((name) => [name, { dtype: 'VARCHAR', null_pct: 0 }]))
+  ['Use comma', '?separator=comma'],
+  ['Use semicolon', '?separator=semicolon'],
+  ['Use tab (keep blank header)', '?separator=tab'],
+  ['Use tab (skip blank header)', '?separator=tab&skip_blank_header=true'],
+])('shows each reading and, on "%s", sends the same file with that separator', async (choice, query) => {
+  const file = new File(['a,b;c\n1,2;3\n'], 'datos.CSV', { type: 'text/csv' })
   const fetchUpload = vi.fn(async (url: string, request?: RequestInit) => {
     if (new URL(url).pathname !== '/api/upload') return Response.json({ sources: [], active: null })
-    expect(request?.method).toBe('POST')
     expect((request?.body as FormData).get('file')).toBe(file)
-    if (!new URL(url).search) return Response.json({ detail }, { status: 422 })
-    expect(new URL(url).search).toBe(query)
+    if (!new URL(url).search) {
+      return ambiguous(
+        ['semicolon', false, ['a,b', 'c'], [[1.2, '<b>3</b>'], [0, false]], 0],
+        ['comma', false, ['a', 'b;c'], [['1', '']], 2],
+        ['tab', false, ['a,b;c'], [['1,2;3']], 0],
+        ['tab', true, ['1,2;3'], [], 0],
+      )
+    }
     return Response.json({
-      session_id: 'csv-preview', source_type: 'csv', filename: file.name, columns_info: columns, preview_rows: rows,
+      session_id: 'csv-preview', source_type: 'csv', filename: file.name,
+      columns_info: { c: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ c: 3 }],
     })
   })
   vi.stubGlobal('fetch', fetchUpload)
   vi.useFakeTimers()
 
-  expect(render()).not.toContain('Retry with a CSV separator')
+  expect(render()).not.toContain(QUESTION)
   await dropzone.mock.lastCall![0].onDrop([file])
-  const error = render()
-  expect(error).toContain(detail)
-  expect(error).toContain('Retry with a CSV separator')
-  expect(error).toContain(file.name)
+  const question = render()
+  expect(question).toContain(QUESTION)
+  expect(question).toContain(file.name)
+  expect(question).not.toContain('Ambiguous CSV')
+  expect([...question.matchAll(/<h4[^>]*>([^<]*)<\/h4>/g)].map((match) => match[1])).toEqual(
+    ['Semicolon', 'Comma', 'Tab (keep blank header)', 'Tab (skip blank header)'],
+  )
+  expect(question).toContain('a,b</th>')
+  expect(question).toContain('&lt;b&gt;3&lt;/b&gt;</td>')
+  // Loaded values are shown as they are, zero and false included.
+  expect(question).toContain('>1.2</td>')
+  expect(question).toContain('>0</td>')
+  expect(question).toContain('>false</td>')
+  expect(question).toContain('2 columns · 2 sample rows do not match')
   expect(vi.getTimerCount()).toBe(0)
 
   await clicks.get(choice)!()
 
   const preview = render()
-  expect(preview).toContain(`Preview (first ${rows.length} rows)`)
   expect(preview).toContain('Use this source')
-  expect(preview).not.toContain(detail)
-  expect(fetchUpload.mock.calls.filter(([url]) => new URL(url).pathname === '/api/upload')).toHaveLength(2)
+  expect(preview).not.toContain(QUESTION)
+  const uploads = fetchUpload.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname === '/api/upload')
+  expect(uploads.map((url) => url.search)).toEqual(['', query])
   expect(vi.getTimerCount()).toBe(0)
 })
 
-it('keeps the separator options after a retry fails', async () => {
+it('keeps the question after a choice fails, and Cancel leaves it', async () => {
   const file = new File(['a,b;c\n1,2;3\n4,5,6;7\n'], 'data.csv')
   const rowError = 'CSV row 3 has 3 fields but the header has 2; check the separator and the quotes.'
   const fetchUpload = vi.fn(async (url: string) => {
     if (new URL(url).pathname !== '/api/upload') return Response.json({ sources: [], active: null })
-    const query = new URL(url).search
-    if (query === '?separator=semicolon') {
-      return Response.json({
-        session_id: 'csv-preview', source_type: 'csv', filename: file.name,
-        columns_info: { c: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ c: 3 }],
-      })
-    }
-    return Response.json({ detail: query ? rowError : 'Ambiguous CSV separator.' }, { status: 422 })
+    if (new URL(url).search) return Response.json({ detail: rowError }, { status: 422 })
+    return ambiguous(['comma', false, ['a', 'b;c'], [], 1], ['semicolon', false, ['a,b', 'c'], [], 0, 'Cannot be loaded: too wide.'])
   })
   vi.stubGlobal('fetch', fetchUpload)
   vi.useFakeTimers()
 
   render()
   await dropzone.mock.lastCall![0].onDrop([file])
-  render()
-  await clicks.get('Comma')!()
+  const question = render()
+  expect(question).toContain('Cannot be loaded: too wide.')
+  // The way out when no reading is right.
+  expect(question).toContain('title above the table')
+  expect(question).toContain('upload the file again')
+  // Only the reading that cannot be loaded has its button disabled.
+  expect([...question.matchAll(/<button[^>]*disabled=""[^>]*>([^<]*)</g)].map((match) => match[1])).toEqual(['Use semicolon'])
+  await clicks.get('Use comma')!()
 
   const error = render()
   expect(error).toContain(rowError)
-  expect(error).toContain('Retry with a CSV separator')
+  expect(error).toContain(QUESTION)
 
-  await clicks.get('Semicolon')!()
-  expect(render()).toContain('Use this source')
   clicks.get('Cancel')!()
-  expect(render()).not.toContain('Retry with a CSV separator')
+  const cancelled = render()
+  expect(cancelled).toContain('Drop your file here')
+  expect(cancelled).not.toContain(QUESTION)
+  expect(cancelled).not.toContain(rowError)
+  expect(fetchUpload.mock.calls.filter(([url]) => new URL(url).pathname === '/api/upload')).toHaveLength(2)
+})
+
+it('replaces a source with the corrected CSV whose separator was chosen', async () => {
+  const replaces = { id: 'old-source', name: 'ventas.csv' }
+  const file = new File(['a,b;c\n1,2;3\n'], 'ventas.csv')
+  const confirmed: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, request?: RequestInit) => {
+    const { pathname, search } = new URL(url)
+    if (pathname === '/api/upload/confirm') {
+      confirmed.push(JSON.parse(request?.body as string))
+      return Response.json({ active_source: { id: 'new-source', type: 'csv' } })
+    }
+    const column = pathname === '/api/upload/fix' ? 'total' : 'c'
+    if (column === 'c' && pathname !== '/api/upload') return Response.json({ sources: [], active: null })
+    if (column === 'c' && !search) return ambiguous(['semicolon', false, ['a,b', 'c'], [['1,2', '3']], 0])
+    return Response.json({
+      session_id: 'new-source', source_type: 'csv', filename: file.name,
+      columns_info: { [column]: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ [column]: 3 }],
+    })
+  }))
+  vi.useFakeTimers()
+
+  const dialog = render(replaces)
+  expect(dialog).toContain('Replace ventas.csv')
+  expect(dialog).not.toContain('Add data source</h2>')
+  expect(dropzone.mock.lastCall![0]).toMatchObject({ accept: { 'text/csv': ['.csv'] } })
+  expect(Object.keys((dropzone.mock.lastCall![0] as unknown as { accept: object }).accept)).toHaveLength(1)
+  await dropzone.mock.lastCall![0].onDrop([file])
+  render(replaces)
+  await clicks.get('Use semicolon')!()
+  render(replaces)
+  correction.change!({ target: { value: 'Rename c to total' } })
+  render(replaces)
+  await correction.submit!({ preventDefault: vi.fn() })
+  const corrected = render(replaces)
+  expect(corrected).toContain('>total</span>')
+  expect(corrected).toContain('Replace source')
+  await clicks.get('Replace source')!()
+
+  expect(confirmed).toEqual([{ source_id: 'new-source', replaces: 'old-source' }])
+  expect(render(replaces)).toContain('Source activated')
 })
 
 it('keeps CSV format options off other file types after a rejection', async () => {
@@ -189,7 +257,7 @@ it('keeps CSV format options off other file types after a rejection', async () =
 
   const error = render()
   expect(error).toContain('Invalid workbook.')
-  expect(error).not.toContain('Retry with a CSV separator')
+  expect(error).not.toContain(QUESTION)
   expect(fetchUpload).toHaveBeenCalledOnce()
 })
 
@@ -205,7 +273,7 @@ it('shows a CSV row validation error without offering a separator retry', async 
 
   const error = render()
   expect(error).toContain(detail)
-  expect(error).not.toContain('Retry with a CSV separator')
+  expect(error).not.toContain(QUESTION)
   expect(error).not.toContain('Use this source')
   expect(fetchUpload).toHaveBeenCalledOnce()
 })

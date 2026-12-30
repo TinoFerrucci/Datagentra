@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from openai import APIConnectionError, RateLimitError
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -255,6 +255,10 @@ class FixRequest(BaseModel):
 
 class DataSourceSwitch(BaseModel):
     source_id: str
+
+
+class UploadConfirm(DataSourceSwitch):
+    replaces: str | None = None  # the uploaded source that this file takes the place of
 
 
 class ConversationRename(BaseModel):
@@ -670,6 +674,8 @@ async def upload_file(file: UploadFile, separator: dl.CsvSeparator | None = None
             result = dl.load_excel(content, filename)
         else:
             result = dl.load_sqlite(content, filename)
+    except dl.AmbiguousCsvError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc), "options": exc.options})
     except dl.ValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -713,14 +719,16 @@ async def drop_column(req: DropColumnRequest):
 
 
 @app.post("/api/upload/confirm")
-async def confirm_upload(req: DataSourceSwitch):
-    """Confirm an uploaded file as the active data source."""
+async def confirm_upload(req: UploadConfirm):
+    """Confirm an uploaded file as the active data source, in place of another upload if asked."""
     session = dl.get_session(req.source_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session '{req.source_id}' not found.")
 
     _active_source["id"] = req.source_id
     _active_source["type"] = session["source_type"]
+    if req.replaces and req.replaces != req.source_id:
+        dl.delete_session(req.replaces)  # only uploads are sessions: other sources are left alone
 
     return {"status": "ok", "active_source": _active_source}
 
