@@ -226,7 +226,12 @@ class _Sample(NamedTuple):
     header_text: str  # as written in the file
     header: list[str]
     rows: list[list[str]]
+    row_offsets: list[int]  # where each sampled row starts in the file
     unclosed: bool  # a data row has a quote that never closes: the file cannot load this way
+
+
+def _line_number(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + text.count("\r", 0, offset) - text.count("\r\n", 0, offset) + 1
 
 
 def _read_sample(text: str, stream: io.StringIO, separator: str, start: int) -> _Sample:
@@ -234,12 +239,14 @@ def _read_sample(text: str, stream: io.StringIO, separator: str, start: int) -> 
     offset, header = next(_sample_records(text, stream, separator, start), (start, []))
     end = stream.tell()
     rows: list[list[str]] = []
+    row_offsets: list[int] = []
     try:
-        for _, row in _sample_records(text, stream, separator, end):
+        for row_offset, row in _sample_records(text, stream, separator, end):
             rows.append(row)
+            row_offsets.append(row_offset)
     except _UnclosedQuote:
-        return _Sample(text[offset:end], header, rows, True)
-    return _Sample(text[offset:end], header, rows, False)
+        return _Sample(text[offset:end], header, rows, row_offsets, True)
+    return _Sample(text[offset:end], header, rows, row_offsets, False)
 
 
 def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str | None, bool]:
@@ -256,12 +263,15 @@ def _detect_separator(text: str, stream: io.StringIO, start: int) -> tuple[str |
 
     splitting = {separator: sample for separator, sample in samples.items() if len(sample.header) > 1}
     if not splitting:
+        # A quote that one separator cannot close in the header is not one column or a title:
+        # loading with it reports the error.
+        unreadable = [separator for separator in _CSV_SEPARATORS.values() if separator not in samples]
+        if unreadable:
+            return unreadable[0], False
         # One column, unless a separator splits two rows or more: that may be a table under a title.
         if any(sum(len(row) > 1 for row in sample.rows) + sample.unclosed > 1 for sample in samples.values()):
             return None, False
-        # A quote that one separator cannot close is not one column: loading with it reports the error.
-        unreadable = [separator for separator in _CSV_SEPARATORS.values() if separator not in samples]
-        return (unreadable[0] if unreadable else _SINGLE_COLUMN), False
+        return _SINGLE_COLUMN, False
 
     clear = [
         separator
@@ -294,6 +304,29 @@ def _preview_cell(value: Any) -> Any:
     return _preview_text(value) if isinstance(value, str) else value
 
 
+def _preview_frame(df: pd.DataFrame, rows: int) -> pd.DataFrame:
+    """The first rows as plain Python values, with empty cells as text a response can carry."""
+    preview = df.head(rows).astype(object)
+    return preview.where(preview.notna(), "")
+
+
+def _sample_problem(text: str, sample: _Sample) -> str | None:
+    """What the sample already proves stops the load, without reading the rest of the file."""
+    width = len(sample.header)
+    if width > MAX_COLUMNS:
+        return (
+            f"CSV has {width} columns but maximum allowed is {MAX_COLUMNS}. "
+            "Please reduce the number of columns before uploading."
+        )
+    for offset, row in zip(sample.row_offsets, sample.rows, strict=True):
+        if any(row[width:]):
+            return (
+                f"CSV row {_line_number(text, offset)} has {len(row)} fields but the header has {width}; "
+                "check the separator and the quotes."
+            )
+    return None
+
+
 def _separator_options(text: str, stream: io.StringIO, start: int, blank_header: int) -> list[dict]:
     """How the file would read with each possible separator, the best fit first."""
     readings = [("comma", start, False), ("semicolon", start, False), ("tab", blank_header, False)]
@@ -310,15 +343,17 @@ def _separator_options(text: str, stream: io.StringIO, start: int, blank_header:
         if sample.unclosed or not sample.header:
             continue
         width = len(sample.header)
-        columns = problem = None
-        if len(text) <= _CSV_CONVERTED_PREVIEW_CHARS:
+        columns = None
+        problem = _sample_problem(text, sample)
+        if problem is None and len(text) <= _CSV_CONVERTED_PREVIEW_CHARS:
             try:
                 # The whole file, as loaded: a value further down can change how the first ones are converted.
                 df = _read_csv(text, stream, delimiter, offset)
                 columns = list(df.columns)
-                rows = df.head(_CSV_PREVIEW_ROWS).fillna("").to_dict(orient="split")["data"]
+                rows = _preview_frame(df, _CSV_PREVIEW_ROWS).to_dict(orient="split")["data"]
             except Exception as exc:  # whatever stops the load
                 problem = f"Cannot be loaded: {str(exc).strip()}"
+        converted = columns is not None
         if columns is None:  # not converted: show how the file splits
             with io.StringIO(sample.header_text, newline="") as header:
                 names = pd.read_csv(header, sep=delimiter, index_col=False, nrows=0)
@@ -336,6 +371,7 @@ def _separator_options(text: str, stream: io.StringIO, start: int, blank_header:
             "rows": [[_preview_cell(value) for value in row[:MAX_COLUMNS]] for row in rows],
             "mismatched_rows": sum(len(row) != width for row in sample.rows),
             "problem": problem,
+            "converted": converted,
         })
     return sorted(
         options,
@@ -410,7 +446,7 @@ def _apply_decimal_comma(df: pd.DataFrame, text_df: pd.DataFrame) -> None:
         plain = plain.str.replace(r"(?![0-9])\d", lambda match: str(decimal(match[0])), regex=True)
         # A cell such as '1.5' is not European: it keeps its dot.
         numbers = pd.to_numeric(values.mask(values.str.fullmatch(_EUROPEAN_NUMBER), plain), errors="coerce")
-        if numbers.notna().all():
+        if numbers.notna().all() and numbers.abs().lt(math.inf).all():
             df[column] = numbers
 
 
@@ -420,8 +456,14 @@ def _convert_single_column(df: pd.DataFrame) -> None:
     values = df[column].dropna()
     if df.empty:
         return
-    if len(values) == len(df) and values.iloc[0] in _BOOLEANS and values.isin(_BOOLEANS).all():
-        df[column] = values.str.lower() == "true"
+    if not values.empty and values.iloc[0] in _BOOLEANS and values.isin(_BOOLEANS).all():
+        flags = values.str.lower() == "true"
+        if len(values) == len(df):
+            df[column] = flags
+        else:
+            missing = pd.Series(pd.NA, index=df.index, dtype="boolean")
+            missing.loc[flags.index] = flags
+            df[column] = missing
     # One search over all the values: a check per value is several times slower.
     elif not _NOT_PLAIN_NUMBERS.search("\n".join(values.to_numpy())):
         try:
@@ -435,6 +477,13 @@ def _convert_single_column(df: pd.DataFrame) -> None:
             with suppress(ValueError):  # a value with decimals or an exponent
                 numbers = df[column].astype("int64")
         df[column] = numbers
+
+
+def _infinite_columns(df: pd.DataFrame) -> list[str]:
+    return [
+        column for column in df.columns
+        if pd.api.types.is_float_dtype(df[column].dtype) and bool((df[column].abs() == math.inf).any())
+    ]
 
 
 def _read_csv(text: str, stream: io.StringIO, delimiter: str, start: int) -> pd.DataFrame:
@@ -452,6 +501,12 @@ def _read_csv(text: str, stream: io.StringIO, delimiter: str, start: int) -> pd.
     _reject_extra_fields(stream, delimiter, len(header.columns), skipped)
     stream.seek(start)
     df = pd.read_csv(stream, **options)
+    if delimiter != _SINGLE_COLUMN and (infinite := _infinite_columns(df)):
+        # Infinity is not a value JSON or SQLite can keep as a number: read those columns as text.
+        stream.seek(start)
+        text_df = pd.read_csv(stream, dtype=str, **options)
+        for column in infinite:
+            df[column] = text_df[column]
     if delimiter == ";":
         stream.seek(start)
         _apply_decimal_comma(df, pd.read_csv(stream, dtype=str, **options))
@@ -496,7 +551,7 @@ def load_csv(
 
     session_id = str(uuid.uuid4())
     columns_info = _analyze_dataframe(df)
-    preview = df.head(10).fillna("").to_dict(orient="records")
+    preview = _preview_frame(df, 10).to_dict(orient="records")
 
     session_data = {
         "session_id": session_id,
@@ -555,7 +610,7 @@ def load_excel(content: bytes, filename: str) -> dict:
     _normalize_column_names(df)
     session_id = str(uuid.uuid4())
     columns_info = _analyze_dataframe(df)
-    preview = df.head(10).fillna("").to_dict(orient="records")
+    preview = _preview_frame(df, 10).to_dict(orient="records")
 
     session_data = {
         "session_id": session_id,
@@ -625,7 +680,7 @@ def load_sqlite(content: bytes, filename: str) -> dict:
                     table_cols_info = _analyze_dataframe(df_table)
                     all_columns_info[table] = table_cols_info
                     if not preview_rows:
-                        preview_rows = df_table.head(10).fillna("").to_dict(orient="records")
+                        preview_rows = _preview_frame(df_table, 10).to_dict(orient="records")
                 except Exception:
                     all_columns_info[table] = {}
         finally:
@@ -875,6 +930,11 @@ def _filled_column(series: pd.Series, value: object, date_format: object = None)
             value = value.tz_convert(series.dt.tz)
     elif series.isna().all():
         pass  # pandas calls it a numeric column, but there is no type to keep
+    elif pd.api.types.infer_dtype(series) == "boolean":
+        if isinstance(value, str):
+            value = {"true": True, "false": False}.get(value.strip().lower())
+        if not isinstance(value, bool):
+            raise ValidationError(f"Column '{series.name}' requires true or false as its fill value.")
     elif pd.api.types.is_numeric_dtype(series.dtype):
         try:
             if isinstance(value, bool):
@@ -884,11 +944,6 @@ def _filled_column(series: pd.Series, value: object, date_format: object = None)
                 raise ValueError("Expected a finite number.")
         except (ValueError, TypeError, OverflowError) as exc:
             raise ValidationError(f"Column '{series.name}' requires a numeric fill value.") from exc
-    elif pd.api.types.infer_dtype(series) == "boolean":
-        if isinstance(value, str):
-            value = {"true": True, "false": False}.get(value.strip().lower())
-        if not isinstance(value, bool):
-            raise ValidationError(f"Column '{series.name}' requires true or false as its fill value.")
     elif isinstance(series.dtype, pd.StringDtype):
         value = str(value)
 
@@ -915,8 +970,7 @@ def _filled_column(series: pd.Series, value: object, date_format: object = None)
 
 def _update_session_dataframe(session: dict, df: pd.DataFrame, *, deadline: float | None = None) -> dict:
     columns_info = _analyze_dataframe(df)
-    preview = df.head(10).astype(object)
-    preview_rows = preview.where(preview.notna(), "").to_dict(orient="records")
+    preview_rows = _preview_frame(df, 10).to_dict(orient="records")
     # A worker can finish after its HTTP request has timed out.
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError

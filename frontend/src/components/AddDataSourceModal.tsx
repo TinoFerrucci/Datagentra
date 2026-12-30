@@ -464,6 +464,11 @@ function SeparatorQuestion({
                   }`}
                 </p>
                 {option.problem && <p className="text-[11px] text-destructive">{option.problem}</p>}
+                {option.converted === false && !option.problem && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Values are shown as written in the file, not converted. The rest of the file is checked after you choose.
+                  </p>
+                )}
               </div>
               <button
                 type="button"
