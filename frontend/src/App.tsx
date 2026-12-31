@@ -120,19 +120,21 @@ export function SqlHistoryPanel({ messages }: { messages: ChatMessage[] }) {
 }
 
 // Takes the place of a sidebar row until the deletion is confirmed or cancelled.
-function ConfirmDelete({ name, onConfirm, onCancel }: {
+function ConfirmDelete({ name, onConfirm, onCancel, paused }: {
   name: string
   onConfirm: () => void
   onCancel: () => void
+  paused: boolean
 }) {
   // On the whole page, because a click outside the buttons leaves the focus on nothing.
   useEffect(() => {
+    if (paused) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onCancel()
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [onCancel])
+  }, [onCancel, paused])
 
   return (
     <div
@@ -219,6 +221,12 @@ export default function App() {
   const searchText = foldText(search)
   const visibleConversations = conversations.filter((c) =>
     c.id === editingConvId || foldText(c.title).includes(searchText))
+  const dialogOpen = showSettings || showDBConnect || replaceSource !== null || (setupStatus !== null && !setupStatus.configured)
+
+  const changeSearch = (value: string) => {
+    setSearch(value)
+    setConfirmingId(null)
+  }
 
   // A new conversation must show up in the list, so it drops the filter. It does so after
   // the reply, or a search typed while waiting would hide the new row.
@@ -291,7 +299,7 @@ export default function App() {
               <input
                 ref={searchInputRef}
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => changeSearch(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key !== 'Escape') return
                   // Clearing the filter uses up this Escape: an open delete confirmation stays.
@@ -304,7 +312,7 @@ export default function App() {
               />
               {search && (
                 <button
-                  onClick={() => { setSearch(''); searchInputRef.current?.focus() }}
+                  onClick={() => { changeSearch(''); searchInputRef.current?.focus() }}
                   title="Clear search"
                   aria-label="Clear search"
                   className="text-muted-foreground hover:text-foreground"
@@ -365,6 +373,7 @@ export default function App() {
                     name={conv.title}
                     onConfirm={() => { setConfirmingId(null); deleteConversation(conv.id) }}
                     onCancel={() => cancelDelete(conv.id)}
+                    paused={dialogOpen}
                   />
                 ) : (
                   /* Normal row */
@@ -426,6 +435,7 @@ export default function App() {
                   name={source.name}
                   onConfirm={() => { setConfirmingId(null); deleteDatabaseConnection(source.id) }}
                   onCancel={() => cancelDelete(source.id)}
+                  paused={dialogOpen}
                 />
               ) : (
                 <div
