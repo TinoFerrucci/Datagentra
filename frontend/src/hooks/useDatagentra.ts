@@ -444,27 +444,55 @@ function apiMessageToChat(m: Record<string, unknown>): ChatMessage {
 // Match each pair only once, excluding history seen before the ask.
 function reconcileExchanges(history: ChatMessage[], local: LocalExchange[]) {
   const matched = new Set<number>()
-  const remaining: LocalExchange[] = []
-  for (const exchange of local) {
+  const remaining = new Set(local)
+  const savedQuestions: number[] = []
+  const finished = (exchange: LocalExchange) =>
+    exchange.reply !== undefined && exchange.reply.type !== 'error' && !exchange.reply.isStreaming
+  // Match completed exchanges first: an in-progress one accepts any answer and
+  // would otherwise claim the saved pair of an identical question answered first.
+  const ordered = [...local].sort((a, b) => Number(finished(b)) - Number(finished(a)))
+  for (const exchange of ordered) {
     const { user, reply, historyLength } = exchange
-    if (reply?.type !== 'error') {
-      const index = history.findIndex((message, i) => {
-        if (i < historyLength || matched.has(i)) return false
-        if (message.type !== 'user' || message.content !== user.content) return false
-        const answer = history[i + 1]
-        return !answer || (answer.type === 'agent' && (!reply || reply.isStreaming || answer.content === reply.content))
-      })
-      if (index >= 0 && history[index + 1]) {
-        matched.add(index)
+    if (reply?.type === 'error') continue
+    const isFinished = finished(exchange)
+    let questionIndex = -1
+    let answerIndex = -1
+    for (let i = historyLength; i < history.length; i++) {
+      if (matched.has(i)) continue
+      const message = history[i]
+      if (message.type !== 'user' || message.content !== user.content) continue
+      let hasAnswer = false
+      for (let j = i + 1; j < history.length; j++) {
+        const answer = history[j]
+        if (answer.type !== 'agent') continue
+        hasAnswer = true
+        if (!isFinished || answer.content === reply!.content) {
+          answerIndex = j
+          break
+        }
+      }
+      if (answerIndex >= 0 || !hasAnswer) {
+        questionIndex = i
+        break
+      }
+    }
+    if (questionIndex >= 0) {
+      matched.add(questionIndex)
+      if (answerIndex >= 0) {
+        remaining.delete(exchange)
         continue
       }
-      // A reload between the two writes has only the question. Keep the local pair.
-      if (index >= 0) history.pop()
-      exchange.historyLength = history.length
+      // A saved question with no answer yet means a reload between the two
+      // writes. Keep the local pair and hide the saved question.
+      savedQuestions.push(questionIndex)
     }
-    remaining.push(exchange)
   }
-  return remaining
+  for (const index of savedQuestions.sort((a, b) => b - a)) history.splice(index, 1)
+  const stayed = local.filter((exchange) => remaining.has(exchange))
+  for (const exchange of stayed) {
+    if (exchange.reply?.type !== 'error') exchange.historyLength = history.length
+  }
+  return stayed
 }
 
 function schemaSuggestions(schema: Record<string, SchemaTable>): string[] {

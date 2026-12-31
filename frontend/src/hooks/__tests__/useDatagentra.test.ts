@@ -67,8 +67,10 @@ let reloadFailure: 'network' | 'http' | null
 let schemaSource: typeof DEFAULT_SOURCE | null
 let tables: Record<string, SchemaTable> | null
 let suggestionResponse: ReturnType<typeof json>
+let conversationList: { id: string }[]
 // While it is an array, reloads wait in it and then answer what the server had when they were sent.
 let held: (() => void)[] | null
+let heldPost: (() => void)[] | null
 
 const json = (data: unknown, status = 200) => ({ ok: status === 200, status, json: async () => data })
 
@@ -84,7 +86,9 @@ beforeEach(() => {
   schemaSource = null
   tables = null
   suggestionResponse = json({ questions: MODEL_QUESTIONS })
+  conversationList = []
   held = null
+  heldPost = null
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/api/ask/stream')) {
       askBodies.push(JSON.parse(init?.body as string))
@@ -102,7 +106,13 @@ beforeEach(() => {
       response = json({ source_id: sourceId, tables: tables ?? { [sourceId]: { columns: [], row_count: 0 } } })
     }
     if (url.endsWith('/api/conversations')) {
-      response = init?.method === 'POST' ? json({ id: 'C' }) : json({ conversations: [] })
+      if (init?.method === 'POST') {
+        response = json({ id: 'C' })
+        const queue = heldPost
+        if (queue) await new Promise<void>((release) => queue.push(release))
+      } else {
+        response = json({ conversations: conversationList })
+      }
     }
     if (url.endsWith('/api/conversations/A')) response = json({ messages: historyA })
     if (url.endsWith('/api/conversations/B')) response = json({ messages: [{ id: 'b', type: 'user', content: 'Other' }] })
@@ -546,4 +556,143 @@ it('ignores a slow conversation load after creating a new conversation', async (
   await loading
   expect(render().activeConversationId).toBe('C')
   expect(render().messages).toEqual([])
+})
+
+it('does not open the latest conversation when its initial load arrives after a new conversation', async () => {
+  conversationList = [{ id: 'A' }]
+  historyA = [{ id: 'old', type: 'user', content: 'Old' }]
+  const pending: (() => void)[] = []
+  held = pending
+  effects.forEach((effect) => effect())
+  await vi.waitFor(() => expect(pending).toHaveLength(4))
+
+  await render().createConversation()
+  expect(render().activeConversationId).toBe('C')
+
+  held = null
+  pending.forEach(release => release())
+  await flush()
+  expect(render().activeConversationId).toBe('C')
+  expect(render().messages).toEqual([])
+})
+
+it('keeps the conversation loaded while a new conversation is still being created', async () => {
+  const pending: (() => void)[] = []
+  heldPost = pending
+  const creating = render().createConversation()
+  await vi.waitFor(() => expect(pending).toHaveLength(1))
+
+  await render().loadConversation('B')
+  heldPost = null
+  pending[0]()
+  await creating
+
+  expect(render().activeConversationId).toBe('B')
+  expect(render().messages.map(m => m.content)).toEqual(['Other'])
+})
+
+it('keeps the unfinished exchange when an identical second answer is saved first', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Count?')
+  await flush()
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  stream!.close()
+  await second
+
+  stream = firstStream
+  emit({ event: 'summary_chunk', chunk: 'Fiv' })
+  await flush()
+  await render().loadConversation('B')
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Fiv', 'Count?', 'Four'])
+
+  emit({ ...done, question: 'Count?', summary: 'Five' })
+  stream!.close()
+  await first
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Five', 'Count?', 'Four'])
+})
+
+it('keeps a failed unfinished exchange when an identical second answer is saved first', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Count?')
+  await flush()
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  stream!.close()
+  await second
+
+  stream = firstStream
+  await render().loadConversation('B')
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  emit(failure)
+  stream!.close()
+  await first
+  expect(render().messages).toMatchObject([
+    { type: 'user', content: 'Count?' },
+    { type: 'error', content: failure.detail, failedSql: failure.sql, dbError: failure.db_error },
+    { type: 'user', content: 'Count?' },
+    { type: 'agent', content: 'Four' },
+  ])
+})
+
+it('does not duplicate exchanges saved interleaved on the server', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Total?')
+  await flush()
+  emit({ ...done, question: 'Total?', summary: 'Ten' })
+  stream!.close()
+  await second
+  stream = firstStream
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  stream.close()
+  await first
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'user', content: 'Total?' },
+    { id: '3', type: 'agent', content: 'Four' },
+    { id: '4', type: 'agent', content: 'Ten' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Total?', 'Four', 'Ten'])
+})
+
+it('pairs two identical local exchanges with at most one saved pair each', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Count?')
+  await flush()
+  const secondStream = stream!
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  secondStream.close()
+  await second
+  stream = firstStream
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  stream.close()
+  await first
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Four'])
 })
