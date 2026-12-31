@@ -1,6 +1,6 @@
 import { ThemeProvider } from '@mui/material/styles'
 import { BarChart } from '@mui/x-charts/BarChart'
-import { CHART_COLORS } from '@/lib/utils'
+import { CHART_COLORS, toSeriesValue } from '@/lib/utils'
 import { useChartTheme } from './useChartTheme'
 import type { ChartConfig } from '@/hooks/useDatagentra'
 
@@ -35,7 +35,9 @@ export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps)
 
   const dataset = rows.map((row) => {
     const obj: Record<string, string | number | null> = {}
-    columns.forEach((col, i) => { obj[col] = row[i] })
+    columns.forEach((col, i) => {
+      obj[col] = col !== xKey && yKeys.includes(col) ? toSeriesValue(row[i]) : row[i]
+    })
     return obj
   })
 

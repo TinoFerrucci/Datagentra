@@ -47,3 +47,9 @@ export function formatNumber(n: number | string): string {
 export function isNumeric(val: unknown): boolean {
   return typeof val === 'number' || (typeof val === 'string' && PLAIN_NUMBER.test(val))
 }
+
+/** Bar and line series only draw numbers and nulls, and decimal database values arrive as text. */
+export function toSeriesValue(val: string | number | null): number | null {
+  if (typeof val !== 'string') return val
+  return val.trim() !== '' && Number.isFinite(Number(val)) ? Number(val) : null
+}
