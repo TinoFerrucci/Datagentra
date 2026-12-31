@@ -30,9 +30,11 @@ import type { Conversation, DataSource } from './hooks/useDatagentra'
 
 type RightPanel = 'schema' | 'sql'
 
-// Lowercase and without accents, so that "vision" finds "Visión".
-const foldText = (text: string) =>
-  text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+// Lowercase and without accents or diacritics, so that "vision" finds "Visión".
+const foldText = (text: string | null | undefined) =>
+  typeof text === 'string'
+    ? text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/ς/g, 'σ')
+    : ''
 
 import type { ChatMessage } from './hooks/useDatagentra'
 
@@ -214,7 +216,9 @@ export default function App() {
   const conversationTitle =
     conversations.find((c) => c.id === activeConversationId)?.title ?? 'Conversation'
 
-  const visibleConversations = conversations.filter((c) => foldText(c.title).includes(foldText(search)))
+  const searchText = foldText(search)
+  const visibleConversations = conversations.filter((c) =>
+    c.id === editingConvId || foldText(c.title).includes(searchText))
 
   // A new conversation must show up in the list, so it drops the filter. It does so after
   // the reply, or a search typed while waiting would hide the new row.
