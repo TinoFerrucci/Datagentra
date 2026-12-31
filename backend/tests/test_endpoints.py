@@ -1306,6 +1306,29 @@ def test_upload_valid_sqlite(client, tmp_path):
     assert resp.json()["source_type"] == "sqlite"
 
 
+@pytest.mark.parametrize("rows_before", [0, 10])  # past the preview, only top_values carries the bytes
+def test_upload_sqlite_shows_binary_cells_as_a_marker(client, tmp_path, rows_before):
+    from app import data_loader
+
+    photo = bytes.fromhex("89504E470D0A1A0A")
+    rows = [(number, None) for number in range(rows_before)] + [(rows_before, photo)]
+    db_path = tmp_path / "test.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE empleados (id INTEGER, foto BLOB)")
+    conn.executemany("INSERT INTO empleados VALUES (?, ?)", rows)
+    conn.commit()
+    conn.close()
+
+    resp = client.post("/api/upload", files={"file": ("test.db", db_path.read_bytes())})
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["columns_info"]["empleados"]["foto"]["top_values"] == ["<binary, 8 bytes>"]
+    assert data["preview_rows"][0]["foto"] == ("<binary, 8 bytes>" if rows_before == 0 else "")
+    with data_loader.get_engine_for_session(data["session_id"]).connect() as stored:
+        assert stored.execute(text("SELECT foto FROM empleados WHERE foto IS NOT NULL")).scalar() == photo
+
+
 # ---------------------------------------------------------------------------
 # /api/upload/fix
 # ---------------------------------------------------------------------------
