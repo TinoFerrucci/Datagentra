@@ -146,8 +146,10 @@ def add_message(
     return msg_id
 
 
-def get_recent_history(conv_id: str, limit: int = 6) -> list[dict]:
-    """Return the last `limit` user/agent message pairs for context injection.
+def get_recent_history(conv_id: str, limit: int = 12) -> list[dict]:
+    """Return the last `limit` messages for context injection.
+
+    Each question stores two (user and agent), so the default covers 6 pairs.
 
     Returns a list of dicts with keys: type, content, sql (if agent).
     """

@@ -133,6 +133,15 @@ def test_get_recent_history_chronological_order(conv_db):
     assert history[-1]["content"] == "A2"
 
 
+def test_get_recent_history_defaults_to_last_six_pairs(conv_db):
+    conv_id = conv_db.create_conversation()["id"]
+    for i in range(1, 8):
+        conv_db.add_message(conv_id, "user", f"Q{i}")
+        conv_db.add_message(conv_id, "agent", f"A{i}", response={"sql": f"SELECT {i}"})
+    history = conv_db.get_recent_history(conv_id)
+    assert [h["content"] for h in history] == [f"{kind}{i}" for i in range(2, 8) for kind in "QA"]
+
+
 def test_get_recent_history_extracts_sql(conv_db):
     conv = conv_db.create_conversation()
     conv_id = conv["id"]
