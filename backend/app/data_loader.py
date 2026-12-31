@@ -898,7 +898,7 @@ _TIME_RE = re.compile(_TIME, re.IGNORECASE)
 # A single digit needs its minutes or to touch them, as in '10:00+2': dateutil reads the sign of 'UTC+2'
 # backwards, and in '10:00 +1' it can mean the next day.
 _ZONE_NAME = r"(?: ?(?:Z(?! ?[+-])|UTC|GMT))?"  # 'Z-11' would be read as +11
-_ZONE = _ZONE_NAME + r"(?: ?(?:[+-]\d{2}(?::?\d{2})?|\+\d:[0-5]\d|(?<=:\d\d)\+\d))?"
+_ZONE = _ZONE_NAME + r"(?: ?(?:[+-]\d{2}(?::?\d{2})?|\+\d:[0-5]\d|(?<=\d)\+\d(?!\d)))?"
 _FILLER = r"(?:[\s,.();'\"]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*|at |of |on |T(?=\d))*"
 # Without a time, only a whole offset such as ' -05:00': a loose number is not a time zone.
 _ONE_TIME = re.compile(
@@ -906,10 +906,25 @@ _ONE_TIME = re.compile(
 )
 _YEAR_FIRST_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
 # Also '2026 - 03 - 04' and '20260304', with or without the digits of the time.
-_YEAR_FIRST_NUMBERS = r"(?<!\d)\d{4}(?:\s*[-/. ]\s*(\d{1,2})\s*[-/. ]\s*(\d{1,2})|(\d\d)(\d\d)(?:\d{6})?)(?!\d)"
+_YEAR_FIRST_NUMBERS = r"(?<!\d)(?<!\d\.)\d{4}(?:\s*[-/. ]\s*(\d{1,2})\s*[-/. ]\s*(\d{1,2})|(\d\d)(\d\d)(?:\d{6})?)(?!\d)"
 # The end of an interval, as in '10:00-12:00' or '9 AM -11', looks like a negative time zone.
 # Offsets have these minutes; others are not read as a shorter offset followed by something else.
-_NEGATIVE_ZONE = re.compile(r"-(0\d|1[0-2])(?::?(00|30|45))?(?!:?\d)", re.IGNORECASE)
+_NEGATIVE_ZONE = re.compile(r"-(0\d|1[0-2])(?::?([0-5]\d))?(?!:?\d)", re.IGNORECASE)
+# Formats that name date fields; arbitrary prose without them does not explain a year-first date.
+_DATE_FORMAT_HINT = re.compile(
+    r"%[a-z]"
+    r"|yyyy|uuuu|aaaa|jjjj|a(?:ñ|ni)o|year|month|day|mes|d[ií]a|iso|rfc|auto|datetime|date|mixed|timestamp|time|tt"
+    r"|\b(?![ay]\b)[ymdjat]{1,8}\b",  # a lone 'a' or 'y' is a Spanish word
+    re.IGNORECASE,
+)
+# A format that puts the day right after the year contradicts a cell such as '2026-03-04'.
+_YEAR_DAY_FORMAT = re.compile(
+    r"(?:%y|yyyy|yy|aaaa|aa|jjjj|uuuu|a(?:ñ|ni)o|year|(?<![a-z])y(?=[-/._]|d{1,2}m))"
+    r"(?:[^a-z]|then)*"
+    r"(?:%[de]|(?:dd?|do|jj|tt|d[ií]a|day)(?![a-ln-z]))"  # followed by the month or by no letter
+    r"|(?<![a-z])y[^a-z]+d{1,2}[^a-z]+m",  # 'Y D M'; 'y día' alone is Spanish for 'and day'
+    re.IGNORECASE,
+)
 # ctime writes the year after the time: 'Thu Jan 15 10:00:00 UTC 2026'.
 _CTIME = re.compile(
     rf"({_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+)"
@@ -1029,15 +1044,15 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     year_first = text.str.contains(_YEAR_FIRST_DATE)
     day_month = text.mask(year_first).str.extract(_DAY_MONTH_YEAR).astype(float)
     needs_order = day_month[0].notna()
-    # An unknown format only matters if there is an order to choose. After the year, it must not put the day first,
-    # and with numbers such as 2026-03-04 it has to say that the month comes first. Not with 2026-03-03.
+    # An unknown format only matters if there is an order to choose: it must not put the day after the year,
+    # and a date such as 2026-03-04 with different month and day needs a format that names its fields.
     numbers = text.str.extract(_YEAR_FIRST_NUMBERS).astype(float)
     month, day = numbers[0].fillna(numbers[2]), numbers[1].fillna(numbers[3])
-    after_year = r"(?:YYYY|AAAA|uuuu|%Y|A[ñÑ]o|Year|\by)[^a-z%]*%?"
+    format_text = str(date_format)
     if not format_read and (
         needs_order.any()
-        or re.search(after_year + "d", str(date_format), re.IGNORECASE)
-        or (month.notna() & month.ne(day)).any() and not re.search(f"ISO|{after_year}m", str(date_format), re.IGNORECASE)
+        or _YEAR_DAY_FORMAT.search(format_text)
+        or (month.notna() & month.ne(day)).any() and not _DATE_FORMAT_HINT.search(format_text)
     ):
         raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     day_first = stated is True or bool(day_month[0].gt(12).any())
@@ -1060,19 +1075,10 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     if not pd.api.types.is_datetime64_any_dtype(dates.dtype):  # with and without time zone
         raise unreadable()
 
-    # Values that only differ in their digits have the same parts.
-    shapes = text.str.replace(r"\d", "0", regex=True)
-    rejected = [
-        shape for shape, example in text.groupby(shapes).first().items()
-        if not (_is_complete_date(example) and _has_one_time(example))
-    ]
+    # Values that only differ in their digits have the same parts, but their offsets may differ.
+    rejected = ~text.map(lambda example: _is_complete_date(example) and _has_one_time(example)).astype(bool)
     has_year = pd.Series([str(day.year) in value for day, value in zip(dates, text, strict=True)])
-    # The digits of a negative number outside the date tell a time zone from an interval: check each cell.
-    dashed = text.str.replace(_DATE, " ", n=1, regex=True).str.contains(r"-\d")
-    intervals = text.index.isin(text[dashed][~text[dashed].map(_has_one_time).astype(bool)].index)
-    unread = values[
-        dates.isna() | shapes.isin(rejected) | intervals | ~has_year
-    ]
+    unread = values[dates.isna() | rejected | ~has_year]
     if len(unread):
         examples = unread
         if pd.api.types.is_numeric_dtype(series.dtype) and not compact:
