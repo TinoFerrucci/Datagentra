@@ -220,10 +220,30 @@ it('leaves the focus alone after confirming, or when another control has it', ()
 it.each([
   ['conversation', 'Delete conversation'],
   ['connection', 'Remove data source'],
-])('leaves the confirmation of a %s open when Escape clears the search', (_, trash) => {
+])('cancels a pending confirmation of a %s when the search changes', (_, trash) => {
   click(trash, 1)
+  expect(render()).toContain('Delete?')
+
   searchBox().onChange!({ target: { value: 'Client' } })
+  expect(render()).not.toContain('Delete?')
+})
+
+it('does not restore the confirmation when a search that hid the row is cleared', () => {
+  click('Delete conversation', 0)
+  searchBox().onChange!({ target: { value: 'Client' } })
+  expect(render()).not.toContain('Ventas</span>')
+
+  searchBox().onChange!({ target: { value: '' } })
+  const html = render()
+  expect(html).toContain('Ventas</span>')
+  expect(html).not.toContain('Delete?')
+  expect(all('Delete conversation')).toHaveLength(2)
+})
+
+it('leaves a confirmation opened in the filtered list open when Escape clears the search', () => {
+  searchBox().onChange!({ target: { value: 'e' } })
   render()
+  click('Delete conversation', 1)
 
   expect(pressIn(searchBox(), 'Escape')).toContain('Delete?')
   expect(searchBox().value).toBe('')

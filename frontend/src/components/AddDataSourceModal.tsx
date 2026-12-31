@@ -576,7 +576,14 @@ function ColumnRow({
           <input
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') { setEditing(false); setDraft(name) } }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') commitRename()
+              if (e.key === 'Escape') {
+                e.stopPropagation()
+                setEditing(false)
+                setDraft(name)
+              }
+            }}
             className="flex-1 min-w-0 bg-transparent border-b border-accent outline-none font-mono text-sm"
             autoFocus
             disabled={loading}
