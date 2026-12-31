@@ -117,12 +117,50 @@ export function SqlHistoryPanel({ messages }: { messages: ChatMessage[] }) {
   )
 }
 
+// Takes the place of a sidebar row until the deletion is confirmed or cancelled.
+function ConfirmDelete({ name, onConfirm, onCancel }: {
+  name: string
+  onConfirm: () => void
+  onCancel: () => void
+}) {
+  // On the whole page, because a click outside the buttons leaves the focus on nothing.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [onCancel])
+
+  return (
+    <div
+      role="group"
+      aria-label={`Delete ${name}?`}
+      className="w-full min-w-0 px-2 py-1.5 text-xs cursor-default"
+    >
+      <div className="flex items-center gap-2">
+        <span className="flex-1 text-foreground">Delete?</span>
+        <button onClick={onConfirm} aria-label="Confirm delete" className="font-medium text-destructive hover:text-destructive/80">
+          Delete
+        </button>
+        {/* Last on the first line, where the trash icon was, so a double click or a repeated Enter cancels */}
+        <button onClick={onCancel} aria-label="Cancel delete" className="text-muted-foreground hover:text-foreground" autoFocus>
+          Cancel
+        </button>
+      </div>
+      <p className="truncate text-muted-foreground" title={name}>{name}</p>
+    </div>
+  )
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('theme') === 'dark')
   const [rightPanel, setRightPanel] = useState<RightPanel>('schema')
   const [rightCollapsed, setRightCollapsed] = useState(false)
   const [editingConvId, setEditingConvId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
+  // Id of the conversation or connection whose row is asking to be deleted.
+  const [confirmingId, setConfirmingId] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
   const [showDBConnect, setShowDBConnect] = useState(false)
   const [replaceSource, setReplaceSource] = useState<DataSource | null>(null)
@@ -185,6 +223,18 @@ export default function App() {
     setSearch('')
   }
 
+  // Closes the confirmation and, if that leaves the focus on nothing, gives it back to the trash icon.
+  const cancelDelete = (id: string) => {
+    setConfirmingId(null)
+    setTimeout(() => {
+      if (document.activeElement !== document.body) return
+      const trash = document.getElementById(`trash-${id}`)
+      // The icon is hidden until its row has the focus, so the row's first button takes it before.
+      trash?.closest('.group')?.querySelector('button')?.focus()
+      trash?.focus()
+    }, 0)
+  }
+
   // Inline rename helpers
   const startEdit = (conv: Conversation) => {
     setEditingConvId(conv.id)
@@ -239,7 +289,10 @@ export default function App() {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') setSearch('')
+                  if (e.key !== 'Escape') return
+                  // Clearing the filter uses up this Escape: an open delete confirmation stays.
+                  if (search) e.stopPropagation()
+                  setSearch('')
                 }}
                 placeholder="Search conversations"
                 aria-label="Search conversations"
@@ -288,7 +341,10 @@ export default function App() {
                       onChange={(e) => setEditingTitle(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') commitEdit()
-                        if (e.key === 'Escape') cancelEdit()
+                        if (e.key === 'Escape') {
+                          e.stopPropagation()
+                          cancelEdit()
+                        }
                       }}
                       className="flex-1 min-w-0 bg-transparent border-b border-accent outline-none text-xs"
                       autoFocus
@@ -300,6 +356,12 @@ export default function App() {
                       <X className="w-3 h-3" />
                     </button>
                   </div>
+                ) : confirmingId === conv.id ? (
+                  <ConfirmDelete
+                    name={conv.title}
+                    onConfirm={() => { setConfirmingId(null); deleteConversation(conv.id) }}
+                    onCancel={() => cancelDelete(conv.id)}
+                  />
                 ) : (
                   /* Normal row */
                   <button
@@ -313,7 +375,7 @@ export default function App() {
                 )}
 
                 {/* Hover actions */}
-                {editingConvId !== conv.id && (
+                {editingConvId !== conv.id && confirmingId !== conv.id && (
                   <div className="absolute right-1 hidden group-hover:flex group-focus-within:flex items-center gap-0.5 bg-inherit">
                     <button
                       onClick={(e) => { e.stopPropagation(); startEdit(conv) }}
@@ -324,7 +386,8 @@ export default function App() {
                       <Pencil className="w-3 h-3" />
                     </button>
                     <button
-                      onClick={(e) => { e.stopPropagation(); deleteConversation(conv.id) }}
+                      id={`trash-${conv.id}`}
+                      onClick={(e) => { e.stopPropagation(); setConfirmingId(conv.id) }}
                       title="Delete"
                       aria-label="Delete conversation"
                       className="p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
@@ -353,7 +416,14 @@ export default function App() {
               </button>
             </div>
             <div className="space-y-0.5">
-              {dataSources.map((source) => (
+              {dataSources.map((source) => confirmingId === source.id ? (
+                <ConfirmDelete
+                  key={source.id}
+                  name={source.name}
+                  onConfirm={() => { setConfirmingId(null); deleteDatabaseConnection(source.id) }}
+                  onCancel={() => cancelDelete(source.id)}
+                />
+              ) : (
                 <div
                   key={source.id}
                   className="group relative flex items-center"
@@ -385,7 +455,8 @@ export default function App() {
                   )}
                   {(source.type === 'postgres' || source.type === 'mysql') && (
                     <button
-                      onClick={() => deleteDatabaseConnection(source.id)}
+                      id={`trash-${source.id}`}
+                      onClick={() => setConfirmingId(source.id)}
                       title="Remove connection"
                       aria-label="Remove data source"
                       className="absolute right-1 hidden group-hover:flex group-focus-within:flex p-0.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"

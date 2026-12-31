@@ -5,7 +5,7 @@ import App from '@/App'
 type Handlers = {
   onClick?: (e: { stopPropagation: () => void }) => void
   onChange?: (e: { target: { value: string } }) => void
-  onKeyDown?: (e: { key: string }) => void
+  onKeyDown?: (e: { key: string; stopPropagation: () => void }) => void
   onNew?: () => void
   onDoubleClick?: () => void
   value?: string
@@ -116,7 +116,7 @@ it('tells apart no match from no conversations', () => {
 
 it('brings back the whole list with Escape or the clear button', () => {
   search('vision')
-  labelled('Search conversations').onKeyDown!({ key: 'Escape' })
+  labelled('Search conversations').onKeyDown!({ key: 'Escape', stopPropagation: () => {} })
   expect(titles(render())).toEqual(ALL)
 
   search('vision')
@@ -154,6 +154,9 @@ it('opens, renames and deletes the conversation shown in the filtered list', () 
   row.onClick!({ stopPropagation: () => {} })
   expect(hook.loadConversation).toHaveBeenCalledWith('c2')
   labelled('Delete conversation').onClick!({ stopPropagation: () => {} })
+  render()
+  labelled('Confirm delete').onClick!({ stopPropagation: () => {} })
+  render()
   expect(hook.deleteConversation).toHaveBeenCalledWith('c2')
 
   vi.stubGlobal('setTimeout', () => 0)
