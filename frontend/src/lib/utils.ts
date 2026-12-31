@@ -28,15 +28,22 @@ export const CHART_COLORS_MUTED = [
   '#ede9fe',
 ]
 
+// A whole plain number. Dates, codes with leading zeros like "00123" and "12 units" stay as text.
+const PLAIN_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?$/
+
 export function formatNumber(n: number | string): string {
-  const num = typeof n === 'string' ? parseFloat(n) : n
-  if (isNaN(num)) return String(n)
-  if (Math.abs(num) >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`
-  if (Math.abs(num) >= 1_000) return `${(num / 1_000).toFixed(1)}K`
-  if (Number.isInteger(num)) return num.toLocaleString()
-  return num.toFixed(2)
+  const num = Number(n)
+  // Past the safe integer limit, converting would change the digits.
+  if (!isNumeric(n) || Math.abs(num) > Number.MAX_SAFE_INTEGER) return String(n)
+  // Whole numbers from 1900 to 2100 are read as years: no thousands separator.
+  const isYear = Number.isInteger(num) && num >= 1900 && num <= 2100
+  return num.toLocaleString(undefined, {
+    useGrouping: !isYear,
+    // Small values keep their significant digits, so 0.004 does not become 0.
+    ...(Math.abs(num) < 1 ? { maximumSignificantDigits: 4 } : { maximumFractionDigits: 2 }),
+  })
 }
 
 export function isNumeric(val: unknown): boolean {
-  return typeof val === 'number' || (typeof val === 'string' && !isNaN(parseFloat(val)))
+  return typeof val === 'number' || (typeof val === 'string' && PLAIN_NUMBER.test(val))
 }
