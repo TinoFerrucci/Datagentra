@@ -364,6 +364,25 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"gasto,m3 /100km; nivel,m; nota\n1,5 m3 /100km; 2,0\n2,5 m3 /100km; 3,0\n",
         b"gasto,unidad; nivel,m; nota\n1,5 m^2 /100km; 2,0\n2,5 m^2 /100km; 3,0\n",
         b"gasto,m^3 /100km; nivel,m; nota\n1,5 m^3 /100km; 2,0\n2,5 m^3 /100km; 3,0\n",
+        # More than one power before a slash.
+        b"gasto,u; nivel,m; nota\n1,5 m^3/m^2/d; 2,0\n2,5 m^3/m^2/d; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 m3/m^2/d; 2,0\n2,5 m3/m^2/d; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 cm^3/cm^2/s; 2,0\n2,5 cm^3/cm^2/s; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 m^2/s^2/K; 2,0\n2,5 m^2/s^2/K; 3,0\n",
+        # A short unit and a space before the one with the power.
+        b"gasto,u; nivel,m; nota\n1,5 kg m^2/s; 2,0\n2,5 kg m^2/s; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 N m^2/C^2; 2,0\n2,5 N m^2/C^2; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 N m^2/kg^2; 2,0\n2,5 N m^2/kg^2; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 mil m^3/s; 2,0\n2,5 mil m^3/s; 3,0\n",
+        # /100 after several words.
+        b"gasto,u; nivel,m; nota\n1,5 g de sal /100g; 2,0\n2,5 g de sal /100g; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 l gasolina /100km; 2,0\n2,5 l gasolina /100km; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 mg de hierro /100 g; 2,0\n2,5 mg de hierro /100 g; 3,0\n",
+        # A unit of several characters before the power or the space, and a space after /100.
+        b"gasto,u; nivel,m; nota\n1,5 mg /100g; 2,0\n2,5 mg /100g; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 cm^3/s; 2,0\n2,5 cm^3/s; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 km^2 /100h; 2,0\n2,5 km^2 /100h; 3,0\n",
+        b"gasto,u; nivel,m; nota\n1,5 l /100 km; 2,0\n2,5 l /100 km; 3,0\n",
         # Each form of exponent counts on its own: only the first row can be a decimal comma.
         b"masa,g; alto,cm; precio\n1,25E+08; 2,0\n2,5,x\n",
         b"masa,g; alto,cm; precio\n1,25e-10; 2,0\n2,5,x\n",
@@ -2342,6 +2361,10 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         # A power with a caret or a space before /100 only count in the unit right after the number.
         ("id,detalle; nota; ref,total\n1,12 de la tirada /100 ejemplares; ok,5\n2,14 de la tirada /100 ejemplares; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         ("id,detalle; nota; ref,total\n1,12 Cartel P^3/Norte; ok,5\n2,14 Cartel P^3/Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        # Nor does a power without a slash, a space before a bare /100, or a long first word.
+        ("id,detalle; nota; ref,total\n1,12 P^3 Norte; ok,5\n2,14 P^3 Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,nota; ref; x,precio\n1,12 ref /100; a,5\n2,14 ref /100; b,6\n", None, ["id", "nota; ref; x", "precio"], 2),
+        ("id,detalle; nota; ref,total\n1,12 Tirada de sal /100g; ok,5\n2,14 Tirada de sal /100g; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         ("id,age,name; surname; alias\n1,30,Ana\n2,41,Perez; Juan\n", None, ["id", "age", "name; surname; alias"], 2),
         (
             "id,date,name; surname; alias\n1,2024-01-05,Ana\n2,2024-02-07,Perez; Juan\n",

@@ -171,12 +171,14 @@ _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[e
 
 # '1,5', '2,5 kg', '1,5 m2', '1,5 m3/s', '1,5 m^3/s' or '1,5 g/100ml'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
 # Before a slash, digits only belong to a unit when they follow its letters: 'm3/s', not '12/100' or 'Calle 3/'.
-# A '^' or a space before /100 only counts in the unit right after the number: 'm^2/s' or 'm2 /100km', not 'Cartel P^3/' or 'de cada /100'.
+# A '^' or a space before /100 counts in the unit after the number, also behind a short one ('kg m^2/s'), and a '^' also after a slash ('m/s^2/K'); not 'Cartel P^3/'.
+# After several words, ' /100' needs a short first word and a short unit: 'g de sal /100g', not 'de la tirada /100 ejemplares'.
 _DECIMAL_COMMA_VALUE = (
     r"\s*\d+,\d+(?:[eE][+-]?\d+)?"
-    r"(?:\s*[^\d\s,]*[^\W\d_](?:\^[23](?=/)|(?:\^?[23])?\s/100(?=\s?[^\W\d_])))?"
+    r"(?:\s*(?:[^\W\d_]{1,3}\s)?[^\d\s,]*[^\W\d_](?:\^[23](?=/)|(?:\^?[23])?\s/100(?=\s?[^\W\d_]))"
+    r"|\s*[^\W\d_]{1,3}(?:\s[^\W\d_]+)+\s/100\s?[^\W\d_]{1,2}(?![^\W\d_]))?"
     r"[^\d,]*"
-    r"(?:(?:(?<=[^\W\d_])[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23])|(?<=[^\W\d_]\^[23]))/100(?=\s?[^\W\d_]))[^\d,]*)*"
+    r"(?:(?:(?<=[^\W\d_])[23](?=/)|/[^\W\d_]+\^[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23])|(?<=[^\W\d_]\^[23]))/100(?=\s?[^\W\d_]))[^\d,]*)*"
     r"(?:[23]\s*)?"
 )
 
