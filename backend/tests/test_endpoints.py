@@ -733,6 +733,11 @@ def test_ask_uses_safe_source_name_for_pasted_credentials(client, ask_model, mon
     "root: Q9-2024",
     "root: 2024-H3",
     "mysql --password --ssl-123456",
+    "MiPolítica de contraseña: violeta",
+    "miPolitica de contraseña: violeta",
+    "MiCambio de la contraseña: violeta",
+    "MiCambio de contraseña: violeta",
+    "MiReglas de contraseña: violeta",
 ])
 def test_source_name_hides_credentials(monkeypatch, test_engine, name):
     from app.agent import resolve_source_name
@@ -932,6 +937,17 @@ def test_source_name_hides_credentials(monkeypatch, test_engine, name):
     ("mysql --password --ssl-crlpath=x.pem", "mysql --password --ssl-crlpath=x.pem"),
     ("postgres:5433?sslmode=require", "postgres:5433?sslmode=require"),
     ("mysql:3308?ssl=true", "mysql:3308?ssl=true"),
+    ("Servidor:srv-web-123", "Servidor:srv-web-123"),
+    ("Servidor:db-prod-web-01", "Servidor:db-prod-web-01"),
+    ("Servidor:db-01.prod.internal", "Servidor:db-01.prod.internal"),
+    ("Servidor:DB-Prod-01", "Servidor:DB-Prod-01"),
+    ("Cliente:EU-WEST-1/ventas", "Cliente:EU-WEST-1/ventas"),
+    ("Cliente:eu-west-1/ventas.csv", "Cliente:eu-west-1/ventas.csv"),
+    ("Cliente:eu-west-1/ventas/norte", "Cliente:eu-west-1/ventas/norte"),
+    ("Cliente:eu-west-1/ventas-norte", "Cliente:eu-west-1/ventas-norte"),
+    ("Cliente:eu-west-1/", "Cliente:eu-west-1/"),
+    ("postgres:5439?sslmode=require", "postgres:5439?sslmode=require"),
+    ("mysql:3309?ssl=true", "mysql:3309?ssl=true"),
 ])
 def test_source_name_keeps_names_without_credentials(monkeypatch, test_engine, name, shown):
     from app.agent import resolve_source_name
