@@ -102,13 +102,30 @@ it('shows only the titles that contain the text, ignoring case and accents, in t
   expect(titles(search('REGIÓN'))).toEqual(['Ventas por región'])
 })
 
-it('matches Greek words whatever the sigma form and ignores Arabic diacritics', () => {
+it('matches Greek words whatever the sigma form and ignores Arabic and Hebrew diacritics', () => {
   hook.conversations = [
     { id: 'g', title: 'ΕΣΟΔΑ' },
     { id: 'a', title: 'مَبِيعَات' },
+    { id: 'h', title: 'שָׁלוֹם' },
   ]
   expect(titles(search('ΕΣ'))).toEqual(['ΕΣΟΔΑ'])
   expect(titles(search('مبيعات'))).toEqual(['مَبِيعَات'])
+  expect(titles(search('שלום'))).toEqual(['שָׁלוֹם'])
+})
+
+it('does not strip marks that distinguish letters or vowels in other scripts', () => {
+  hook.conversations = [
+    { id: 'ja', title: 'バスの売上' },
+    { id: 'hi', title: 'काम की रिपोर्ट' },
+    { id: 'key', title: 'かぎ' },
+  ]
+  expect(titles(search('バス'))).toEqual(['バスの売上'])
+  expect(titles(search('काम'))).toEqual(['काम की रिपोर्ट'])
+  expect(titles(search('ハス'))).toEqual([])
+  expect(titles(search('कम'))).toEqual([])
+  // The search ends in the unmarked letter.
+  expect(titles(search('ハ'))).toEqual([])
+  expect(titles(search('かき'))).toEqual([])
 })
 
 it('keeps the rest of the sidebar when a conversation arrived without a title', () => {
@@ -187,6 +204,32 @@ it('keeps the rename editor visible until cancelled when the title stops matchin
 
   labelled('Cancel').onClick!({ stopPropagation: () => {} })
   expect(titles(render())).not.toContain('Ventas por región')
+  expect(() => find((type, props) => type === 'input' && props.value === 'Ventas por región')).toThrow()
+})
+
+it('saves the renamed conversation after the title stops matching the search', async () => {
+  vi.stubGlobal('setTimeout', () => 0)
+  hook.conversations = [
+    { id: 'c0', title: 'New conversation' },
+    ...ALL.map((title, i) => ({ id: `c${i + 1}`, title })),
+  ]
+  search('new')
+  labelled('Rename conversation').onClick!({ stopPropagation: () => {} })
+  expect(render()).toContain('value="New conversation"')
+
+  find((type, props) => type === 'input' && props.value === 'New conversation')
+    .onChange!({ target: { value: 'Ventas por región' } })
+  hook.conversations = hook.conversations.map((c) =>
+    c.id === 'c0' ? { ...c, title: 'Ventas por región' } : c)
+  render()
+  expect(find((type, props) => type === 'input' && props.value === 'Ventas por región'))
+    .toBeTruthy()
+
+  labelled('Save').onClick!({ stopPropagation: () => {} })
+  await Promise.resolve()
+  expect(hook.renameConversation).toHaveBeenCalledWith('c0', 'Ventas por región')
+  render()
+  expect(() => find((type, props) => type === 'input' && props.value === 'Ventas por región')).toThrow()
 })
 
 it('opens, renames and deletes the conversation shown in the filtered list', () => {
