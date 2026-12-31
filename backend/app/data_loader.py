@@ -114,6 +114,13 @@ def _infer_dtype_label(series: pd.Series) -> str:
     return "VARCHAR"
 
 
+def _binary_marker(value: Any) -> Any:
+    """Bytes, such as a photo in a SQLite BLOB, as text a response can carry."""
+    if not isinstance(value, bytes):
+        return value
+    return f"<binary, {len(value)} {'byte' if len(value) == 1 else 'bytes'}>"
+
+
 def _analyze_column(series: pd.Series) -> dict:
     dtype_label = _infer_dtype_label(series)
     total = len(series)
@@ -135,7 +142,7 @@ def _analyze_column(series: pd.Series) -> dict:
             info["mean"] = round(float(numeric.mean()), 4)
     else:
         top = series.value_counts(dropna=True).head(5)
-        info["top_values"] = top.index.tolist()
+        info["top_values"] = [_binary_marker(value) for value in top.index]
 
     return info
 
@@ -363,7 +370,7 @@ def _preview_cell(value: Any) -> Any:
 def _preview_frame(df: pd.DataFrame, rows: int) -> pd.DataFrame:
     """The first rows as plain Python values, with empty cells as text a response can carry."""
     preview = df.head(rows).astype(object)
-    return preview.where(preview.notna(), "")
+    return preview.where(preview.notna(), "").map(_binary_marker)
 
 
 def _sample_problem(text: str, sample: _Sample) -> str | None:
