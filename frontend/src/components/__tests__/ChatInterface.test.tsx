@@ -899,8 +899,18 @@ function mountChat(initial: ChatMessage[]) {
   hooks.slots = []
   const scrollIntoView = vi.fn()
   const focus = vi.fn()
+  const scrollViewTo = vi.fn()
+  const buttonNode = {}
+  const document = { activeElement: null as unknown }
+  vi.stubGlobal('document', document)
   // The view is 500px tall over 2000px of messages, so its end is at scrollTop 1500.
-  const view = { scrollTop: 1500, scrollHeight: 2000, clientHeight: 500 }
+  const view = {
+    scrollTop: 1500,
+    scrollHeight: 2000,
+    clientHeight: 500,
+    scrollTo: scrollViewTo,
+    getBoundingClientRect: () => ({ left: 0, right: 500 }),
+  }
   const content = {}
   const observed = new Set<unknown>()
   let resized = () => {}
@@ -931,7 +941,10 @@ function mountChat(initial: ChatMessage[]) {
       }
       attach(view, (element) => Boolean(element.props.onScroll))
       attach(content, (element) => !element.props.onScroll && Boolean(element.props.children))
-      attach({ scrollIntoView, focus }, (element) => !element.props.children)
+      attach({ scrollIntoView }, (element) => !element.props.children)
+      attach({ focus }, (element) => element.props.role === 'article')
+      const button = findElement(tree, (element) => element.type === 'button' && Boolean(element.ref))
+      if (button) button.ref!.current = buttonNode
       hooks.effects.forEach((effect) => effect())
     } finally {
       hooks.active = false
@@ -972,11 +985,37 @@ function mountChat(initial: ChatMessage[]) {
       target: { closest: (asked: string) => (asked === selector ? {} : null) },
     }))
 
+  const wheel = (deltaY: number, deltaX = 0, ctrlKey = false) =>
+    fire(() => container().props.onWheel({ deltaY, deltaX, ctrlKey, currentTarget: view }))
+
+  const press = (key: string, shiftKey = false) =>
+    fire(() => container().props.onKeyDown({ key, shiftKey, currentTarget: view }))
+
+  const touch = (from: [number, number], to: [number, number]) => {
+    fire(() => container().props.onTouchStart({ touches: [{ clientX: from[0], clientY: from[1] }], currentTarget: view }))
+    fire(() => container().props.onTouchMove({ touches: [{ clientX: to[0], clientY: to[1] }], currentTarget: view }))
+  }
+
+  const scrollbar = (fromY: number, toY: number) => {
+    const pointer = { target: view, currentTarget: view, pointerType: 'mouse', clientX: 495, clientY: fromY }
+    fire(() => container().props.onPointerDown(pointer))
+    fire(() => container().props.onPointerMove({ ...pointer, clientY: toY }))
+    fire(() => container().props.onPointerUp({}))
+  }
+
+  const scrollbarDown = () => fire(() => container().props.onPointerDown({
+    target: view, currentTarget: view, pointerType: 'mouse', clientX: 495, clientY: 100,
+  }))
+
+  const focusButton = () => {
+    document.activeElement = buttonNode
+  }
+
   render()
   scrollTo(1500)
   scrollIntoView.mockClear()
   const jump = () => fire(jumpButton()!.props.onClick)
-  return { render, scrollTo, resize, click, scrollIntoView, focus, jumpButton, jump, view, content, observed }
+  return { render, scrollTo, resize, click, wheel, press, touch, scrollbar, scrollbarDown, focusButton, scrollViewTo, scrollIntoView, focus, jumpButton, jump, view, content, observed }
 }
 
 afterEach(() => {
@@ -1149,12 +1188,155 @@ it('draws the button above the sticky header of a result table', () => {
   expect(level(chat.jumpButton()!.props.className)).toBeGreaterThan(level(table.match(/<thead[^>]*>/)![0]))
 })
 
-it('moves the focus to the latest messages, as the button that had it goes away', () => {
+// The button was used and the smooth scroll is at 900px.
+function goingDown() {
+  const chat = mountChat(answer('One'))
+  chat.scrollTo(600)
+  chat.jump()
+  chat.scrollTo(900)
+  chat.scrollIntoView.mockClear()
+  return chat
+}
+
+it.each<[string, (chat: ReturnType<typeof mountChat>) => void]>([
+  ['the wheel', (chat) => chat.wheel(-40)],
+  ['the up arrow', (chat) => chat.press('ArrowUp')],
+  ['Page Up', (chat) => chat.press('PageUp')],
+  ['Home', (chat) => chat.press('Home')],
+  ['Shift and space', (chat) => chat.press(' ', true)],
+])('leaves a person who goes up with %s during the smooth scroll, though the view moved down', (_case, goUp) => {
+  const chat = goingDown()
+
+  goUp(chat)
+  chat.scrollTo(920)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeDefined()
+})
+
+it.each<[string, (chat: ReturnType<typeof mountChat>) => void]>([
+  ['a finger swipes the view up', (chat) => chat.touch([100, 100], [100, 140])],
+  ['the scrollbar is dragged up', (chat) => chat.scrollbar(100, 80)],
+  ['the scrollbar track scrolls up', (chat) => chat.scrollbarDown()],
+])('leaves a person who goes up with %s during the smooth scroll, though the view moved down', (_case, goUp) => {
+  const chat = mountChat(answer('One'))
+  chat.scrollTo(600)
+  chat.jump()
+  chat.scrollTo(700)
+  chat.view.scrollTop = 760
+  chat.scrollIntoView.mockClear()
+
+  goUp(chat)
+  chat.scrollTo(720)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeDefined()
+})
+
+it.each<[string, (chat: ReturnType<typeof mountChat>) => void]>([
+  ['swipes the view down', (chat) => chat.touch([100, 140], [100, 100])],
+  ['drags the scrollbar down', (chat) => chat.scrollbar(100, 120)],
+])('keeps following a person who %s', (_case, act) => {
+  const chat = goingDown()
+
+  act(chat)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it.each([
+  ['the end stays in place', 2000],
+  ['the answer grows below', 2200],
+])('keeps following when the response pulls the view up and %s during the smooth scroll', (_case, scrollHeight) => {
+  const chat = goingDown()
+
+  chat.view.scrollHeight = scrollHeight
+  chat.render(answer('One two'))
+  chat.scrollIntoView.mockClear()
+  chat.scrollTo(800)
+  expect(chat.jumpButton()).toBeUndefined()
+
+  chat.render(answer('One two three'))
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it.each<[string, (chat: ReturnType<typeof mountChat>) => void]>([
+  ['wheels down', (chat) => chat.wheel(40)],
+  ['swipes sideways', (chat) => chat.wheel(-2, 40)],
+  ['zooms with the wheel', (chat) => chat.wheel(-40, 0, true)],
+  ['presses the down arrow', (chat) => chat.press('ArrowDown')],
+  ['presses space', (chat) => chat.press(' ')],
+])('keeps following a person who %s', (_case, act) => {
+  const chat = goingDown()
+
+  act(chat)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it('keeps following when there is nothing above to go to', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.resize({ scrollTop: 0, scrollHeight: 500 })
+  chat.scrollIntoView.mockClear()
+  chat.wheel(-40)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it('keeps following when a wider window pulls the view up during the smooth scroll', () => {
+  const chat = goingDown()
+
+  chat.resize({ scrollHeight: 2600 })
+  chat.view.scrollHeight = 1700
+  chat.scrollTo(800)
+
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
+it('stops the smooth scroll where it is when a panel is opened', () => {
+  const chat = goingDown()
+
+  chat.click('[aria-expanded]')
+
+  expect(chat.scrollViewTo).toHaveBeenCalledWith({ top: 900, behavior: 'instant' })
+})
+
+it('moves the focus to the latest message, as the button that had it goes away', () => {
   const chat = mountChat(answer('One'))
 
   chat.scrollTo(600)
   chat.jump()
 
   expect(chat.focus).toHaveBeenCalledWith({ preventScroll: true })
-  expect(renderChat(answer('One'))).toContain('<div tabindex="-1" role="group" aria-label="Latest messages"></div>')
+  expect(renderChat(answer('One'))).toMatch(/<div role="article" tabindex="-1"><div class="flex gap-3">.*One/)
+})
+
+it.each<[string, (chat: ReturnType<typeof mountChat>) => void]>([
+  ['the window shows the rest', (chat) => chat.resize({ clientHeight: 1400 })],
+  ['the person scrolls to the end', (chat) => chat.scrollTo(1500)],
+  ['another conversation opens', (chat) => chat.render([chatMessage('q9', 'user')])],
+])('keeps the focus in the conversation when %s and the focused button goes away', (_case, act) => {
+  const chat = mountChat(answer('One'))
+  chat.scrollTo(600)
+  chat.focusButton()
+
+  act(chat)
+
+  expect(chat.jumpButton()).toBeUndefined()
+  expect(chat.focus).toHaveBeenCalledWith({ preventScroll: true })
+})
+
+it('does not take the focus from elsewhere when the button goes away', () => {
+  const chat = mountChat(answer('One'))
+  chat.scrollTo(600)
+
+  chat.scrollTo(1500)
+
+  expect(chat.focus).not.toHaveBeenCalled()
 })

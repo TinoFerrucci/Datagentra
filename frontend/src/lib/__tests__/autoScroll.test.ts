@@ -12,9 +12,20 @@ it.each([
   ['is carried down by the smooth scroll of the app', true, 200, 600, true],
   ['is far from the end because the answer grew', true, 600, 600, true],
   ['reads further down without reaching the end', false, 200, 600, false],
+  ['stays away from the end after having left', false, 900, 800, false],
   ['comes back near the end', false, 900, 1480, true],
 ])('decides whether to follow when the person %s', (_case, following, previousTop, scrollTop, expected) => {
-  expect(shouldFollow(following, previousTop, view(scrollTop))).toBe(expected)
+  expect(shouldFollow(following, view(previousTop), view(scrollTop))).toBe(expected)
+})
+
+it.each<[string, { scrollHeight: number; clientHeight: number }, boolean]>([
+  ['the text above got shorter', { scrollHeight: 1800, clientHeight: 500 }, false],
+  ['the window got taller', { scrollHeight: 2000, clientHeight: 700 }, false],
+  ['the answer grew below as the text above shrank', { scrollHeight: 2200, clientHeight: 500 }, false],
+  ['the answer kept the same end after a layout change', { scrollHeight: 2000, clientHeight: 500 }, true],
+  ['the window got shorter', { scrollHeight: 2000, clientHeight: 400 }, false],
+])('keeps following a move up when %s', (_case, size, layoutChanged) => {
+  expect(shouldFollow(true, view(900), { scrollTop: 800, ...size }, layoutChanged)).toBe(true)
 })
 
 const message = (id: string, type: ChatMessage['type'], content = ''): ChatMessage =>

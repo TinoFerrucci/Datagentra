@@ -9,7 +9,7 @@ import { SyntaxHighlighter } from './SyntaxHighlighter'
 import { DynamicChart } from './charts/DynamicChart'
 import { TableComponent } from './charts/TableComponent'
 import type { AgentResponse, ChatMessage, LLMInfo, QueryPlan, QueryResult } from '@/hooks/useDatagentra'
-import { shouldFollow, startsOver } from '@/lib/autoScroll'
+import { asksToGoUp, shouldFollow, startsOver } from '@/lib/autoScroll'
 import { buildConversationMarkdown } from '@/lib/conversationExport'
 import { cn } from '@/lib/utils'
 
@@ -54,6 +54,14 @@ function exportConversationMd(messages: ChatMessage[], title: string) {
   a.click()
   URL.revokeObjectURL(url)
 }
+
+// A button that goes away while it has the focus would send it back to the document.
+function passFocus(from: HTMLElement | null, to: HTMLElement | null) {
+  if (from && from === document.activeElement) to?.focus({ preventScroll: true })
+}
+
+const positionOf = ({ scrollTop, scrollHeight, clientHeight }: HTMLElement) =>
+  ({ scrollTop, scrollHeight, clientHeight })
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
@@ -449,13 +457,21 @@ export function ChatInterface({
   const contentRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const followingRef = useRef(true)
-  const lastTopRef = useRef(0)
+  const lastViewRef = useRef({ scrollTop: 0, scrollHeight: 0, clientHeight: 0 })
+  const latestRef = useRef<HTMLDivElement>(null)
+  const jumpRef = useRef<HTMLButtonElement>(null)
+  const touchRef = useRef<{ x: number; y: number } | null>(null)
+  const scrollbarDragRef = useRef<{ y: number; moved: boolean } | null>(null)
+  const layoutChangedRef = useRef(false)
   const seenMessagesRef = useRef<ChatMessage[]>([])
   const [showJump, setShowJump] = useState(false)
+
+  if (messages !== seenMessagesRef.current) layoutChangedRef.current = true
 
   useEffect(() => {
     if (startsOver(seenMessagesRef.current, messages)) {
       followingRef.current = true
+      passFocus(jumpRef.current, latestRef.current)
       setShowJump(false)
     }
     seenMessagesRef.current = messages
@@ -466,11 +482,15 @@ export function ChatInterface({
   const isEmpty = messages.length === 0
   useEffect(() => {
     const observer = new ResizeObserver(() => {
+      const view = scrollRef.current!
+      // A size can change without a scroll, and the next scroll is compared with this one.
+      lastViewRef.current = positionOf(view)
       if (followingRef.current) {
         bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
       } else {
         // Not following: it starts again only if the end came into view.
-        followingRef.current = shouldFollow(false, 0, scrollRef.current!)
+        followingRef.current = shouldFollow(false, view, view)
+        if (followingRef.current) passFocus(jumpRef.current, latestRef.current)
         setShowJump(!followingRef.current)
       }
     })
@@ -480,21 +500,79 @@ export function ChatInterface({
   }, [isEmpty])
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    followingRef.current = shouldFollow(followingRef.current, lastTopRef.current, e.currentTarget)
-    lastTopRef.current = e.currentTarget.scrollTop
+    if (scrollbarDragRef.current && !scrollbarDragRef.current.moved) {
+      scrollbarDragRef.current.moved = true
+      followingRef.current = false
+    }
+    const layoutChanged = layoutChangedRef.current
+    layoutChangedRef.current = false
+    followingRef.current = shouldFollow(followingRef.current, lastViewRef.current, e.currentTarget, layoutChanged)
+    lastViewRef.current = positionOf(e.currentTarget)
+    if (followingRef.current) passFocus(jumpRef.current, latestRef.current)
     setShowJump(!followingRef.current)
+  }
+
+  // The browser stops its smooth scroll by itself on these, and the next scroll shows the button.
+  const handleScrollIntent = (e: React.WheelEvent<HTMLDivElement> | React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.currentTarget.scrollTop > 0 && asksToGoUp(e)) followingRef.current = false
+  }
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    const touch = e.touches[0]
+    touchRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null
+  }
+
+  // A finger moving down pulls the view up, even if the smooth scroll moved it further down between events.
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const touch = e.touches[0]
+    const last = touchRef.current
+    if (!touch || !last) return
+    const dx = touch.clientX - last.x
+    const dy = touch.clientY - last.y
+    touchRef.current = { x: touch.clientX, y: touch.clientY }
+    if (e.currentTarget.scrollTop > 0 && dy > Math.abs(dx)) followingRef.current = false
+  }
+
+  const handleTouchEnd = () => {
+    touchRef.current = null
+  }
+
+  // The scrollbar lives in the last strip of the view, and dragging it down or up also moves the view.
+  const handleScrollbarDown = (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
+    if ('pointerType' in e && e.pointerType !== 'mouse') return
+    const view = e.currentTarget
+    if (e.target !== view) return
+    if (e.clientX >= view.getBoundingClientRect().right - 24) {
+      scrollbarDragRef.current = { y: e.clientY, moved: false }
+    }
+  }
+
+  const handleScrollbarMove = (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
+    const drag = scrollbarDragRef.current
+    if (!drag) return
+    if (e.clientY < drag.y && e.currentTarget.scrollTop > 0) followingRef.current = false
+    drag.y = e.clientY
+    drag.moved = true
+  }
+
+  const handleScrollbarUp = () => {
+    scrollbarDragRef.current = null
   }
 
   // Whoever opens a panel wants to read it, so the new size must not carry them past it.
   const handleMessagesClick = (e: React.MouseEvent) => {
-    if ((e.target as Element).closest('[aria-expanded]')) followingRef.current = false
+    if (!(e.target as Element).closest('[aria-expanded]')) return
+    followingRef.current = false
+    // A smooth scroll already under way would still pass the panel; scrolling to here ends it.
+    const view = scrollRef.current!
+    view.scrollTo({ top: view.scrollTop, behavior: 'instant' })
   }
 
   const jumpToLatest = () => {
     followingRef.current = true
     setShowJump(false)
-    // The button goes away, so the focus moves to the end instead of back to the document.
-    bottomRef.current?.focus({ preventScroll: true })
+    // The button goes away, so the focus moves to what the person came to read.
+    latestRef.current?.focus({ preventScroll: true })
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }
 
@@ -577,6 +655,19 @@ export function ChatInterface({
         ref={scrollRef}
         className="flex-1 overflow-y-auto"
         onScroll={handleScroll}
+        onWheel={handleScrollIntent}
+        onKeyDown={handleScrollIntent}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+        onPointerDown={handleScrollbarDown}
+        onPointerMove={handleScrollbarMove}
+        onPointerUp={handleScrollbarUp}
+        onPointerCancel={handleScrollbarUp}
+        onMouseDown={handleScrollbarDown}
+        onMouseMove={handleScrollbarMove}
+        onMouseUp={handleScrollbarUp}
         onClickCapture={handleMessagesClick}
       >
         {messages.length === 0 ? (
@@ -629,17 +720,24 @@ export function ChatInterface({
           </div>
         ) : (
           <div ref={contentRef} className="max-w-3xl mx-auto w-full px-6 py-6 space-y-6">
-            {messages.map((msg) =>
-              msg.type === 'user' ? (
-                <div key={msg.id} className="flex justify-end">
-                  <div className="max-w-[75%] rounded-xl bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed">
-                    {msg.content}
+            {messages.map((msg, index) => (
+              <div
+                key={msg.id}
+                ref={index === messages.length - 1 ? latestRef : undefined}
+                role="article"
+                tabIndex={-1}
+              >
+                {msg.type === 'user' ? (
+                  <div className="flex justify-end">
+                    <div className="max-w-[75%] rounded-xl bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed">
+                      {msg.content}
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <AgentMessage key={msg.id} message={msg} />
-              )
-            )}
+                ) : (
+                  <AgentMessage message={msg} />
+                )}
+              </div>
+            ))}
 
             {isLoading && (
               <div className="flex gap-3">
@@ -653,7 +751,7 @@ export function ChatInterface({
                 </div>
               </div>
             )}
-            <div ref={bottomRef} tabIndex={-1} role="group" aria-label="Latest messages" />
+            <div ref={bottomRef} />
           </div>
         )}
       </div>
@@ -661,6 +759,7 @@ export function ChatInterface({
       <div className="relative">
         {showJump && messages.length > 0 && (
           <button
+            ref={jumpRef}
             onClick={jumpToLatest}
             title="Jump to latest"
             aria-label="Jump to latest"
