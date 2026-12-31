@@ -10,9 +10,10 @@ import sqlite3
 import threading
 import time
 import uuid
+import zipfile
 from collections.abc import Iterator
 from contextlib import closing, suppress
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
 from tempfile import gettempdir
@@ -22,7 +23,7 @@ from unicodedata import decimal
 import pandas as pd
 import xlrd
 from dateutil import parser as date_parser
-from openpyxl.styles.numbers import is_timedelta_format
+from openpyxl.styles.numbers import is_date_format, is_timedelta_format
 from openpyxl.utils.datetime import from_excel
 from pandas.tseries.api import guess_datetime_format
 from sqlalchemy import create_engine
@@ -667,25 +668,49 @@ def _build_response(session_data: dict) -> dict:
 # Excel loader
 # ---------------------------------------------------------------------------
 
+_XLS_SIGNATURES = (
+    b"\x09\x00\x04\x00\x07\x00\x10\x00",  # BIFF2
+    b"\x09\x02\x06\x00\x00\x00\x10\x00",  # BIFF3
+    b"\x09\x04\x06\x00\x00\x00\x10\x00",  # BIFF4
+    xlrd.XLS_SIGNATURE,
+)
+
+
 def _open_xls(content: bytes) -> xlrd.Book:
     """Open an .xls so that durations and impossible dates read as they do from an .xlsx."""
     book = xlrd.open_workbook(file_contents=content)
     # Only this reading knows each cell's format. pandas gets the other one: here, formatted empty cells count as data.
-    styles = xlrd.open_workbook(file_contents=content, formatting_info=True)
-    sheet, style_sheet = book.sheet_by_index(0), styles.sheet_by_index(0)
+    # A file with a damaged record that only this mode reads still loads, without its format details.
+    try:
+        styles = xlrd.open_workbook(file_contents=content, formatting_info=True)
+        style_sheet = styles.sheet_by_index(0)
+    except Exception as exc:
+        logger.warning("Could not read .xls formats | error=%r", exc)
+        styles = style_sheet = None
+    sheet = book.sheet_by_index(0)
     for row in range(sheet.nrows):
         for column in range(sheet.ncols):
             kind = sheet.cell_type(row, column)
             if kind not in (xlrd.XL_CELL_NUMBER, xlrd.XL_CELL_DATE):
                 continue
-            style = styles.xf_list[style_sheet.cell_xf_index(row, column)]
             value = sheet.cell_value(row, column)
+            if not math.isfinite(value):
+                continue  # pandas keeps it, so validation rejects the infinity
+            number_format = None
+            if style_sheet is not None:
+                try:
+                    style = styles.xf_list[style_sheet.cell_xf_index(row, column)]
+                    number_format = styles.format_map[style.format_key].format_str
+                except Exception as exc:
+                    logger.warning("Could not read .xls cell format | error=%r", exc)
+                    styles = style_sheet = None
             try:
-                if is_timedelta_format(styles.format_map[style.format_key].format_str):
+                if number_format and is_timedelta_format(number_format) and is_date_format(number_format):
                     sheet.put_cell(row, column, xlrd.XL_CELL_TEXT, from_excel(value, timedelta=True), 0)
-                elif kind == xlrd.XL_CELL_DATE:
+                    continue
+                if kind == xlrd.XL_CELL_DATE:
                     xlrd.xldate_as_datetime(value, book.datemode)  # pandas keeps the number if this overflows
-            except OverflowError:
+            except (OverflowError, ValueError):
                 sheet.put_cell(row, column, xlrd.XL_CELL_ERROR, None, 0)
     return book
 
@@ -698,11 +723,13 @@ def load_excel(content: bytes, filename: str) -> dict:
 
     try:
         # By content, not by name: an .xlsx renamed to .xls still goes to openpyxl.
-        if content.startswith(xlrd.XLS_SIGNATURE):
+        if content.startswith(_XLS_SIGNATURES):
             df = pd.read_excel(_open_xls(content), engine="xlrd")
+        elif zipfile.is_zipfile(io.BytesIO(content)):
+            # A ZIP, even with bytes before it, goes straight to openpyxl: pandas only knows its usual layout.
+            df = pd.read_excel(io.BytesIO(content), engine="openpyxl")
         else:
-            # A ZIP goes straight to openpyxl: pandas only recognizes the usual names inside an .xlsx.
-            df = pd.read_excel(io.BytesIO(content), engine="openpyxl" if content.startswith(b"PK") else None)
+            df = pd.read_excel(io.BytesIO(content), engine=None)
     except Exception as exc:
         logger.error("Excel parse error | filename=%s | error=%s", filename, exc)
         raise ValidationError(f"Could not parse Excel file: {exc}") from exc
@@ -1105,12 +1132,31 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     return series.map(dates.set_axis(pd.Index(values, dtype=object)))
 
 
+def _sqlite_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Represent durations as integers, leaving their gaps as NULL instead of pandas' sentinel."""
+    # A duration column with text in it has the object dtype, and SQLite cannot insert its durations as they are.
+    durations = [
+        column for column in df.columns
+        if pd.api.types.is_timedelta64_dtype(df[column].dtype)
+        or (df[column].dtype == object and any(isinstance(value, timedelta) for value in df[column]))
+    ]
+    if not durations:
+        return df
+    df = df.copy()
+    for column in durations:
+        values = df[column].astype(object)
+        is_duration = values.map(lambda value: isinstance(value, timedelta))
+        values[is_duration] = pd.to_timedelta(values[is_duration]).astype("int64").astype(object)
+        df[column] = values.where(values.notna(), None)
+    return df
+
+
 def _stored_cells(series: pd.Series) -> list[tuple]:
     """Return each cell as SQLite keeps it once the source is active, with its type."""
     engine = create_engine("sqlite://")
     try:
         with engine.begin() as conn:
-            series.to_frame("cell").to_sql("cells", conn, index=False)
+            _sqlite_frame(series.to_frame("cell")).to_sql("cells", conn, index=False)
             return [tuple(row) for row in conn.exec_driver_sql("SELECT cell, typeof(cell) FROM cells ORDER BY rowid")]
     finally:
         engine.dispose()
@@ -1322,7 +1368,7 @@ def persist_csv_session(session_id: str) -> str:
             with engine.begin() as conn:
                 # pysqlite opens no transaction before DROP/CREATE: without this, readers see a half-built table.
                 conn.exec_driver_sql("BEGIN")
-                df.to_sql(table_name, conn, if_exists="replace", index=False)
+                _sqlite_frame(df).to_sql(table_name, conn, if_exists="replace", index=False)
         finally:
             engine.dispose()
 

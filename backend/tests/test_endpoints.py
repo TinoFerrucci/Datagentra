@@ -2170,6 +2170,20 @@ _XLS_SALES = zlib.decompress(base64.b64decode(
 ))
 
 
+# Made like _XLS_SALES. "units": 5 meters, 5 seconds and 5 hours with unit formats that contain [m], [s] or [h].
+_XLS_UNITS = zlib.decompress(base64.b64decode(
+    "eNrtWE1oE0EU/mbdND9t0iSmwVYIYcWqtUjEi5d2q6A9WaoXxVq0bRZaahPJpge9WK25CILgSfFSqIqXqhd/UEFvHoSKHgRBSPTo"
+    "SVDw0GZ987IraazQgBYM+y3z9s0383bezrz52X2zGCnOPegooQa92ICy5UdTFSco+Z1MGFRuWVJ17j5Klov/Cn4fDWSTB0+Dr71y"
+    "DOV4l6DgvvqSJPCJ0gmcwUA2YyTXEfvZhxEhfeghKXCTmBDa2asoyzGWG1ne45rPWPYxc4VlD9UtiuNY1Ae69tpRfEzRuCwE+dxH"
+    "bPOBmd1owysZxeevikpdD/blJkZON3xBQm3BPCgE+o2MkZP5ZtyS0ZDShqaGtYQawm05+VO7UkltyJRMM+7YFcaHtSJilJnHdysJ"
+    "fHMWiRdJl19fXoD4Hyt57x94H43waryfhno1PkADXstfU1RgBtYpnqMFBHFZlSUeTGcm8uYSttBGAk4UK1NG3siZFGWmMZbNpE0P"
+    "MJ6dzpkBubPwShResRIFeYa2kEyjlfUIz9Mw+b509+vbQ6OD+klmZnj3qexRW6VPsHBBWpBxiEsUltKRLtZ3srzIT93MegfLGPlO"
+    "987BNls5OMt1LnFpJ7Wzh/FO31albye98OXw40Ths76D9IX+0rnYwnt9Dhr1Z5rs5TWLbtEtblyXeKI7d2GvZx9Ztv+2tvmUsO27"
+    "ZW/ErVhGgNUIy0pO9o74lVPsvpLWosb6OTYxF0WcW4nze8fZqleJ4iF3Vl/V3h+ACxcuXLhw4cKFi0aAsE/G8lys8rm9cvL22v91"
+    "limV3d8kDYsjyNKVp6+6A8jQPYezdcVPHB7hPEus0cb5XyhxlFrPYRKj7Mdk3fFLX06i+n3WbBj+e1Oo3vbL9fj5j9v/CXYx5aw="
+))
+
+
 def _xlsx_sales():
     workbook, buffer = Workbook(), io.BytesIO()
     workbook.active.title = "sales"
@@ -2226,7 +2240,41 @@ def test_upload_rejects_a_damaged_or_non_excel_xls(client, content):
     assert response.json()["detail"].startswith("Could not parse Excel file: ")
 
 
-def test_upload_accepts_an_xlsx_with_an_unusual_workbook_name(client, monkeypatch):
+def test_upload_loads_an_xls_whose_formatting_records_are_damaged(client, monkeypatch):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+    # _XLS_SALES has a ROW record (0x0208, length 16); marking it as a GCW record makes xlrd's formatting
+    # read reject the file, while the normal read skips that record and still opens the sheet.
+    content = _XLS_SALES.replace(b"\x08\x02\x10\x00", b"\xab\x00\x10\x00", 1)
+    assert content != _XLS_SALES
+
+    response = client.post("/api/upload", files={"file": ("sales.xls", content)})
+
+    assert response.status_code == 200, response.text
+    assert [row["product"] for row in response.json()["preview_rows"]] == ["Café", "Té"]
+
+
+def test_upload_xls_keeps_numbers_with_unit_formats(client, monkeypatch):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+
+    response = client.post("/api/upload", files={"file": ("units.xls", _XLS_UNITS)})
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert {name: column["dtype"] for name, column in data["columns_info"].items()} == {
+        "meters": "INT", "seconds": "INT", "hours": "INT",
+    }
+    assert data["preview_rows"] == [{"meters": 5, "seconds": 5, "hours": 5}]
+
+
+@pytest.mark.parametrize(("prefix", "filename"), [
+    pytest.param(b"", "sales.xlsx", id="unusual-workbook-name"),
+    pytest.param(b"prefix bytes before the ZIP", "sales.xls", id="prefixed-zip-renamed-to-xls"),
+])
+def test_upload_accepts_an_xlsx_with_an_unusual_workbook_name(client, monkeypatch, prefix, filename):
     from app import data_loader
 
     monkeypatch.setattr(data_loader, "_sessions", {})
@@ -2236,7 +2284,7 @@ def test_upload_accepts_an_xlsx_with_an_unusual_workbook_name(client, monkeypatc
             part = source.read(name).replace(b"workbook.xml", b"book.xml")
             renamed.writestr(name.replace("workbook.xml", "book.xml"), part)
 
-    response = client.post("/api/upload", files={"file": ("sales.xlsx", buffer.getvalue())})
+    response = client.post("/api/upload", files={"file": (filename, prefix + buffer.getvalue())})
 
     assert response.status_code == 200, response.text
     assert [row["product"] for row in response.json()["preview_rows"]] == ["Café", "Té"]
@@ -2254,6 +2302,52 @@ _XLS_SHIFTS = zlib.decompress(base64.b64decode(
     "ITSOeprZKOnzM4qgCqqbNxhPQrlYWX7tk8iaP3ycS/NZb2BYB3IF5nkjEipFmjmeHfU7p1lzZeYclHNYbamCtp4jIFwVpkXOOrjnaZmL+rRGeqyl"
     "LaNl+uROjeUPxVqc9uPF5Hvd1HLInC9qKc1JnE71W7QqPOQGyG8vwgMbNmzYsGHDhg0bqwElN0TI/Uy37sV84y61/uvMU1iwf5OsWxxGkp4h+q47"
     "gATFKQwXZT+bUKJybakV6uT+FzKOUO8p9KNbxtFftP3SF5PKf58VK/r+3RYqtv+FYsa5yv3/Ag0D9XQ="
+))
+
+
+# Made like _XLS_SHIFTS. "worked": 36 h, an empty cell, 12 h, all as [h]:mm.
+_XLS_SHIFT_GAP = zlib.decompress(base64.b64decode(
+    "eNrtWE1oE0EU/mbzH9t0E1OhFUooWLX2Il5EqKuC9mSpXhSr1NZEWmITSQuiB63WHAXBk+KlUA9eql78QQ96ExQqehAEIalHTwUV"
+    "D23W997uahoVGtRCZb5l3rx9PzNvmXlvdvfVbLw0da+1jBrshA8VO4JglUxRi3g3Jkhv28x6fZiarbGqEAnTQgYDeNz4MsRryOtd"
+    "hoG7/mdEgTlqR3EavflcJrWC2CMxDCqOoZuowk2SxNAiUSWEnhC6VugdsXwidJdIrgjtJtuSOoJZq7dzu7uLDxvtoouBx30gPu9E"
+    "shXNeM67+MJV5dgGsLswMnhqlSna/A2YBi1oTyaXKfD9Gtzite0fPrZjdLSEJN1M47OdAj55Gf00peUrK1cg+del8tBv5GFawFr5"
+    "NcMPTMA+LglSpA39xeck8djwyMnxsQXEpWgrJ7HP5AvZTDrKVVyy3lyS9Y2SDQ1E02gSPi45YdLUC7fnX+8f6rMGRDIhld4ZdgOH"
+    "ABsX2YOcY6Lxf9d3iscWoZdk1PXCtwpN0oalvqOv2WX2TYrNZdF20DzbBG+sjVX8JuKLHw88bCt+sDYTP9NTPpeceWtNoZ3OpzT5"
+    "8zWJLtWlblxnPLK8Xrm1473Qlp/qSNgw3dht99BrwiKiwsaFsoWqsThvREWWQL/hWBg1FsoIupWLtb5f+PtE+4LPXiOB+2xMlewH"
+    "otDQ0NDQ0NDQ0ND4U/BbK79q+ty39oD7NRBy/+ssUqvo3yT/LQ4iT9c4fVjuRY76As7WtX/WIaC8sdQyfbz/hYxDNHsBWQxJHNm6"
+    "9y99zanq51m2o/n3Uqje+Sv1xPmP5/8GhELMXQ=="
+))
+
+# Made like _XLS_SALES. "amount": infinity in a date or duration formatted cell, which JSON cannot carry.
+_XLS_INFINITE_DATE = zlib.decompress(base64.b64decode(
+    "eNq7cF7wwcKNUg8Z0IAdAzPDv/+cDGxIYoxAzAnjCDAA5f//BzFhNAcQ/x8FQwpwcgAjko2VYTfvGXZQHILi+yEDE8MGloNAkoHh"
+    "ERDHMBQw+OXnpSrQETiB3ZDICHKDLZBkZJgDFOFjkAS7SghMJoNJYTC5HqxyD5h0AIv0gklboNoHjFEM5+39tCygqTiCSQksx8cA"
+    "Mnc7WM8tsIghgyjDCVAqrp/ACFHLyuBYlJmYM8Qk5Fh4GJYwACPUPTUvtQjE52dYysDFwBAJBLq+vrouLg8YRICRvYTh638FBoYv"
+    "sFx9QGFUnL7ijAxA8R+o4uw4xDmAkYguPpmJhYGhgeF/AjiTtAIL6K/MkLRQ/IdBEFxmM0LydWJufmleCReoEAdnegGUTM8Lzgw8"
+    "QDKFgR/MFgRnCQGgrX9WfrzkmxRgHw8WaQAX9BBjVUG2M/xnaATpAGrmA8swweW1wGxtMNkENlUazJYCkyLA9Aqk1QJEoQy3ZrCa"
+    "FrCsGtAeYzC4bK+OxNYAsltfB+6Qa31srwlkr3N/WCWy7rr9QgYloO9TgPpBsJlBh1GHcdZMENhpD6MZoUXHXTApiVGMcDAJQN3+"
+    "H1rn8TP8BWUcIBAEkyAVjGgqmIH+ZgQXSxDwod6OSYhhGzgYHJAqUC6GUTAKRsEoGAWjYBSMglEwCgYUMEKb66A+A6gpzwrtDrBD"
+    "x3X+AvG/0WGSYQuCGPKBsATYqXRlyAPSRQyVJKUfMQZWRphZjETqgY0XgkA40PYihmyGJLA7sklOv8DuHCOyf4jWKEC9LESq/f9I"
+    "cSeN7QcAF6rHqQ=="
+))
+
+_XLS_INFINITE_DURATION = zlib.decompress(base64.b64decode(
+    "eNq7cF7wwcKNUg8Z0IAdAzPDv/+cDGxIYoxAzAnjCDAA5f//BzFhNAcQ/x8FQwpwcgAjko2VYTfvGXZQHILi+yEDE8MGloNAkoHh"
+    "ERDHMBQw+OXnpSrQETiB3ZDICHKDLZBkZJgDFOFjkAS7SghMJoNJYTC5HqxyD5h0AIv0gklboNoHjFEM5+39tCygqTiCSQksx8cA"
+    "Mnc7WM8tsIghgyjDCVAqrp/ACFHLyuBYlJmYM8Qk5Fh4GJYwACPUPTUvtQjE52ZYCorb6IxYq9zcBwwiQM4Shq//FRgYvsBy9AGF"
+    "UXH6ijMyAMV/oIqz4xDnAEYguvhkJhYGhgaG/wngDNIKLJw/MkPSQfEfBkFwec0IydOJufmleSVcoAIcnOEFUDI8Lzgj8ADJFAZ+"
+    "MFsQnB0EgLb+Wfnxkm9SgH08WKQBXMhDjFUF2c7wn6ERpAOomQ8swwSX1wKztcFkE9hUaTBbCkyKANMqkFYLEIUy3JrBalrAsmpA"
+    "e4zB4LK9OhJbA8hufR24Q671sb0mkL3O/WGVyLrr9gsZlIC+TwHqB8FmBh1GHcZZM0Fgpz2MZoQWG3fBpCRGEcLBJAB1+39ofcfP"
+    "8JeBC8wUBJMgFYxoKpiB/mYEF0kQ8KHejkmIYRs4GByQKk8uhlEwCkbBKBgFo2AUjIJRMAoGHDBCm+ygfgOoOc8K7RKwQ8d1/gLx"
+    "v9FhkmELghjygbAE2LF0ZcgD0kUMlSSlHzEGVkaYWYxE6oGNF4JAOND2IoZshiSwO7JJTr/ALh0jsn+I1ihAvSxEqv3/SHEnje0H"
+    "AI1ExvE="
+))
+
+# A raw BIFF4 .xls without OLE2. Sheet "old": worked as [h]:mm (36 h, 12 h), day as a date (2026-01-02 and 20261231,
+# which is not a valid date).
+_XLS_BIFF4 = zlib.decompress(base64.b64decode(
+    "eNrjZGFjYGAQAGI5Fk4gyRadEWuVmyvHwgvkcFUCgW5urm5KCgsDHwMUsJXnF2WnAkW4gRxGEGJOSaxkZuAHcRDghz1ECKwCDCqf"
+    "OYCEmJBVPbCHCMFUfZgWVOzIBWQAAISHEXU="
 ))
 
 
@@ -2300,6 +2394,105 @@ def test_upload_excel_durations_and_impossible_dates(client, monkeypatch, test_e
         "SELECT overtime > worked, on_call = worked, date(day) FROM shifts ORDER BY worked",
     )
     assert rows == [[1, 1, "2026-01-02"], [0, 1, None]]
+
+
+def test_upload_xls_duration_gap_is_null_and_text_fill_is_rejected(client, monkeypatch, test_engine, tmp_path):
+    from app import data_loader
+
+    _use_default_source(monkeypatch, test_engine)
+    monkeypatch.setattr(data_loader, "_sessions", {})
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(tmp_path))
+
+    upload = client.post("/api/upload", files={"file": ("shifts.xls", _XLS_SHIFT_GAP)})
+
+    assert upload.status_code == 200, upload.text
+    data = upload.json()
+    assert data["preview_rows"] == [
+        {"worked": 129600.0}, {"worked": ""}, {"worked": 43200.0},
+    ]
+    confirmed = client.post("/api/upload/confirm", json={"source_id": data["session_id"]})
+    assert confirmed.status_code == 200, confirmed.text
+
+    rows, _ = _ask_rows(
+        client, monkeypatch, "/api/ask",
+        "SELECT COUNT(*), COUNT(worked), SUM(worked IS NULL), SUM(worked) > 0 FROM shifts",
+    )
+    assert rows == [[3, 2, 1, 1]]
+
+    llm = _make_mock_llm(['{"action":"fillna","column":"worked","value":"pendiente"}'])
+    with patch("app.llm_provider._llm_instance", llm):
+        result = client.post("/api/upload/fix", json={
+            "session_id": data["session_id"], "prompt": "Fill the empty worked time",
+        })
+    assert result.status_code == 422, result.text
+    assert "incompatible with the existing values" in result.json()["detail"]
+    schema = client.get("/api/schema")
+    assert schema.status_code == 200, schema.text
+
+
+def test_upload_normalizes_a_raw_biff4_xls(client, monkeypatch):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+
+    upload = client.post("/api/upload", files={"file": ("old.xls", _XLS_BIFF4)})
+
+    assert upload.status_code == 200, upload.text
+    data = upload.json()
+    assert {name: column["dtype"] for name, column in data["columns_info"].items()} == {
+        "worked": "VARCHAR", "day": "DATE",
+    }
+    assert data["preview_rows"] == [
+        {"worked": 129600.0, "day": "2026-01-02T00:00:00"},
+        {"worked": 43200.0, "day": ""},
+    ]
+
+
+def _xls_durations_with_text():
+    # _XLS_BIFF4 with its second data row moved down, and a text cell in its place.
+    content = _XLS_BIFF4.replace(b"\x03\x00\x0f\x00\x02\x00", b"\x03\x00\x0f\x00\x03\x00")
+    label = b"\x04\x00\x0b\x00\x02\x00\x00\x00\x00\x00\x00\x03N/D"
+    return content[:-4] + label + content[-4:]
+
+
+def _xlsx_durations_with_text():
+    workbook, buffer = Workbook(), io.BytesIO()
+    for value in ["worked", 1.5, "N/D", 0.5]:
+        workbook.active.append([value])
+    for cell in ("A2", "A4"):
+        workbook.active[cell].number_format = "[h]:mm"
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("content", [_xls_durations_with_text(), _xlsx_durations_with_text()], ids=["xls", "xlsx"])
+def test_upload_excel_durations_next_to_text(client, monkeypatch, test_engine, tmp_path, content):
+    from app import data_loader
+
+    _use_default_source(monkeypatch, test_engine)
+    monkeypatch.setattr(data_loader, "_sessions", {})
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(tmp_path))
+
+    upload = client.post("/api/upload", files={"file": ("shifts.xls", content)})
+
+    assert upload.status_code == 200, upload.text
+    data = upload.json()
+    assert [row["worked"] for row in data["preview_rows"]] == [129600.0, "N/D", 43200.0]
+    confirmed = client.post("/api/upload/confirm", json={"source_id": data["session_id"]})
+    assert confirmed.status_code == 200, confirmed.text
+    schema = client.get("/api/schema")
+    assert schema.status_code == 200, schema.text
+    # Durations are stored in the same unit as in a column without text.
+    rows, _ = _ask_rows(client, monkeypatch, "/api/ask", "SELECT CAST(worked AS TEXT) FROM shifts")
+    assert rows == [["129600000000"], ["N/D"], ["43200000000"]]
+
+
+@pytest.mark.parametrize("content", [_XLS_INFINITE_DATE, _XLS_INFINITE_DURATION], ids=["date", "duration"])
+def test_upload_rejects_an_xls_with_an_infinite_date_or_duration(client, content):
+    response = client.post("/api/upload", files={"file": ("broken.xls", content)})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "Excel column 'amount' has an infinite number, which cannot be loaded."
 
 
 def test_upload_rejects_an_xls_with_an_infinite_number(client):
