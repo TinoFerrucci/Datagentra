@@ -24,8 +24,9 @@ services:
     environment:
       SQLITE_DB_PATH: /app/db/datagentra.db
       CONVERSATIONS_DB_PATH: /app/db/conversations.db
+    # Only this machine: the API has no authentication (see "Access from another machine" in the README)
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./db:/app/db
     depends_on:
@@ -48,7 +49,7 @@ services:
     env_file:
       - ./frontend/.env
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     depends_on:
       backend:
         condition: service_healthy

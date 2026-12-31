@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai import APIConnectionError, RateLimitError
 from pydantic import BaseModel
@@ -69,13 +70,36 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+
+def _env_list(name: str) -> list[str]:
+    return [item.strip() for item in os.getenv(name, "").split(",") if item.strip()]
+
+
+# There is no login: these lists are what keeps other websites away from the API.
+_ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173", *_env_list("ALLOWED_ORIGINS")]
+_ALLOWED_HOSTS = ["localhost", "127.0.0.1", *_env_list("ALLOWED_HOSTS")]
+
+# The last middleware added runs first: log, Host, Origin, CORS.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def reject_foreign_origins(request: Request, call_next):
+    """CORS only hides the response: a request without preflight would still run."""
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in _ALLOWED_ORIGINS:
+        return JSONResponse(status_code=403, content={"detail": "Origin not allowed. See ALLOWED_ORIGINS in the README."})
+    return await call_next(request)
+
+
+# Stops DNS rebinding: a foreign domain that resolves to this machine keeps its own Host.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_ALLOWED_HOSTS)
 
 
 @app.middleware("http")
