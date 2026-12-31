@@ -28,8 +28,9 @@ export const CHART_COLORS_MUTED = [
   '#ede9fe',
 ]
 
-// A whole plain number. Dates, codes with leading zeros like "00123" and "12 units" stay as text.
-const PLAIN_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?$/
+// A whole plain number, or a decimal zero as the server writes it ("0E-20").
+// Dates, codes with leading zeros like "00123" and "12 units" stay as text.
+const PLAIN_NUMBER = /^(-?(0|[1-9]\d*)(\.\d+)?|0E-\d+)$/
 
 export function formatNumber(n: number | string): string {
   const num = Number(n)

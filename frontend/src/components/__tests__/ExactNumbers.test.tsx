@@ -41,6 +41,9 @@ const CASES: [string | number | null, string][] = [
   [2101, '2,101'],
   [2024.5, '2,024.5'],
   [0.004, '0.004'],
+  // A decimal zero with more than 6 places, as the server writes it.
+  ['0E-7', '0'],
+  ['0E-20', '0'],
   ['9007199254740993', '9007199254740993'],
   [null, '—'],
 ]
@@ -64,6 +67,7 @@ it('uses the thousands separator of the browser', () => {
 
 it('aligns as numbers only the cells that are entirely a number', () => {
   expect(table('1284')).toContain('text-right')
+  expect(table('0E-20')).toContain('text-right')
   expect(table('2024-01-15')).not.toContain('text-right')
   expect(table('00123')).not.toContain('text-right')
 })
