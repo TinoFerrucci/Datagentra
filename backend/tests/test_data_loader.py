@@ -1678,6 +1678,7 @@ def test_correction_accepts_loose_json_with_a_non_json_code_block(read_edited_ta
     '```An updated action: {"action": "drop", "column": "b"}```',
     '```A continuación: {"action": "drop", "column": "b"}```',
     '```Column b is no longer needed: {"action": "drop", "column": "b"}```',
+    '```**Column b is no longer needed**: {"action": "drop", "column": "b"}```',
     '```Drop column "b": {"action": "drop", "column": "b"}```',
     '```Here is the action for column `b`: {"action": "drop", "column": "b"}```',
     '```Step 1. Drop b. Result: {"action": "drop", "column": "b"}```',
@@ -1826,7 +1827,8 @@ def test_correction_runs_nothing_from_a_lone_labelled_block(read_edited_table, l
 @pytest.mark.parametrize("introduction", [
     "Do not apply this", "Never apply this", "No change", "Don't apply", "Don’t apply", "Cannot apply this",
     "Nunca apliques esto", "Jamás ejecutes esto", "Avoid this", "Bad action", "Wrong action", "Incorrect action",
-    "For example", "Por ejemplo", "An explanation",
+    "For example", "Por ejemplo", "An explanation", "A sample action", "A mistake", "A forbidden action",
+    *(f"A correction ({word})" for word in ("do not apply", "never", "no", "example", "ejemplo", "wrong")),
 ])
 def test_correction_rejects_a_block_introduced_as_not_to_run(read_edited_table, introduction):
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
@@ -1836,6 +1838,132 @@ def test_correction_rejects_a_block_introduced_as_not_to_run(read_edited_table, 
             apply_correction(session_id, "Drop b")
 
     assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+@pytest.mark.parametrize("response", [
+    f'````json\n{_DROP_B}\n````',
+    f'`````\n{_DROP_B}\n`````',
+    *(f'```Keep {quote}{name}{quote} and drop b: {_DROP_B}```'
+      for quote in ('"', "`") for name in ("net sales", "net.sales", "net-sales")),
+    *(f'```{opening}\n{_DROP_B}\n```' for opening in (
+        "json title='Correction'", "title='Correction'", "json (corrected action)", "(corrected action)",
+    )),
+    f"```json title='Correction'\n// drop b\n{_DROP_B}\n```",
+    f'{_DROP_B}\nColumn a contains a literal {{ character.',
+    f'```json\n{_DROP_B}\n```\nKeep {{column as is.',
+    f'```Result: {_DROP_B}\nKeep {{column as is.```',
+    f'```json\n{_DROP_B}\n```\nNote {{"number": {"1" * 4500}}}',
+    f'```json\n{_DROP_B}\n```\n{"[" * 100_000}{"]" * 100_000}',
+    *(f'{label}: {_DROP_A}\n{_DROP_B}' for label in (
+        "Do not use", "Example only", "- Example", "**Ejemplo**", "WRONG", "Incorrect",
+    )),
+    *(f'{_DROP_B}\n{label}\n```json\n{_DROP_A}\n```' for label in (
+        "- Example only:", "+ Example only:", "> Do not use:", "## Do not use", "• Example only", "\t DO NOT USE\t:",
+    )),
+])
+def test_correction_keeps_the_valid_action(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(response)):
+        apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("response", [
+    *(f'```json\n{_DROP_A}{suffix}\n```' for suffix in (
+        ' ["action"]', ' | {"source": "demo"}', " & x", " ^ x", " % x", " = x", " < x", " > x", "\t+ x",
+    )),
+    *(f'```json ({word})\n{_DROP_A}\n```' for word in ("do not apply", "never", "no", "example", "ejemplo", "wrong")),
+    f'{{"columns":"a"],"example":{_DROP_A}}}',
+    f'{{"example": ], "instruction": {_DROP_A}}}',
+    f'{{example: {_DROP_A}',
+    f"{{'example': {_DROP_A}",
+    f'Example: {_DROP_A}\nColumns: {{"columns": 2}}',
+    f'- Example only:\n```json\n{_DROP_A}\n```',
+    f'Not {_DROP_A}',
+    f'Never: {_DROP_A}',
+    "[" * 100_000 + "]" * 100_000,
+    "```json\n" + '{"a":' * 100_000 + "1" + "}" * 100_000 + "\n```",
+    f'{{"action": "drop", "column": "a", "n": {"1" * 4500}}}',
+    f'```json\n{{"action": "drop", "column": "a", "n": {"1" * 4500}}}\n```',
+    f'Not {_DROP_A} but:\n~~~\n{_DROP_B}\n~~~',
+    f'Not {_DROP_A}, the column is\nExample only\n```json\n{_DROP_B}\n```',
+])
+def test_correction_runs_nothing_from_a_doubtful_response(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(response)):
+        with pytest.raises(ValidationError):
+            apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+_DENIAL_NOTES = (
+    "incorrect action", "don't apply", "don’t apply", "bad action", "avoid this", "sample action", "cannot apply",
+    "e.g.", "nunca", "jamás", "a mistake", "forbidden", "an explanation", "isn't right",
+)
+_LABELS = (
+    "Example:", "Ejemplo:", "Wrong:", "Incorrect:", "For example:", "An example:", "A sample:", "Sample:",
+    "Por ejemplo:", "Do not run this:", "Don't apply:", "Never use this:", "Example (do not apply):",
+    "1. Example:", "2) **Example:**",
+)
+
+
+@pytest.mark.parametrize("response", [
+    *(f'```json ({note})\n{_DROP_A}\n```' for note in _DENIAL_NOTES),
+    *(f'```A correction ({note}): {_DROP_A}```' for note in _DENIAL_NOTES),
+    *(f'{opening} {_DROP_A}' for opening in ("{example", "{my example:", "{example-1:", '{ // sample\n "example":',
+                                             '{ /* x */ "example":')),
+    f'{{example {_DROP_A}]',
+    f'{_DROP_A}\nWait {{ use this instead: {_DROP_B}',
+    f'{{ // cut short\n "plan": [{_DROP_A}, ',
+    *(f'{label}\n```json\n{_DROP_A}\n```' for label in _LABELS),
+    *(f'{label} {_DROP_A}\nColumns: {{"columns": 2}}' for label in _LABELS),
+    *(f'{label}\n{_DROP_A}\nColumns: {{"columns": 2}}' for label in ("Example:", "**Example:**\n")),
+    *(f'{intro}\n```{opening}\n{_DROP_B}\n```'
+      for intro in (f"Do not run this: {_DROP_A}", f"For example {_DROP_A} and use:")
+      for opening in ('json "corrected"', "json - corrected!", "json (corrected action)\n// drop b",
+                      "(corrected action)\n// drop b")),
+])
+def test_correction_never_runs_a_denied_or_nested_object(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(response)):
+        with pytest.raises(ValidationError):
+            apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+@pytest.mark.parametrize("response", [
+    *(f'```json\n{_DROP_B}\n```\n{note}' for note in (
+        'Use {"column" as key.', "The {name: placeholder stays.", "A set {'a' stays.", "see [[note.",
+        "Keep {[ as is", "Keep {a] as is",
+    )),
+    *(f'{_DROP_B}\n{label}\n```json\n{_DROP_A}\n```' for label in _LABELS),
+    f'{_DROP_B}\n```json (do not apply)\n{_DROP_A}\n```',
+])
+def test_correction_applies_the_action_next_to_notes_and_examples(read_edited_table, response):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(response)):
+        apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1}]
+
+
+@pytest.mark.parametrize(("loose", "block"), [("1", "1.0"), ("0.0", "0")])
+def test_correction_takes_two_spellings_of_a_number_as_one_action(stored_cells, loose, block):
+    session_id = load_csv(b"a,b\n5,2\n,3\n", "editable.csv")["session_id"]
+    action = '{"action": "fillna", "column": "a", "value": %s}'
+    llm = _mock_llm(f"{action % loose}\n```Result: {action % block}```")
+
+    with patch("app.llm_provider._llm_instance", llm):
+        apply_correction(session_id, "Fill the empty a")
+
+    assert [value for value, _ in stored_cells(session_id, "a")] == [5, float(loose)]
 
 
 @pytest.mark.parametrize(("loose", "block"), [("true", "1"), ("0", "false")])

@@ -135,6 +135,8 @@ def test_wrapped_decision(ask, decision, stream):
     (f'{NEXT}\n```Wrong: {STOP}```', 2),
     (f'{NEXT}\n```Result: {STOP}```', 1),
     (f'{NEXT.replace("false", "0")}\n```Result: {NEXT}```', 1),
+    (f'{STOP}\n```Result: {NEXT}```', 1),
+    (f'{NEXT}\nDo not use:\n```json\n{STOP}\n```', 2),
 ])
 @pytest.mark.parametrize("stream", [False, True])
 def test_decision_among_several_objects(ask, decision, queries, stream):
@@ -143,17 +145,19 @@ def test_decision_among_several_objects(ask, decision, queries, stream):
     assert [q["sql"] for q in result.get("queries", [result])] == [FIRST, SECOND][:queries]
 
 
-@pytest.mark.parametrize("plan, multiple", [
+@pytest.mark.parametrize("plan, multiple, intent", [
     # Only the object with "intent" is a plan.
-    (f'{MULTI_PLAN}\n```Result: {{"rows": 1}}```', True),
-    (f'{MULTI_PLAN}\n```Result: {{"intent": "metric", "needs_chart": false}}```', False),
+    (f'{MULTI_PLAN}\n```Result: {{"rows": 1}}```', True, "listing"),
+    (f'{MULTI_PLAN}\n```Result: {{"intent": "metric", "needs_chart": false}}```', False, "exploration"),
+    (f'{MULTI_PLAN}\nDo not use:\n```json\n{{"intent": "metric"}}\n```', True, "listing"),
 ])
 @pytest.mark.parametrize("stream", [False, True])
-def test_plan_among_several_objects(ask, plan, multiple, stream):
+def test_plan_among_several_objects(ask, plan, multiple, intent, stream):
     # A response with two different plans falls back to the default one, which also asks for a chart.
     answers = (NEXT, SECOND, STOP, "Answer") if multiple else ("Answer", "Chart")
     result = final_result(ask(plan, FIRST, *answers, stream=stream), stream)
     assert ("queries" in result) is multiple
+    assert result["plan"]["intent"] == intent
 
 
 @pytest.mark.parametrize("plan, decision", [
@@ -170,6 +174,29 @@ def test_stream_runs_second_query_with_wrapped_plan_and_decision(ask, plan, deci
     assert [q["sql"] for q in result["queries"]] == [FIRST, SECOND]
     stored = conversations.get_conversation(result["conversation_id"])["messages"][-1]["response"]
     assert [q["sql"] for q in stored["queries"]] == [FIRST, SECOND]
+
+
+@pytest.mark.parametrize("decision, undecided", [
+    (f"```json\n{NEXT}\n```\n```json\n{STOP}\n```", True),
+    (f'{NEXT.replace("false", "0")}\n```Result: {NEXT}```', True),
+    ("I am not sure.", True),
+    ('{"done": false}', True),
+    ('{"done": "false"}', True),
+    ('{"rows": 1}', True),
+    (f'{NEXT}\nUse {{"column" as key.', False),
+    (STOP, False),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_unreadable_decision_is_not_reported_as_complete(ask, mock_llm, decision, undecided, stream):
+    followed = (SECOND, STOP) if NEXT in decision and not undecided else ()
+    final_result(ask(PLAN, FIRST, decision, *followed, "Answer", stream=stream), stream)
+    assert ("may be incomplete" in mock_llm.invoke.call_args.args[0]) is undecided
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_recovery_without_replace_failed_is_not_reported_as_complete(ask, mock_llm, stream):
+    final_result(ask(PLAN, FIRST, NEXT, *FAILING, NEXT, "Answer", stream=stream), stream)
+    assert "may be incomplete" in mock_llm.invoke.call_args.args[0]
 
 
 def test_limit_excludes_repairs(ask, monkeypatch):
