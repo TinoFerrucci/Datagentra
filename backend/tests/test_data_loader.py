@@ -2664,7 +2664,8 @@ def test_correction_reads_negative_offsets_of_timestamps_at_any_hour(cell, expec
     "2026-04-03 00:00 -05:00", "2026-04-03 02:15 -03:00", "2026-04-03 04:00 -05:00",
     "2026-04-03 05:00 -05:00", "2026-04-03 08:00 -11:00", "2026-04-03 08:30 -11:30",
     # Not an offset that exists.
-    "2026-04-03T10:00:00-06:15", "2026-04-03T12:00+5:60", "2026-04-03 12:00 GMT+5:99",
+    "2026-04-03T12:00+5:60", "2026-01-15 10:00+5:60", "2026-01-15 10:00+5:75",
+    "2026-01-15 10:00 GMT+5:60", "2026-04-03 12:00 GMT+5:99",
     # An offset after 'h' or AM/PM needs its minutes.
     "2026-04-03 11 AM -01", "2026-04-03 14h -05",
     # Numbers that are not a time or a whole time zone.
@@ -2685,6 +2686,16 @@ def test_correction_does_not_store_an_interval_or_a_loose_number_as_a_time(cell)
     ("2026-01-03 10h -05:00", "2026-01-04 04h -05:00"),
 ])
 def test_correction_checks_the_offset_of_every_cell(cells):
+    for column in (cells, cells[::-1]):
+        with pytest.raises(ValidationError, match="could not be converted"):
+            _correct(_dates_csv(*column), {"action": "convert_date", "column": "date"})
+
+
+@pytest.mark.parametrize("cells", [
+    ("2026-04-03T12:00+6:00", "2026-04-04T12:00+5:60"),
+    ("2026-04-03 12:00 +6:00", "2026-04-04 12:00 +5:60"),
+])
+def test_correction_checks_a_one_digit_offset_in_every_cell(cells):
     for column in (cells, cells[::-1]):
         with pytest.raises(ValidationError, match="could not be converted"):
             _correct(_dates_csv(*column), {"action": "convert_date", "column": "date"})
@@ -2729,6 +2740,48 @@ def test_correction_ignores_an_unknown_format_without_a_day_month_order(cell, da
     assert str(_correct(_dates_csv(cell), action)["date"][0].date()) == "2026-04-03"
 
 
+@pytest.mark.parametrize(("cell", "date_format", "expected"), [
+    ("2026-03-04", "%F", "2026-03-04 00:00:00"),
+    ("2026-03-04", "RFC 3339", "2026-03-04 00:00:00"),
+    ("2026-03-04", "JJJJ-MM-TT", "2026-03-04 00:00:00"),
+    ("2026-03-04", "Anio-Mes-Dia", "2026-03-04 00:00:00"),
+    ("2026-03-04", "date", "2026-03-04 00:00:00"),
+    ("2026-03-04", "datetime", "2026-03-04 00:00:00"),
+    ("2026-03-04", "mixed", "2026-03-04 00:00:00"),
+    ("2026-03-04", "auto", "2026-03-04 00:00:00"),
+    ("2026-03-04", "%d/%m/%Y", "2026-03-04 00:00:00"),
+    ("2026-03-04", "%m/%d/%Y", "2026-03-04 00:00:00"),
+    ("2026-03-04", "DD/MM/AAAA", "2026-03-04 00:00:00"),
+    ("2026-03-04", "dd-mm-aaaa", "2026-03-04 00:00:00"),
+    (20260304, "date", "2026-03-04 00:00:00"),
+    ("2026-03-04 10:00:00", "timestamp", "2026-03-04 10:00:00"),
+    ("2026-03-04", "YMD", "2026-03-04 00:00:00"),
+    ("2026-03-04", "Year-Month-Day", "2026-03-04 00:00:00"),
+    ("2026-03-04", "año-mes-día", "2026-03-04 00:00:00"),
+    ("2026-03-04", "año/mes/día", "2026-03-04 00:00:00"),
+    ("2026-03-04", "Y-m-d", "2026-03-04 00:00:00"),
+    ("2026-03-04", "YY-MM-DD", "2026-03-04 00:00:00"),
+    ("2026-04-25", "YMD", "2026-04-25 00:00:00"),
+    ("2026-04-03", "AAAA-MM-DD", "2026-04-03 00:00:00"),
+    ("Apr 3 2026", "mes y día, año", "2026-04-03 00:00:00"),
+    ("Apr 3 2026", "month day year date", "2026-04-03 00:00:00"),
+    ("2026 03 04", "Año-Mes-Día", "2026-03-04 00:00:00"),
+    ("2026 - 03 - 04", "Year-Month-Day", "2026-03-04 00:00:00"),
+    ("2026. 03. 04", "Year-Month-Day", "2026-03-04 00:00:00"),
+    (20260304, "YMD", "2026-03-04 00:00:00"),
+])
+def test_correction_accepts_a_year_month_day_format_it_does_not_parse(cell, date_format, expected):
+    action = {"action": "convert_date", "column": "date", "format": date_format}
+    assert str(_correct(_dates_csv(cell), action)["date"][0]) == expected
+
+
+def test_correction_does_not_take_a_second_fraction_for_a_compact_date():
+    cell = "Apr 4, 2026 10:00:00.12345678"
+    action = {"action": "convert_date", "column": "date", "format": "%b %d, %Y %H:%M:%S.%f"}
+    value = _correct(_dates_csv(cell), action)["date"][0]
+    assert value.strftime("%Y-%m-%d %H:%M:%S.%f") == "2026-04-04 10:00:00.123456"
+
+
 @pytest.mark.parametrize("cell", [
     "2026-01-15 10:00 UTC+02", "2026-01-15 10:00 UTC +02", "2026-01-15 10:00 GMT+0200", "2026-01-15 10:00 UTC+02:00",
 ])
@@ -2771,10 +2824,18 @@ def test_correction_rejects_a_suffix_that_is_not_surely_an_offset(cell):
     ("2026-04-03T10:30-0945", "2026-04-03 20:15:00"),
     ("2026-04-03T10:30-09:45", "2026-04-03 20:15:00"),
     ("2026-04-03 09:00 AM -05:45", "2026-04-03 14:45:00"),
+    ("2026-04-03 10:00 -1100", "2026-04-03 21:00:00"),
     ("2026-04-03T12:00+5:00", "2026-04-03 07:00:00"),
     ("2026-01-15 10:00+5:30", "2026-01-15 04:30:00"),
     ("2026-01-15 10:00+2", "2026-01-15 08:00:00"),
     ("2026-01-15 10:00:00+2", "2026-01-15 08:00:00"),
+    ("2026-01-15 10:00:00.000+2", "2026-01-15 08:00:00"),
+    ("2026-01-15 10:00:00.5+2", "2026-01-15 08:00:00.500000"),
+    ("2026-01-15T10:00:00.000+2", "2026-01-15 08:00:00"),
+    ("2026-04-03T10:00:00-04:20", "2026-04-03 14:20:00"),
+    ("2026-04-03 10:00:00 -05:15", "2026-04-03 15:15:00"),
+    ("2026-04-03T10:30-09:15", "2026-04-03 19:45:00"),
+    ("2026-04-03T10:00:00-00:01", "2026-04-03 10:01:00"),
 ])
 def test_correction_reads_an_explicit_offset_whatever_the_clock_hour(cell, expected):
     converted = _correct(_dates_csv(cell), {"action": "convert_date", "column": "date"})["date"]
@@ -2803,12 +2864,26 @@ def test_correction_checks_an_offset_that_follows_the_date_in_every_cell(cells):
         for cell in (20260304, "20260304", "2026 03 04", "2026 - 03 - 04", "2026. 03. 04")
         for date_format in ("Year-Day-Month", "A\u00f1o-D\u00eda-Mes", "YDM")
     ],
+    ("2026/03/04", "Year-Day-Month"),
     ("20260304 14:30", "YDM"),
     ("20260304T143000", "YDM"),
+    ("20260304143000", "YDM"),
+    *[("2026-03-04", date_format) for date_format in (
+        "YearDayMonth", "AnioDiaMes", "Y D M", "Y - D - M", "Y, D, M", "JJJJTTMM", "AAAA-JJ-MM",
+        "%Y-%e-%m", "yyyy-Do-MMMM", "year then day then month",
+    )],
 ])
 def test_correction_rejects_an_unknown_format_with_the_day_after_the_year(cell, date_format):
     with pytest.raises(ValidationError, match="date format must be"):
         _correct(_dates_csv(cell), {"action": "convert_date", "column": "date", "format": date_format})
+
+
+def test_correction_rejects_a_column_with_a_day_first_format_and_a_compact_datetime():
+    with pytest.raises(ValidationError, match="date format must be"):
+        _correct(
+            _dates_csv("20260304143000", "Apr 5, 2026"),
+            {"action": "convert_date", "column": "date", "format": "Year-Day-Month"},
+        )
 
 
 def test_correction_removes_gmt_before_a_negative_offset_in_a_mixed_column():
@@ -2823,10 +2898,27 @@ def test_correction_ignores_an_unknown_format_when_month_and_day_are_equal(cell)
     assert str(_correct(_dates_csv(cell), action)["date"][0].date()) == "2026-03-03"
 
 
-@pytest.mark.parametrize("cells", [("2026-03-03", "2026-03-04"), ("20260303", "20260304")])
+@pytest.mark.parametrize("cells", [
+    ("2026-03-03", "2026-03-04"),
+    ("20260303", "20260304"),
+    ("2026 - 03 - 04",),
+    ("2026. 03. 04",),
+    ("20260304143000", "2026-Apr-05"),
+])
 def test_correction_rejects_an_unknown_format_if_any_date_could_be_swapped(cells):
     with pytest.raises(ValidationError, match="date format must be"):
         _correct(_dates_csv(*cells), {"action": "convert_date", "column": "date", "format": "fecha de la planilla"})
+
+
+@pytest.mark.parametrize(("cell", "date_format"), [
+    ("2026-03-04", "fecha a la antigua"),
+    ("2026-03-04", "fecha y hora"),
+    ("Wed.2026-03-04", "fecha de la planilla"),
+    ("Thu.2026-03-04", "fecha de la planilla"),
+])
+def test_correction_rejects_prose_as_the_format_of_a_date_that_could_be_swapped(cell, date_format):
+    with pytest.raises(ValidationError, match="date format must be"):
+        _correct(_dates_csv(cell), {"action": "convert_date", "column": "date", "format": date_format})
 
 
 def test_correction_converts_a_column_with_spaced_four_digit_offsets():
@@ -2835,7 +2927,13 @@ def test_correction_converts_a_column_with_spaced_four_digit_offsets():
     assert [str(value) for value in converted] == ["2026-01-15 15:00:00+00:00", "2026-01-16 05:00:00+00:00"]
 
 
-@pytest.mark.parametrize(("value", "date_format"), [("2026-03-03", "fecha de la planilla"), ("2026-04-03", "uuuu-MM-dd")])
+@pytest.mark.parametrize(("value", "date_format"), [
+    ("2026-03-03", "fecha de la planilla"),
+    ("2026-04-03", "uuuu-MM-dd"),
+    ("2026-04-03", "%F"),
+    ("2026-04-03", "date"),
+    ("2026-04-03", "RFC 3339"),
+])
 def test_correction_fills_a_date_whatever_the_unknown_format(value, date_format):
     session_id = load_csv(_dates_csv("2026-01-02", None), "dates.csv")["session_id"]
     with patch("app.llm_provider._llm_instance", _mock_llm('{"action":"convert_date","column":"date"}')):
