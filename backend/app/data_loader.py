@@ -170,10 +170,13 @@ _BOOLEANS = ("True", "TRUE", "true", "False", "FALSE", "false")
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
 # '1,5', '2,5 kg', '1,5 m2', '1,5 m3/s', '1,5 m^3/s' or '1,5 g/100ml'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
-# Before a slash, digits only belong to a unit when they follow its letters, maybe with '^': 'm3/s', 'm^2/s' or 'g /100g', not '12/100' or 'Calle 3/'.
+# Before a slash, digits only belong to a unit when they follow its letters: 'm3/s', not '12/100' or 'Calle 3/'.
+# A '^' or a space before /100 only counts in the unit right after the number: 'm^2/s' or 'm2 /100km', not 'Cartel P^3/' or 'de cada /100'.
 _DECIMAL_COMMA_VALUE = (
-    r"\s*\d+,\d+(?:[eE][+-]?\d+)?[^\d,]*"
-    r"(?:(?:(?<=[^\W\d_])\^?[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23])|(?<=[^\W\d_]\^[23]))\s?/100(?=\s?[^\W\d_]))[^\d,]*)*"
+    r"\s*\d+,\d+(?:[eE][+-]?\d+)?"
+    r"(?:\s*[^\d\s,]*[^\W\d_](?:\^[23](?=/)|(?:\^?[23])?\s/100(?=\s?[^\W\d_])))?"
+    r"[^\d,]*"
+    r"(?:(?:(?<=[^\W\d_])[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23])|(?<=[^\W\d_]\^[23]))/100(?=\s?[^\W\d_]))[^\d,]*)*"
     r"(?:[23]\s*)?"
 )
 

@@ -359,6 +359,11 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"gasto,m^3/100km; nivel,m; nota\n1,5 m^3/100km; 2,0\n2,5 m^3/100km; 3,0\n",
         b"gasto,m^2/100km; nivel,m; nota\n1,5 m^2/100km; 2,0\n2,5 m^2/100km; 3,0\n",
         b"dosis,g/100g; nivel,m; nota\n1,5 g /100g; 2,0\n2,5 g /100g; 3,0\n",
+        # Both at once: a power and a space before /100.
+        b"gasto,m2 /100km; nivel,m; nota\n1,5 m2 /100km; 2,0\n2,5 m2 /100km; 3,0\n",
+        b"gasto,m3 /100km; nivel,m; nota\n1,5 m3 /100km; 2,0\n2,5 m3 /100km; 3,0\n",
+        b"gasto,unidad; nivel,m; nota\n1,5 m^2 /100km; 2,0\n2,5 m^2 /100km; 3,0\n",
+        b"gasto,m^3 /100km; nivel,m; nota\n1,5 m^3 /100km; 2,0\n2,5 m^3 /100km; 3,0\n",
         # Each form of exponent counts on its own: only the first row can be a decimal comma.
         b"masa,g; alto,cm; precio\n1,25E+08; 2,0\n2,5,x\n",
         b"masa,g; alto,cm; precio\n1,25e-10; 2,0\n2,5,x\n",
@@ -2334,6 +2339,9 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         ("id,proporcion; notas; ref,total\n1,12/100 aprox; ok,5\n2,14/100 aprox; no,6\n", None, ["id", "proporcion; notas; ref", "total"], 2),
         ("id,nota; ref; x,precio\n1,12 Calle 3/ Norte; a,5\n2,14 Calle 3/ Sur; b,6\n", None, ["id", "nota; ref; x", "precio"], 2),
         ("id,nota; ref; x,precio\n1,12 ref/100; a,5\n2,14 ref/100; b,6\n", None, ["id", "nota; ref; x", "precio"], 2),
+        # A power with a caret or a space before /100 only count in the unit right after the number.
+        ("id,detalle; nota; ref,total\n1,12 de la tirada /100 ejemplares; ok,5\n2,14 de la tirada /100 ejemplares; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 Cartel P^3/Norte; ok,5\n2,14 Cartel P^3/Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         ("id,age,name; surname; alias\n1,30,Ana\n2,41,Perez; Juan\n", None, ["id", "age", "name; surname; alias"], 2),
         (
             "id,date,name; surname; alias\n1,2024-01-05,Ana\n2,2024-02-07,Perez; Juan\n",
