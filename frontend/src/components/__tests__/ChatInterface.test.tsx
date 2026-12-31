@@ -750,10 +750,10 @@ it('pages through all the rows of an open raw data panel and shows exact values'
   expect(html).not.toContain('2.0K')
 })
 
-it('keeps the abbreviated format in a table used as a chart', () => {
+it('shows the exact number in a table used as a chart', () => {
   const html = renderToStaticMarkup(<TableComponent columns={['id', 'note']} rows={[[12345, null]]} />)
 
-  expect(html).toContain('>12.3K</td>')
+  expect(html).toContain(`>${(12345).toLocaleString()}</td>`)
   expect(html).toContain('>—</td>')
 })
 

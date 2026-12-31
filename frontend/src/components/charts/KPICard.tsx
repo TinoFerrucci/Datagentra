@@ -7,8 +7,8 @@ interface KPICardProps {
 }
 
 export function KPICard({ label, value }: KPICardProps) {
-  const formatted = value !== null && value !== undefined ? formatNumber(String(value)) : '—'
-  const isLarge = formatted.length > 8
+  const formatted = value !== null && value !== undefined ? formatNumber(value) : '—'
+  const size = formatted.length > 14 ? 'text-2xl' : formatted.length > 8 ? 'text-4xl' : 'text-5xl'
 
   return (
     <div className="relative flex flex-col items-center justify-center rounded-2xl overflow-hidden min-h-[160px] p-8 gap-3">
@@ -22,7 +22,7 @@ export function KPICard({ label, value }: KPICardProps) {
       </div>
 
       {/* Value */}
-      <div className={`relative font-bold tracking-tight text-foreground ${isLarge ? 'text-4xl' : 'text-5xl'}`}>
+      <div className={`relative w-full text-center [overflow-wrap:anywhere] font-bold tracking-tight text-foreground ${size}`}>
         {formatted}
       </div>
 
