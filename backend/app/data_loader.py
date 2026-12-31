@@ -20,7 +20,10 @@ from typing import Any, Literal, NamedTuple
 from unicodedata import decimal
 
 import pandas as pd
+import xlrd
 from dateutil import parser as date_parser
+from openpyxl.styles.numbers import is_timedelta_format
+from openpyxl.utils.datetime import from_excel
 from pandas.tseries.api import guess_datetime_format
 from sqlalchemy import create_engine
 from sqlalchemy import inspect as sa_inspect
@@ -652,6 +655,29 @@ def _build_response(session_data: dict) -> dict:
 # Excel loader
 # ---------------------------------------------------------------------------
 
+def _open_xls(content: bytes) -> xlrd.Book:
+    """Open an .xls so that durations and impossible dates read as they do from an .xlsx."""
+    book = xlrd.open_workbook(file_contents=content)
+    # Only this reading knows each cell's format. pandas gets the other one: here, formatted empty cells count as data.
+    styles = xlrd.open_workbook(file_contents=content, formatting_info=True)
+    sheet, style_sheet = book.sheet_by_index(0), styles.sheet_by_index(0)
+    for row in range(sheet.nrows):
+        for column in range(sheet.ncols):
+            kind = sheet.cell_type(row, column)
+            if kind not in (xlrd.XL_CELL_NUMBER, xlrd.XL_CELL_DATE):
+                continue
+            style = styles.xf_list[style_sheet.cell_xf_index(row, column)]
+            value = sheet.cell_value(row, column)
+            try:
+                if is_timedelta_format(styles.format_map[style.format_key].format_str):
+                    sheet.put_cell(row, column, xlrd.XL_CELL_TEXT, from_excel(value, timedelta=True), 0)
+                elif kind == xlrd.XL_CELL_DATE:
+                    xlrd.xldate_as_datetime(value, book.datemode)  # pandas keeps the number if this overflows
+            except OverflowError:
+                sheet.put_cell(row, column, xlrd.XL_CELL_ERROR, None, 0)
+    return book
+
+
 def load_excel(content: bytes, filename: str) -> dict:
     size_mb = len(content) / (1024 * 1024)
     logger.info("Excel upload | filename=%s | size=%.2fMB", filename, size_mb)
@@ -659,7 +685,12 @@ def load_excel(content: bytes, filename: str) -> dict:
         raise ValidationError(f"File exceeds maximum size of {MAX_FILE_SIZE_MB}MB (got {size_mb:.1f}MB).")
 
     try:
-        df = pd.read_excel(io.BytesIO(content), engine="openpyxl")
+        # By content, not by name: an .xlsx renamed to .xls still goes to openpyxl.
+        if content.startswith(xlrd.XLS_SIGNATURE):
+            df = pd.read_excel(_open_xls(content), engine="xlrd")
+        else:
+            # A ZIP goes straight to openpyxl: pandas only recognizes the usual names inside an .xlsx.
+            df = pd.read_excel(io.BytesIO(content), engine="openpyxl" if content.startswith(b"PK") else None)
     except Exception as exc:
         logger.error("Excel parse error | filename=%s | error=%s", filename, exc)
         raise ValidationError(f"Could not parse Excel file: {exc}") from exc
@@ -670,6 +701,10 @@ def load_excel(content: bytes, filename: str) -> dict:
         )
 
     _normalize_column_names(df)
+    if infinite := _infinite_columns(df):
+        # JSON cannot carry an infinity, so the response would fail.
+        raise ValidationError(f"Excel column '{infinite[0]}' has an infinite number, which cannot be loaded.")
+
     session_id = str(uuid.uuid4())
     columns_info = _analyze_dataframe(df)
     preview = _preview_frame(df, 10).to_dict(orient="records")
