@@ -5,7 +5,9 @@ import logging
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.dialects.mysql import pymysql
+from sqlalchemy.dialects.postgresql import psycopg2
 
 from app.database import (
     _make_readonly_engine,
@@ -105,6 +107,65 @@ def test_get_schema_info_returns_row_count(mem_engine):
     assert "users" in info
     assert info["users"]["row_count"] == 2
     assert len(info["users"]["columns"]) == 3
+
+
+def _add_table_with_two_rows(engine, name: str) -> None:
+    quoted = '"' + name.replace('"', '""') + '"'
+    with engine.connect() as conn:
+        conn.exec_driver_sql(f"CREATE TABLE {quoted} (id INTEGER)")
+        conn.exec_driver_sql(f"INSERT INTO {quoted} VALUES (1), (2)")
+        conn.commit()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ['say "hi"', 'x"; COMMIT; DROP TABLE users; --', "Orders", "order items", "100% done", "%s", "a:b", "select", "returning"],
+)
+def test_get_schema_info_counts_rows_whatever_the_table_name(mem_engine, name):
+    _add_table_with_two_rows(mem_engine, name)
+
+    info = get_schema_info(mem_engine)
+
+    assert info[name]["row_count"] == 2
+    assert info["users"]["row_count"] == 2
+
+
+def test_get_schema_info_escapes_table_name_as_one_identifier(mem_engine):
+    _add_table_with_two_rows(mem_engine, 'x"; COMMIT; DROP TABLE users; --')
+    statements = []
+
+    @event.listens_for(mem_engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    get_schema_info(mem_engine)
+
+    counts = [s for s in statements if s.lower().startswith("select count(*)")]
+    assert len(counts) == 2
+    assert any(s.endswith('FROM "x""; COMMIT; DROP TABLE users; --"') for s in counts)
+
+
+@pytest.mark.parametrize(
+    ("dialect", "name", "identifier"),
+    [
+        (psycopg2.dialect(), 'x"; COMMIT; --', '"x""; COMMIT; --"'),
+        (psycopg2.dialect(), "lateral", '"lateral"'),
+        (pymysql.dialect(), "x`; COMMIT; --", "`x``; COMMIT; --`"),
+        (pymysql.dialect(), 'say "hi"', '`say "hi"`'),
+    ],
+)
+def test_get_schema_info_quotes_table_name_for_each_dialect(mem_engine, dialect, name, identifier):
+    _add_table_with_two_rows(mem_engine, name)
+    compiled = []
+
+    @event.listens_for(mem_engine, "before_execute")
+    def _capture(conn, clauseelement, multiparams, params, execution_options):
+        if not isinstance(clauseelement, str):
+            compiled.append(str(clauseelement.compile(dialect=dialect)))
+
+    get_schema_info(mem_engine)
+
+    assert any(s.endswith(f"FROM {identifier}") for s in compiled)
 
 
 @pytest.mark.parametrize(

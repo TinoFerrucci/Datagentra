@@ -9,9 +9,11 @@ from __future__ import annotations
 import os
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, func, select
+from sqlalchemy import table as sql_table
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql import quoted_name
 
 from app.logger import get_logger
 
@@ -142,9 +144,11 @@ def get_schema_info(engine: Engine | None = None) -> dict:
                 }
                 columns.append(col_info)
 
-            # Row count
+            # Row count. Table names come from the database and are untrusted: let the dialect escape them,
+            # and force the quotes because SQLAlchemy does not know every reserved word (e.g. "lateral").
             try:
-                count_result = conn.execute(text(f'SELECT COUNT(*) FROM "{table}"'))
+                source = sql_table(quoted_name(table, quote=True))
+                count_result = conn.execute(select(func.count()).select_from(source))
                 row_count = count_result.scalar() or 0
             except Exception:
                 row_count = 0
