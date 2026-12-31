@@ -255,6 +255,80 @@ async def test_stream_emits_chart_when_ready(ask_model, slow):
         assert chart[key] == done[key] == stored[key]
 
 
+@pytest.mark.parametrize("failure", ["chart", "summary_before", "summary_after"])
+async def test_stream_failure_stops_other_call_and_leaves_no_tasks(ask_model, failure):
+    from app import conversations, main
+
+    blocked = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    chart_started = threading.Event()
+    chart_finished = threading.Event()
+    consumed: list[str] = []
+
+    def stream(prompt):
+        try:
+            if failure == "chart":
+                consumed.append("first")
+                yield "first"
+                blocked.set()
+                assert release.wait(timeout=5)
+                consumed.append("second")
+                yield "second"
+                consumed.append("third")
+                yield "third"
+                consumed.append("fourth")
+                yield "fourth"
+            elif failure == "summary_before":
+                raise RuntimeError("summary failed")
+            else:
+                consumed.append("first")
+                yield "first"
+                assert chart_started.wait(timeout=2)
+                raise RuntimeError("summary failed")
+        finally:
+            closed.set()
+
+    def respond(prompt):
+        if "visualization engineer" in prompt:
+            if failure == "chart":
+                assert blocked.wait(timeout=2)
+                chart_started.set()
+                raise RuntimeError("chart failed")
+            chart_started.set()
+            assert release.wait(timeout=5)
+            result = _single_query_answer(prompt)
+            chart_finished.set()
+            return result
+        return _single_query_answer(prompt)
+
+    ask_model.stream.side_effect = stream
+    ask_model.invoke.side_effect = respond
+    baseline_tasks = asyncio.all_tasks()
+    try:
+        response = await main.ask_stream(
+            request=Request({"type": "http"}), req=main.AskRequest(question="Show prices")
+        )
+        async with asyncio.timeout(3):
+            events = [json.loads(line) async for line in response.body_iterator]
+        assert [event["event"] for event in events[:3]] == ["plan", "sql", "data"]
+        assert [event["event"] for event in events].count("error") == 1
+        detail = "chart failed" if failure == "chart" else "summary failed"
+        assert events[-1] == {"event": "error", "detail": detail}
+        assert asyncio.all_tasks() == baseline_tasks
+        assert conversations.list_conversations() == []
+        if failure == "chart":
+            assert consumed == ["first"]
+    finally:
+        release.set()
+        if failure == "chart":
+            assert closed.wait(timeout=2)
+        elif failure == "summary_after":
+            assert chart_finished.wait(timeout=2)
+    if failure == "chart":
+        assert consumed == ["first", "second"]
+
+
 @pytest.mark.parametrize("path, use_stream", [
     ("/api/ask", False), ("/api/ask/stream", True), ("/api/ask/stream", False),
 ])

@@ -49,9 +49,7 @@ class OpenAIProvider:
     def stream(self, prompt: str):
         """Yield text chunks as they are generated."""
         for chunk in self._llm.stream(prompt):
-            content = chunk.content if hasattr(chunk, "content") else str(chunk)
-            if content:
-                yield content
+            yield chunk.content if hasattr(chunk, "content") else str(chunk)
 
 
 def get_llm_provider() -> OllamaProvider | OpenAIProvider:
