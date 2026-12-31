@@ -102,6 +102,25 @@ it('shows only the titles that contain the text, ignoring case and accents, in t
   expect(titles(search('REGIÓN'))).toEqual(['Ventas por región'])
 })
 
+it('matches Greek words whatever the sigma form and ignores Arabic diacritics', () => {
+  hook.conversations = [
+    { id: 'g', title: 'ΕΣΟΔΑ' },
+    { id: 'a', title: 'مَبِيعَات' },
+  ]
+  expect(titles(search('ΕΣ'))).toEqual(['ΕΣΟΔΑ'])
+  expect(titles(search('مبيعات'))).toEqual(['مَبِيعَات'])
+})
+
+it('keeps the rest of the sidebar when a conversation arrived without a title', () => {
+  hook.conversations = [
+    { id: 'broken', detail: 'Service unavailable' } as never,
+    ...hook.conversations,
+  ]
+  const html = render()
+  expect(titles(html)).toEqual(['', ...ALL])
+  expect(html).not.toContain('No matching conversations')
+})
+
 it('tells apart no match from no conversations', () => {
   const html = search('clientes')
   expect(titles(html)).toEqual([])
@@ -146,6 +165,28 @@ it.each([
   await Promise.resolve()
   expect(hook.createConversation).toHaveBeenCalledOnce()
   expect(titles(render())).toEqual(['New conversation', ...ALL])
+})
+
+it('keeps the rename editor visible until cancelled when the title stops matching the search', () => {
+  vi.stubGlobal('setTimeout', () => 0)
+  hook.conversations = [
+    { id: 'c0', title: 'New conversation' },
+    ...ALL.map((title, i) => ({ id: `c${i + 1}`, title })),
+  ]
+  search('new')
+  labelled('Rename conversation').onClick!({ stopPropagation: () => {} })
+  expect(render()).toContain('value="New conversation"')
+
+  find((type, props) => type === 'input' && props.value === 'New conversation')
+    .onChange!({ target: { value: 'Ventas por región' } })
+  hook.conversations = hook.conversations.map((c) =>
+    c.id === 'c0' ? { ...c, title: 'Ventas por región' } : c)
+  render()
+  expect(find((type, props) => type === 'input' && props.value === 'Ventas por región'))
+    .toBeTruthy()
+
+  labelled('Cancel').onClick!({ stopPropagation: () => {} })
+  expect(titles(render())).not.toContain('Ventas por región')
 })
 
 it('opens, renames and deletes the conversation shown in the filtered list', () => {
