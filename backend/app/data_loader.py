@@ -159,11 +159,11 @@ _BOOLEANS = ("True", "TRUE", "true", "False", "FALSE", "false")
 # '7', '7,5', '1.234,56' or '1,25E+08'; '1.5' is not one of them.
 _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[eE][+-]?\d+)"
 
-# '1,5', '2,5 kg', '1,5 m2', '1,5 m3/s' or '1,5 g/100ml'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
-# Before a slash, digits only belong to a unit when they follow its letters: 'm3/s' or 'g/100ml', not '12/100' or 'Calle 3/'.
+# '1,5', '2,5 kg', '1,5 m2', '1,5 m3/s', '1,5 m^3/s' or '1,5 g/100ml'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
+# Before a slash, digits only belong to a unit when they follow its letters, maybe with '^': 'm3/s', 'm^2/s' or 'g /100g', not '12/100' or 'Calle 3/'.
 _DECIMAL_COMMA_VALUE = (
     r"\s*\d+,\d+(?:[eE][+-]?\d+)?[^\d,]*"
-    r"(?:(?:(?<=[^\W\d_])[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23]))/100(?=\s?[^\W\d_]))[^\d,]*)*"
+    r"(?:(?:(?<=[^\W\d_])\^?[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23])|(?<=[^\W\d_]\^[23]))\s?/100(?=\s?[^\W\d_]))[^\d,]*)*"
     r"(?:[23]\s*)?"
 )
 

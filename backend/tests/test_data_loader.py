@@ -352,6 +352,13 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"dosis,g/100ml; nivel,m; nota\n1,5 g/100ml; 2,0\n2,5 g/100ml; 3,0\n",
         b"consumo,l/100km; nivel,m; nota\n1,5 l/100 km; 2,0\n2,5 l/100 km; 3,0\n",
         b"gasto,m3/100km; nivel,m; nota\n1,5 m3/100km; 2,0\n2,5 m3/100km; 3,0\n",
+        b"gasto,m2/100km; nivel,m; nota\n1,5 m2/100km; 2,0\n2,5 m2/100km; 3,0\n",
+        # Also with a caret before the power, or a space before /100.
+        b"dato,m^3/s; nivel,m; nota\n1,5 m^3/s; 2,0\n2,5 m^3/s; 3,0\n",
+        b"difusion,m^2/s; nivel,m; nota\n1,5 m^2/s; 2,0\n2,5 m^2/s; 3,0\n",
+        b"gasto,m^3/100km; nivel,m; nota\n1,5 m^3/100km; 2,0\n2,5 m^3/100km; 3,0\n",
+        b"gasto,m^2/100km; nivel,m; nota\n1,5 m^2/100km; 2,0\n2,5 m^2/100km; 3,0\n",
+        b"dosis,g/100g; nivel,m; nota\n1,5 g /100g; 2,0\n2,5 g /100g; 3,0\n",
         # Each form of exponent counts on its own: only the first row can be a decimal comma.
         b"masa,g; alto,cm; precio\n1,25E+08; 2,0\n2,5,x\n",
         b"masa,g; alto,cm; precio\n1,25e-10; 2,0\n2,5,x\n",
