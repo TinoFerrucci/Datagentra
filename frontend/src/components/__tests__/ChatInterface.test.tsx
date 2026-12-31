@@ -1,5 +1,6 @@
+import type { ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { ChatInterface } from '@/components/ChatInterface'
 import { TableComponent } from '@/components/charts/TableComponent'
 import {
@@ -14,6 +15,39 @@ const { queryKeys, clicks } = vi.hoisted(() => ({
   queryKeys: [] as (string | null)[],
   clicks: new Map<string, () => void>(),
 }))
+
+// While active, the hooks keep their values here, so the component can be called without a DOM.
+const { hooks } = vi.hoisted(() => ({
+  hooks: { active: false, cursor: 0, slots: [] as unknown[], effects: [] as (() => void)[] },
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const react = await importOriginal<typeof import('react')>()
+  const slot = <T,>(initial: () => T) => {
+    const index = hooks.cursor++
+    if (index === hooks.slots.length) hooks.slots.push(initial())
+    return index
+  }
+  return {
+    ...react,
+    useState: (initial: unknown) => {
+      if (!hooks.active) return react.useState(initial)
+      const index = slot(() => (typeof initial === 'function' ? initial() : initial))
+      return [hooks.slots[index], (next: unknown) => {
+        hooks.slots[index] = typeof next === 'function' ? next(hooks.slots[index]) : next
+      }]
+    },
+    useRef: (initial: unknown) =>
+      hooks.active ? hooks.slots[slot(() => ({ current: initial }))] : react.useRef(initial),
+    useEffect: (effect: () => void, deps?: unknown[]) => {
+      if (!hooks.active) return react.useEffect(effect, deps)
+      const index = slot<{ deps?: unknown[] }>(() => ({}))
+      const last = hooks.slots[index] as { deps?: unknown[] }
+      if (!deps || !last.deps || deps.some((dep, i) => !Object.is(dep, last.deps![i]))) hooks.effects.push(effect)
+      last.deps = deps
+    },
+  }
+})
 
 vi.mock('react/jsx-dev-runtime', async () => {
   const runtime = await vi.importActual<{
@@ -844,4 +878,283 @@ it.each<[QueryPlan['intent'], boolean]>([
   )
 
   expect(renderChat([message]).includes(TRUNCATION_NOTICE)).toBe(warns)
+})
+
+type Element = ReactElement<Record<string, any>> & { ref?: { current: unknown } | null } // eslint-disable-line @typescript-eslint/no-explicit-any
+
+function findElement(node: unknown, matches: (element: Element) => boolean): Element | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElement(child, matches)
+      if (found) return found
+    }
+    return undefined
+  }
+  if (!node || typeof node !== 'object' || !('props' in node)) return undefined
+  const element = node as Element
+  return matches(element) ? element : findElement(element.props.children, matches)
+}
+
+function mountChat(initial: ChatMessage[]) {
+  hooks.slots = []
+  const scrollIntoView = vi.fn()
+  const focus = vi.fn()
+  // The view is 500px tall over 2000px of messages, so its end is at scrollTop 1500.
+  const view = { scrollTop: 1500, scrollHeight: 2000, clientHeight: 500 }
+  const content = {}
+  const observed = new Set<unknown>()
+  let resized = () => {}
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { resized = callback }
+    observe(target: unknown) { observed.add(target) }
+    disconnect() {}
+  })
+  let messages = initial
+  let tree: unknown
+
+  const paint = () => {
+    Object.assign(hooks, { active: true, cursor: 0, effects: [] })
+    try {
+      tree = ChatInterface({
+        messages,
+        isLoading: false,
+        onAsk: () => {},
+        onNew: () => {},
+        llmInfo: null,
+        activeSourceName: 'Test',
+        suggestions: [],
+        onFetchSuggestions: async () => {},
+      })
+      const attach = (current: unknown, matches: (element: Element) => boolean) => {
+        const element = findElement(tree, (element) => element.type === 'div' && Boolean(element.ref) && matches(element))
+        if (element) element.ref!.current = current
+      }
+      attach(view, (element) => Boolean(element.props.onScroll))
+      attach(content, (element) => !element.props.onScroll && Boolean(element.props.children))
+      attach({ scrollIntoView, focus }, (element) => !element.props.children)
+      hooks.effects.forEach((effect) => effect())
+    } finally {
+      hooks.active = false
+    }
+  }
+
+  // The second pass shows the state that the effects set, without running them again.
+  const render = (next = messages) => {
+    messages = next
+    paint()
+    paint()
+  }
+
+  const jumpButton = () => findElement(tree, (element) => element.props['aria-label'] === 'Jump to latest')
+
+  // Runs a handler and renders again, as React does after an event that sets state.
+  const fire = (handler: () => void) => {
+    hooks.active = true
+    handler()
+    render()
+  }
+
+  const container = () => findElement(tree, (element) => Boolean(element.props.onScroll))!
+
+  const scrollTo = (scrollTop: number) => {
+    view.scrollTop = scrollTop
+    fire(() => container().props.onScroll({ currentTarget: view }))
+  }
+
+  const resize = (size: Partial<typeof view>) => {
+    Object.assign(view, size)
+    fire(resized)
+  }
+
+  // A click on something inside the messages that matches only the given selector.
+  const click = (selector: string) =>
+    fire(() => container().props.onClickCapture({
+      target: { closest: (asked: string) => (asked === selector ? {} : null) },
+    }))
+
+  render()
+  scrollTo(1500)
+  scrollIntoView.mockClear()
+  const jump = () => fire(jumpButton()!.props.onClick)
+  return { render, scrollTo, resize, click, scrollIntoView, focus, jumpButton, jump, view, content, observed }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+const chatMessage = (id: string, type: ChatMessage['type'], content = id): ChatMessage =>
+  ({ id, type, content, timestamp: new Date(0) })
+const question = chatMessage('q1', 'user')
+const answer = (content: string) => [question, chatMessage('a1', 'agent', content)]
+
+it('goes to the end when it opens with a conversation', () => {
+  const { render, scrollIntoView } = mountChat([])
+
+  render(answer('Saved'))
+
+  expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth' })
+})
+
+it.each([1500, 1490])('follows the answer while the view is at scrollTop %i', (scrollTop) => {
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(scrollTop)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth' })
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
+it('keeps the position of a person who went up, and offers a button to come back', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(600)
+  chat.render(answer('One two'))
+  chat.render(answer('One two three'))
+
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeDefined()
+
+  chat.jump()
+  expect(chat.scrollIntoView).toHaveBeenCalledTimes(1)
+  expect(chat.jumpButton()).toBeUndefined()
+
+  chat.scrollTo(900) // halfway through the smooth scroll of the button
+  chat.render(answer('One two three four'))
+  expect(chat.scrollIntoView).toHaveBeenCalledTimes(2)
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
+it('follows again once the person scrolls back to the end', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(600)
+  chat.scrollTo(1500)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
+it.each([
+  ['a new question is sent', [...answer('One'), chatMessage('q2', 'user')]],
+  ['another conversation is opened', [chatMessage('q9', 'user'), chatMessage('a9', 'agent')]],
+])('goes to the end when %s, even from further up', (_case, next) => {
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(600)
+  chat.render(next)
+
+  expect(chat.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth' })
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
+it('watches the size of the messages and of the room they have', () => {
+  const chat = mountChat(answer('One'))
+
+  expect(chat.observed).toEqual(new Set([chat.view, chat.content]))
+})
+
+it('marks the SQL and the raw data toggles as panels that open', () => {
+  const html = renderChat([{ ...chatMessage('a1', 'agent'), response: baseSingleResponse }])
+
+  expect(html.match(/<button[^>]*aria-expanded="false"[^>]*><span[^>]*>(SQL used|Raw data)/g)).toHaveLength(2)
+})
+
+it('offers the button when a panel opens below the end, and does not drag the person past it', () => {
+  const chat = mountChat(answer('Done'))
+
+  chat.click('[aria-expanded]')
+  chat.resize({ scrollHeight: 2400 })
+  expect(chat.jumpButton()).toBeDefined()
+
+  chat.scrollTo(1700) // further down, but the end is now at 1900
+  expect(chat.jumpButton()).toBeDefined()
+
+  chat.render(answer('Done and more'))
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+})
+
+it('follows again when the panel is closed', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.click('[aria-expanded]')
+  chat.resize({ scrollHeight: 2400 })
+  chat.click('[aria-expanded]')
+  chat.resize({ scrollHeight: 2000 })
+  expect(chat.jumpButton()).toBeUndefined()
+
+  chat.render(answer('One two'))
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it('keeps following when the open panel leaves the end in view', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.click('[aria-expanded]')
+  chat.resize({ scrollTop: 0, scrollHeight: 450 })
+  expect(chat.jumpButton()).toBeUndefined()
+
+  chat.render(answer('One two'))
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it('keeps following after a click that opens nothing', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.click('button')
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it('stays at the end when the composer grows or the window shrinks', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.resize({ clientHeight: 400 })
+
+  expect(chat.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth' })
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
+it('does not move a person who went up when sizes change, until the end comes into view', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(600)
+  chat.resize({ clientHeight: 400 })
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeDefined()
+
+  chat.resize({ clientHeight: 1400 })
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
+it('watches the messages that the first question brings to an empty conversation', () => {
+  const chat = mountChat([])
+  expect(chat.observed).not.toContain(chat.content)
+
+  chat.render([question])
+
+  expect(chat.observed).toContain(chat.content)
+})
+
+it('draws the button above the sticky header of a result table', () => {
+  const level = (markup: string) => Number(/\bz-(\d+)\b/.exec(markup)?.[1] ?? 0)
+  const table = renderToStaticMarkup(<TableComponent columns={['id']} rows={[[1]]} raw />)
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(600)
+
+  expect(level(chat.jumpButton()!.props.className)).toBeGreaterThan(level(table.match(/<thead[^>]*>/)![0]))
+})
+
+it('moves the focus to the latest messages, as the button that had it goes away', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(600)
+  chat.jump()
+
+  expect(chat.focus).toHaveBeenCalledWith({ preventScroll: true })
+  expect(renderChat(answer('One'))).toContain('<div tabindex="-1" role="group" aria-label="Latest messages"></div>')
 })

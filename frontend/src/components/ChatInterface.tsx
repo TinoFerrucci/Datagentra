@@ -2,13 +2,14 @@ import { useRef, useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import {
   Send, Loader2, ChevronDown, ChevronUp, AlertTriangle,
-  Database, Cpu, Plus, Copy, Check, Download, Sparkles, ImageDown, FileText,
+  Database, Cpu, Plus, Copy, Check, Download, Sparkles, ImageDown, FileText, ArrowDown,
 } from 'lucide-react'
 import logoUrl from '../../statics/logo.png'
 import { SyntaxHighlighter } from './SyntaxHighlighter'
 import { DynamicChart } from './charts/DynamicChart'
 import { TableComponent } from './charts/TableComponent'
 import type { AgentResponse, ChatMessage, LLMInfo, QueryPlan, QueryResult } from '@/hooks/useDatagentra'
+import { shouldFollow, startsOver } from '@/lib/autoScroll'
 import { buildConversationMarkdown } from '@/lib/conversationExport'
 import { cn } from '@/lib/utils'
 
@@ -184,6 +185,7 @@ function QueryResultBlock({
           <div className="flex items-center bg-muted/60">
             <button
               onClick={() => setShowSql(!showSql)}
+              aria-expanded={showSql}
               className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
             >
               <span className="font-mono text-[11px] text-muted-foreground">SQL used</span>
@@ -207,6 +209,7 @@ function QueryResultBlock({
           <div className="flex items-center bg-muted/60">
             <button
               onClick={() => setUserShowTable(!showTable)}
+              aria-expanded={showTable}
               className="flex-1 flex items-center justify-between px-3 py-2 text-sm font-medium hover:bg-muted/80 transition-colors"
             >
               <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -442,11 +445,58 @@ export function ChatInterface({
   const [fetchingSuggestions, setFetchingSuggestions] = useState(false)
   const [suggestionsError, setSuggestionsError] = useState<string | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const followingRef = useRef(true)
+  const lastTopRef = useRef(0)
+  const seenMessagesRef = useRef<ChatMessage[]>([])
+  const [showJump, setShowJump] = useState(false)
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    if (startsOver(seenMessagesRef.current, messages)) {
+      followingRef.current = true
+      setShowJump(false)
+    }
+    seenMessagesRef.current = messages
+    if (followingRef.current) bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, isLoading])
+
+  // Panels, the composer and the window change sizes without any scroll.
+  const isEmpty = messages.length === 0
+  useEffect(() => {
+    const observer = new ResizeObserver(() => {
+      if (followingRef.current) {
+        bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+      } else {
+        // Not following: it starts again only if the end came into view.
+        followingRef.current = shouldFollow(false, 0, scrollRef.current!)
+        setShowJump(!followingRef.current)
+      }
+    })
+    observer.observe(scrollRef.current!)
+    if (contentRef.current) observer.observe(contentRef.current)
+    return () => observer.disconnect()
+  }, [isEmpty])
+
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    followingRef.current = shouldFollow(followingRef.current, lastTopRef.current, e.currentTarget)
+    lastTopRef.current = e.currentTarget.scrollTop
+    setShowJump(!followingRef.current)
+  }
+
+  // Whoever opens a panel wants to read it, so the new size must not carry them past it.
+  const handleMessagesClick = (e: React.MouseEvent) => {
+    if ((e.target as Element).closest('[aria-expanded]')) followingRef.current = false
+  }
+
+  const jumpToLatest = () => {
+    followingRef.current = true
+    setShowJump(false)
+    // The button goes away, so the focus moves to the end instead of back to the document.
+    bottomRef.current?.focus({ preventScroll: true })
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }
 
   const handleSubmit = () => {
     const q = input.trim()
@@ -523,7 +573,12 @@ export function ChatInterface({
       </div>
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto">
+      <div
+        ref={scrollRef}
+        className="flex-1 overflow-y-auto"
+        onScroll={handleScroll}
+        onClickCapture={handleMessagesClick}
+      >
         {messages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full px-6">
             <div className="max-w-xl mx-auto w-full text-center space-y-6">
@@ -573,7 +628,7 @@ export function ChatInterface({
             </div>
           </div>
         ) : (
-          <div className="max-w-3xl mx-auto w-full px-6 py-6 space-y-6">
+          <div ref={contentRef} className="max-w-3xl mx-auto w-full px-6 py-6 space-y-6">
             {messages.map((msg) =>
               msg.type === 'user' ? (
                 <div key={msg.id} className="flex justify-end">
@@ -598,8 +653,22 @@ export function ChatInterface({
                 </div>
               </div>
             )}
-            <div ref={bottomRef} />
+            <div ref={bottomRef} tabIndex={-1} role="group" aria-label="Latest messages" />
           </div>
+        )}
+      </div>
+
+      <div className="relative">
+        {showJump && messages.length > 0 && (
+          <button
+            onClick={jumpToLatest}
+            title="Jump to latest"
+            aria-label="Jump to latest"
+            className="absolute z-20 bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 rounded-lg border border-accent/50 bg-card hover:bg-muted text-xs font-medium shadow-md transition-colors"
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+            Jump to latest
+          </button>
         )}
       </div>
 
