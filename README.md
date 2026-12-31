@@ -113,6 +113,25 @@ Docker Compose runs `db-init` (seeds `db/datagentra.db` if missing), `backend` o
 
 **Using host Ollama with Docker:** set `OLLAMA_BASE_URL=http://host.docker.internal:11434` in `backend/.env` and ensure Ollama listens on all interfaces on the host (e.g. `OLLAMA_HOST=0.0.0.0`).
 
+### Access from another machine
+
+By default only this machine can use Datagentra: Docker publishes both ports on `127.0.0.1`, and the backend rejects any request whose `Origin` or `Host` is not local.
+
+> **Warning:** there is no authentication. Once opened, anyone who can reach port `8000` can query your data, read and delete conversations, and change the model settings. Do it only on a network you trust.
+
+To open it on purpose with Docker, for a machine whose address is `192.168.1.20`:
+
+1. In `docker-compose.yml`, change the ports to `"8000:8000"` and `"5173:5173"`.
+2. In `backend/.env`, add the address of the page and the name of the server:
+   ```bash
+   ALLOWED_ORIGINS=http://192.168.1.20:5173
+   ALLOWED_HOSTS=192.168.1.20
+   ```
+3. In `frontend/.env`, set `VITE_API_URL=http://192.168.1.20:8000`.
+4. Run `docker compose up --build` and open `http://192.168.1.20:5173`.
+
+Without Docker, set the same two variables in `backend/.env`, add `--host 0.0.0.0` to the `uvicorn` command in `setup.sh`, and answer `http://192.168.1.20:8000` when it asks for the backend URL.
+
 ## Configuration
 
 | Variable | File | Default | Description |
@@ -128,6 +147,8 @@ Docker Compose runs `db-init` (seeds `db/datagentra.db` if missing), `backend` o
 | `MAX_ROWS` | `backend/.env` | `500` | Maximum rows returned by a query for non-extensive plans. |
 | `MAX_QUERIES` | `backend/.env` | `5` | Maximum queries per question, excluding SQL corrections. Invalid values or values below 1 default to 5. |
 | `SUGGEST_CACHE_TTL_SECONDS` | `backend/.env` | `600` | Cache lifetime in seconds for suggested questions (`0` disables caching). |
+| `ALLOWED_ORIGINS` | `backend/.env` | — | Comma-separated page addresses that can call the API, besides `http://localhost:5173` and `http://127.0.0.1:5173`. Write them as the browser sends them: scheme, host and port, without a final slash. |
+| `ALLOWED_HOSTS` | `backend/.env` | — | Comma-separated host names or IPs, without port, that the backend answers to, besides `localhost` and `127.0.0.1`. |
 | `VITE_API_URL` | `frontend/.env` | `http://localhost:8000` | Backend API base URL accessed from the browser. |
 
 ### LLM choice
@@ -236,6 +257,7 @@ npm run build
 | `Connection refused` to Ollama from Docker | Set `OLLAMA_BASE_URL=http://host.docker.internal:11434` and configure host Ollama with `OLLAMA_HOST=0.0.0.0`. |
 | `Permission denied` on `backend/.venv` | Run with a separate local env: `UV_PROJECT_ENVIRONMENT=.venv_local uv run ...`. |
 | Browser CORS or API connection errors | Confirm `VITE_API_URL=http://localhost:8000` in `frontend/.env` and verify `curl http://localhost:8000/health` returns `{"status":"ok"}`. |
+| `403 Origin not allowed` or `400 Invalid host header` | The page or the API is open at an address that is not allowed. Add it to `ALLOWED_ORIGINS` or `ALLOWED_HOSTS` in `backend/.env` and restart the backend. The "Try it out" button of `/docs` needs `http://localhost:8000` in `ALLOWED_ORIGINS`. |
 | Port `8000` or `5173` already in use | `setup.sh` stops conflicting processes automatically; in Docker run `docker compose down` first. |
 | External DB connection gone after restart | External PostgreSQL/MySQL connections are stored in memory; reconnect from the UI after restarting the backend. |
 | Inspecting local logs | Check `logs/backend/startup.log`, `logs/backend/app.log`, `logs/frontend/startup.log`, and `logs/frontend/client.log`. |

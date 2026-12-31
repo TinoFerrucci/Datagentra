@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import io
+import os
 from unittest.mock import patch
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+
+# app.main reads these when it is imported. TestClient sends "testserver" as its Host.
+os.environ["ALLOWED_HOSTS"] = "testserver"
+os.environ["ALLOWED_ORIGINS"] = "http://192.168.1.20:5173"
 
 # ---------------------------------------------------------------------------
 # SQLite in-memory test database
