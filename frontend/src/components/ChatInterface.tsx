@@ -173,7 +173,7 @@ function QueryResultBlock({
                 : <ImageDown className="w-3.5 h-3.5" />}
             </button>
           </div>
-          <div ref={chartRef} className="p-4 pt-1 bg-card">
+          <div ref={chartRef} className="p-4 max-sm:p-2 pt-1 bg-card">
             <DynamicChart
               response={{
                 columns: columns ?? [],
@@ -264,7 +264,7 @@ function MultiQueryItem({
   return (
     <div
       className={cn(
-        'rounded-xl border p-4 space-y-3',
+        'rounded-xl border p-4 max-sm:p-2 space-y-3',
         isError ? 'border-destructive/25 bg-destructive/5' : 'border-border bg-card/40',
       )}
     >
@@ -403,7 +403,7 @@ function AgentMessage({ message }: { message: ChatMessage }) {
 
         {/* Summary */}
         {message.content && (
-          <div className="prose prose-sm dark:prose-invert max-w-none">
+          <div className="prose prose-sm dark:prose-invert max-w-none [overflow-wrap:anywhere] [&_pre]:overflow-x-auto">
             <ReactMarkdown components={markdownComponents}>{message.content}</ReactMarkdown>
             {message.isStreaming && (
               <span className="inline-block w-1.5 h-4 bg-current animate-pulse ml-0.5 align-middle opacity-70" />
@@ -616,7 +616,7 @@ export function ChatInterface({
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <div className="flex items-center justify-between h-14 px-6 border-b border-border flex-shrink-0 gap-4">
+      <div className="flex items-center justify-between h-14 px-6 max-md:pl-14 max-lg:pr-14 border-b border-border flex-shrink-0 gap-4 max-sm:gap-2">
         <div className="min-w-0">
           <h1 className="text-sm font-semibold tracking-tight truncate">
             {conversationTitle || 'New conversation'}
@@ -639,7 +639,7 @@ export function ChatInterface({
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-medium transition-colors"
             >
               <FileText className="w-3.5 h-3.5" />
-              Export
+              <span className="max-sm:sr-only">Export</span>
             </button>
           )}
           <button
@@ -648,7 +648,7 @@ export function ChatInterface({
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-medium transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
-            New
+            <span className="max-sm:sr-only">New</span>
           </button>
         </div>
       </div>
@@ -722,7 +722,7 @@ export function ChatInterface({
             </div>
           </div>
         ) : (
-          <div ref={contentRef} className="max-w-3xl mx-auto w-full px-6 py-6 space-y-6">
+          <div ref={contentRef} className="max-w-3xl mx-auto w-full px-6 max-sm:px-3 py-6 space-y-6">
             {messages.map((msg, index) => (
               <div
                 key={msg.id}
@@ -732,7 +732,7 @@ export function ChatInterface({
               >
                 {msg.type === 'user' ? (
                   <div className="flex justify-end">
-                    <div className="max-w-[75%] rounded-xl bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed">
+                    <div className="max-w-[75%] rounded-xl bg-primary text-primary-foreground px-4 py-2.5 text-sm leading-relaxed [overflow-wrap:anywhere]">
                       {msg.content}
                     </div>
                   </div>
@@ -775,7 +775,7 @@ export function ChatInterface({
       </div>
 
       {/* Composer */}
-      <div className="px-6 pb-5 pt-3 border-t border-border/70 bg-background">
+      <div className="px-6 max-sm:px-3 pb-5 pt-3 border-t border-border/70 bg-background">
         <div className="max-w-3xl mx-auto">
           <div className="flex gap-2 items-end rounded-xl border border-border bg-card focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 px-3.5 py-2.5 transition-all">
             <textarea

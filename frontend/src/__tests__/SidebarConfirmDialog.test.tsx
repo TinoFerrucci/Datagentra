@@ -119,7 +119,9 @@ beforeEach(() => {
   slots.length = 0
   vi.clearAllMocks()
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
-  vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) })
+  vi.stubGlobal('window', {
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+  })
   vi.stubGlobal('document', page)
   vi.stubGlobal('fetch', () => new Promise(() => {}))
   vi.useFakeTimers()

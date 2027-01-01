@@ -45,7 +45,8 @@ export function PieChartComponent({ columns, rows, chartConfig }: PieChartProps)
   return (
     <ThemeProvider theme={theme}>
       <div className="w-full flex flex-col items-center gap-2">
-        <div className="w-full flex justify-center">
+        {/* Without a width the chart takes its box, so it shrinks in a narrow chat. */}
+        <div className="w-full max-w-[320px]">
           <PieChart
             colors={CHART_COLORS}
             series={[{
@@ -60,7 +61,6 @@ export function PieChartComponent({ columns, rows, chartConfig }: PieChartProps)
                 return `${item.value.toLocaleString()} (${pct}%)`
               },
             }]}
-            width={320}
             height={260}
             margin={{ top: 8, bottom: 8, left: 8, right: 8 }}
             hideLegend
