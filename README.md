@@ -85,7 +85,7 @@
 |---|---|---|
 | Python | 3.12+ | [python.org/downloads](https://www.python.org/downloads/) |
 | uv | Latest | [docs.astral.sh/uv](https://docs.astral.sh/uv/) |
-| Node.js | 20+ (includes npm) | [nodejs.org](https://nodejs.org/en/download) |
+| Node.js | 24+ (includes npm) | [nodejs.org](https://nodejs.org/en/download) |
 | LLM | OpenAI API key or Ollama | [OpenAI keys](https://platform.openai.com/api-keys) / [Ollama](https://ollama.com/download) |
 
 1. Clone the repository:
