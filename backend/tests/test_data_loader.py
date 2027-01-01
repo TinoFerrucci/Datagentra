@@ -2361,6 +2361,13 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         # A power with a caret or a space before /100 only count in the unit right after the number.
         ("id,detalle; nota; ref,total\n1,12 de la tirada /100 ejemplares; ok,5\n2,14 de la tirada /100 ejemplares; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         ("id,detalle; nota; ref,total\n1,12 Cartel P^3/Norte; ok,5\n2,14 Cartel P^3/Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        # Short prose before /100 or a power is not a unit.
+        ("id,detalle; nota; ref,total\n1,12 de cada /100 habitantes; ok,5\n2,14 en cada /100 casos; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 el lote /100 unidades; ok,5\n2,14 el lote /100 unidades; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 de la serie /100 ud; ok,5\n2,14 de la serie /100 ud; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 Ref P^3/Norte; ok,5\n2,14 Ref P^3/Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        # A power after a slash needs a second slash; 'm/s^2 Norte' is prose, not a unit.
+        ("id,detalle; nota; ref,total\n1,12 m/s^2 Norte; ok,5\n2,14 m/s^2 Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         # Nor does a power without a slash, a space before a bare /100, or a long first word.
         ("id,detalle; nota; ref,total\n1,12 P^3 Norte; ok,5\n2,14 P^3 Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         ("id,nota; ref; x,precio\n1,12 ref /100; a,5\n2,14 ref /100; b,6\n", None, ["id", "nota; ref; x", "precio"], 2),
