@@ -83,7 +83,7 @@ def list_conversations() -> list[dict]:
             FROM conversations c
             LEFT JOIN messages m ON m.conversation_id = c.id
             GROUP BY c.id
-            ORDER BY c.updated_at DESC
+            ORDER BY c.updated_at DESC, c.rowid DESC
         """).fetchall()
     return [dict(r) for r in rows]
 
@@ -96,7 +96,7 @@ def get_conversation(conv_id: str) -> dict | None:
         if conv is None:
             return None
         msgs = conn.execute(
-            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY timestamp ASC",
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY rowid ASC",
             (conv_id,),
         ).fetchall()
 
@@ -158,7 +158,7 @@ def get_recent_history(conv_id: str, limit: int = 12) -> list[dict]:
             """SELECT type, content, response_json
                FROM messages
                WHERE conversation_id = ?
-               ORDER BY timestamp DESC
+               ORDER BY rowid DESC
                LIMIT ?""",
             (conv_id, limit),
         ).fetchall()

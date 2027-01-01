@@ -63,6 +63,26 @@ def test_get_conversation_returns_messages(conv_db):
     assert data["messages"][1]["type"] == "agent"
 
 
+def test_messages_keep_insertion_order_when_timestamps_disagree(conv_db):
+    timestamps = iter([
+        "2027-01-01T00:00:00+00:00",
+        "2027-01-01T00:00:10+00:00",
+        "2027-01-01T00:00:10+00:00",
+        "2027-01-01T00:00:05+00:00",
+        "2027-01-01T00:00:05+00:00",
+    ])
+    with patch.object(conv_module, "_now", side_effect=timestamps):
+        conv_id = conv_db.create_conversation()["id"]
+        conv_db.add_message(conv_id, "user", "Question")
+        conv_db.add_message(conv_id, "agent", "Answer", response={"sql": "SELECT 1"})
+
+    data = conv_db.get_conversation(conv_id)
+    assert [m["type"] for m in data["messages"]] == ["user", "agent"]
+    assert data["messages"][-1]["response"]["sql"] == "SELECT 1"
+    history = conv_db.get_recent_history(conv_id)
+    assert [h["content"] for h in history] == ["Question", "Answer"]
+
+
 # ---------------------------------------------------------------------------
 # delete / rename
 # ---------------------------------------------------------------------------

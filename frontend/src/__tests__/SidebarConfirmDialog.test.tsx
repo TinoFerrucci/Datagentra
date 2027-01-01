@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 
 type Props = {
@@ -20,7 +20,11 @@ const { slots, cursor, elements, effects, hook } = vi.hoisted(() => ({
   elements: [] as { type: unknown; props: unknown }[],
   hook: {
     conversations: [{ id: 'c1', title: 'Ventas' }],
-    dataSources: [{ id: 'pg', type: 'postgres', name: 'produccion', active: false }],
+    dataSources: [
+      { id: 'pg', type: 'postgres', name: 'produccion', active: false },
+      { id: 'csv', type: 'csv', name: 'ventas', active: false },
+    ],
+    setupStatus: null as { configured: boolean } | null,
     deleteConversation: vi.fn(),
     deleteDatabaseConnection: vi.fn(),
     uploadFile: vi.fn(async () => ({
@@ -108,15 +112,15 @@ function click(label: string, nth = 0) {
   return render()
 }
 
-function pressIn(field: Props, key: string) {
-  let stopped = false
-  field.onKeyDown!({ key, stopPropagation: () => { stopped = true } })
-  if (!stopped) listeners.forEach((listener) => listener({ key }))
+// Presses a key outside any field and renders again.
+function press(key: string) {
+  listeners.forEach((listener) => listener({ key }))
   return render()
 }
 
 beforeEach(() => {
   slots.length = 0
+  hook.setupStatus = null
   vi.clearAllMocks()
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   vi.stubGlobal('window', {
@@ -136,8 +140,33 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-it('keeps the sidebar confirmation open when Escape ends a rename inside an open dialog', async () => {
-  click('Delete conversation')
+const setup = (configured: boolean) => {
+  hook.setupStatus = { configured }
+  render()
+}
+
+const dialogs: [string, () => void, () => void][] = [
+  ['settings', () => click('LLM settings'), () => click('Close settings')],
+  ['add data source', () => click('Connect database'), () => click('Close add data source')],
+  ['replace file', () => click('Replace ventas with a new CSV'), () => click('Close add data source')],
+  ['setup wizard', () => setup(false), () => setup(true)],
+]
+
+describe.each([
+  ['conversation', 'Delete conversation'],
+  ['connection', 'Remove data source'],
+])('with a pending %s deletion', (_, trash) => {
+  it.each(dialogs)('ignores Escape only while the %s dialog is open', (_, open, close) => {
+    click(trash)
+    open()
+    expect(press('Escape')).toContain('Delete?')
+
+    close()
+    expect(press('Escape')).not.toContain('Delete?')
+  })
+})
+
+it('stops the Escape that ends a column rename, inside an open dialog', async () => {
   click('Connect database')
 
   const drop = elements.find((e) => typeof (e.props as Props).onDrop === 'function')!
@@ -146,10 +175,9 @@ it('keeps the sidebar confirmation open when Escape ends a rename inside an open
   click('Rename column')
 
   const rename = elements.find((e) => e.type === 'input' && (e.props as Props).value === 'amount')!
-  const withEditor = pressIn(rename.props as Props, 'Escape')
-  expect(withEditor).toContain('Delete?')
+  const stopPropagation = vi.fn()
+  ;(rename.props as Props).onKeyDown!({ key: 'Escape', stopPropagation })
+  expect(stopPropagation).toHaveBeenCalledOnce()
+  render()
   expect(elements.some((e) => e.type === 'input' && (e.props as Props).value === 'amount')).toBe(false)
-
-  expect(click('Close add data source')).toContain('Delete?')
-  expect(hook.deleteConversation).not.toHaveBeenCalled()
 })
