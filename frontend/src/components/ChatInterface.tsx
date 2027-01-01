@@ -1,5 +1,5 @@
 import { useRef, useEffect, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import {
   Send, Loader2, ChevronDown, ChevronUp, AlertTriangle,
   Database, Cpu, Plus, Copy, Check, Download, Sparkles, ImageDown, FileText, ArrowDown,
@@ -333,6 +333,9 @@ function legacySourceName(source: string): string {
   return 'Uploaded file'
 }
 
+// The browser loads an image as soon as it is drawn, so its address could carry data to another site.
+const markdownComponents: Components = { img: ({ alt }) => alt }
+
 function AgentMessage({ message }: { message: ChatMessage }) {
   const r = message.response
 
@@ -401,7 +404,7 @@ function AgentMessage({ message }: { message: ChatMessage }) {
         {/* Summary */}
         {message.content && (
           <div className="prose prose-sm dark:prose-invert max-w-none">
-            <ReactMarkdown>{message.content}</ReactMarkdown>
+            <ReactMarkdown components={markdownComponents}>{message.content}</ReactMarkdown>
             {message.isStreaming && (
               <span className="inline-block w-1.5 h-4 bg-current animate-pulse ml-0.5 align-middle opacity-70" />
             )}
