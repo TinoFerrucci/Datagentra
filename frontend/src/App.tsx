@@ -38,6 +38,7 @@ const BELOW_LG = 'not all and (min-width: 1024px)'
 
 // Lowercase and without optional diacritics (Latin, Greek, Arabic, Hebrew),
 // so that "vision" finds "Visión", but marks that change letters in other scripts stay.
+// In Cyrillic only the stress accent and the dots of ё are optional (ѓ and ќ are letters).
 const CYRILLIC_LETTER = /^\p{Script=Cyrillic}$/u
 
 const foldText = (text: string | null | undefined) =>
@@ -45,7 +46,12 @@ const foldText = (text: string | null | undefined) =>
     ? text.normalize('NFD')
       .replace(
         /(.)?([\u0300-\u036f]+)/gu,
-        (run: string, base: string | undefined) => (base && CYRILLIC_LETTER.test(base) ? run : base ?? '')
+        (_, base: string | undefined, marks: string) => {
+          if (!base || !CYRILLIC_LETTER.test(base)) return base ?? ''
+          if (!/[гк]/i.test(base)) marks = marks.replace(/\u0301/g, '')
+          if (/е/i.test(base)) marks = marks.replace(/\u0308/g, '')
+          return base + marks
+        }
       )
       .replace(/[\u0591-\u05bd\u05bf\u05c1-\u05c2\u05c4-\u05c5\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]/g, '')
       .normalize('NFC')

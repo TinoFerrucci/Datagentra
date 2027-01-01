@@ -142,6 +142,24 @@ it('keeps Cyrillic marks that distinguish letters', () => {
   expect(titles(search('ў'))).toEqual(['ў'])
 })
 
+it('ignores the Cyrillic stress accent and reads ё as е, but not ѓ or ќ as г or к', () => {
+  hook.conversations = [
+    { id: 'yo', title: 'Отчёт о расчётах' },
+    { id: 'stress', title: 'замо\u0301к' },
+    { id: 'both', title: 'Ё\u0301лка' },
+    { id: 'short', title: 'мо\u0301й' },
+    { id: 'mk', title: 'ѓ ќ' },
+  ]
+  expect(titles(search('отчет'))).toEqual(['Отчёт о расчётах'])
+  expect(titles(search('отчёт'))).toEqual(['Отчёт о расчётах'])
+  expect(titles(search('замок'))).toEqual(['замо\u0301к'])
+  expect(titles(search('елка'))).toEqual(['Ё\u0301лка'])
+  expect(titles(search('мой'))).toEqual(['мо\u0301й'])
+  expect(titles(search('мои'))).toEqual([])
+  expect(titles(search('г'))).toEqual([])
+  expect(titles(search('к'))).toEqual(['замо\u0301к', 'Ё\u0301лка'])
+})
+
 it('keeps the rest of the sidebar when a conversation arrived without a title', () => {
   hook.conversations = [
     { id: 'broken', detail: 'Service unavailable' } as never,
