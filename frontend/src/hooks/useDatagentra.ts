@@ -443,54 +443,81 @@ function apiMessageToChat(m: Record<string, unknown>): ChatMessage {
 // The server assigns new IDs and saves concurrent answers in completion order.
 // Match each pair only once, excluding history seen before the ask.
 function reconcileExchanges(history: ChatMessage[], local: LocalExchange[]) {
-  const matched = new Set<number>()
+  const usedQuestions = new Set<number>()
+  const usedAnswers = new Set<number>()
   const remaining = new Set(local)
   const savedQuestions: number[] = []
   const finished = (exchange: LocalExchange) =>
     exchange.reply !== undefined && exchange.reply.type !== 'error' && !exchange.reply.isStreaming
+  // A saved question owns the first free answer before the next free question.
+  const answerForQuestion = (questionIndex: number) => {
+    for (let j = questionIndex + 1; j < history.length; j++) {
+      const message = history[j]
+      if (message.type === 'user' && !usedQuestions.has(j)) return -1
+      if (message.type === 'agent' && !usedAnswers.has(j)) return j
+    }
+    return -1
+  }
   // Match completed exchanges first: an in-progress one accepts any answer and
   // would otherwise claim the saved pair of an identical question answered first.
   const ordered = [...local].sort((a, b) => Number(finished(b)) - Number(finished(a)))
   for (const exchange of ordered) {
     const { user, reply, historyLength } = exchange
     if (reply?.type === 'error') continue
-    const isFinished = finished(exchange)
-    let questionIndex = -1
-    let answerIndex = -1
-    for (let i = historyLength; i < history.length; i++) {
-      if (matched.has(i)) continue
-      const message = history[i]
-      if (message.type !== 'user' || message.content !== user.content) continue
-      let hasAnswer = false
-      for (let j = i + 1; j < history.length; j++) {
+    if (finished(exchange)) {
+      let questionIndex = -1
+      let answerIndex = -1
+      for (let j = historyLength; j < history.length && questionIndex < 0; j++) {
         const answer = history[j]
-        if (answer.type !== 'agent') continue
-        hasAnswer = true
-        if (!isFinished || answer.content === reply!.content) {
+        if (answer.type !== 'agent' || usedAnswers.has(j) || answer.content !== reply!.content) continue
+        for (let i = j - 1; i >= historyLength; i--) {
+          const question = history[i]
+          if (question.type !== 'user' || usedQuestions.has(i) || question.content !== user.content) continue
+          questionIndex = i
           answerIndex = j
           break
         }
       }
-      if (answerIndex >= 0 || !hasAnswer) {
-        questionIndex = i
-        break
-      }
-    }
-    if (questionIndex >= 0) {
-      matched.add(questionIndex)
-      if (answerIndex >= 0) {
+      if (questionIndex >= 0) {
+        usedQuestions.add(questionIndex)
+        usedAnswers.add(answerIndex)
         remaining.delete(exchange)
         continue
       }
       // A saved question with no answer yet means a reload between the two
       // writes. Keep the local pair and hide the saved question.
-      savedQuestions.push(questionIndex)
+      for (let i = historyLength; i < history.length; i++) {
+        const question = history[i]
+        if (question.type !== 'user' || usedQuestions.has(i) || question.content !== user.content) continue
+        if (answerForQuestion(i) >= 0) continue
+        usedQuestions.add(i)
+        savedQuestions.push(i)
+        break
+      }
+      continue
+    }
+    for (let i = historyLength; i < history.length; i++) {
+      const question = history[i]
+      if (question.type !== 'user' || usedQuestions.has(i) || question.content !== user.content) continue
+      const answerIndex = answerForQuestion(i)
+      usedQuestions.add(i)
+      if (answerIndex >= 0) {
+        usedAnswers.add(answerIndex)
+        remaining.delete(exchange)
+      } else {
+        savedQuestions.push(i)
+      }
+      break
     }
   }
-  for (const index of savedQuestions.sort((a, b) => b - a)) history.splice(index, 1)
+  savedQuestions.sort((a, b) => b - a)
+  // Descending order leaves the first hidden position of each repeated question.
+  const hidden = new Map(savedQuestions.map((index) => [history[index].content, index]))
+  for (const index of savedQuestions) history.splice(index, 1)
   const stayed = local.filter((exchange) => remaining.has(exchange))
   for (const exchange of stayed) {
-    if (exchange.reply?.type !== 'error') exchange.historyLength = history.length
+    // The next search must still reach a hidden question, whose answer comes later.
+    if (exchange.reply?.type !== 'error') exchange.historyLength = hidden.get(exchange.user.content) ?? history.length
   }
   return stayed
 }
