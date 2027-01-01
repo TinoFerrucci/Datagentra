@@ -43,6 +43,18 @@ def test_list_conversations_ordered_by_updated_at(conv_db):
     assert ids.index(c2["id"]) < ids.index(c1["id"])
 
 
+def test_list_conversations_breaks_updated_at_ties_by_insertion_order(conv_db):
+    # Neither ascending nor descending id order matches newest-first.
+    with (
+        patch.object(conv_module.uuid, "uuid4", side_effect=["b", "c", "a"]),
+        patch.object(conv_module, "_now", return_value="2027-01-01T00:00:00+00:00"),
+    ):
+        for _ in range(3):
+            conv_db.create_conversation()
+
+    assert [r["id"] for r in conv_db.list_conversations()] == ["a", "c", "b"]
+
+
 # ---------------------------------------------------------------------------
 # get
 # ---------------------------------------------------------------------------
