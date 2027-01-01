@@ -2802,15 +2802,35 @@ def test_correction_ignores_an_unknown_format_without_a_day_month_order(cell, da
     ("2026 - 03 - 04", "Year-Month-Day", "2026-03-04 00:00:00"),
     ("2026. 03. 04", "Year-Month-Day", "2026-03-04 00:00:00"),
     (20260304, "YMD", "2026-03-04 00:00:00"),
+    # '_' separates letters, and the letters of the time may touch those of the date.
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "Y_M_D", "y_m_d", "ymd_HMS", "YmdHMS", "YMDHMS",
+    )],
+    # Each name of a field is enough by itself.
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "year", "month", "day", "mes", "dia", "d\u00eda", "a\u00f1o", "anio", "uuuu", "ISO 8601", "time",
+        "yyyyMMddTHHmmss", "AAAAMMDDThhmm", "JJJJMMTTThhmm",
+    )],
+    # The last letter of 'day' is not the year.
+    ("2026-03-04", "day dd, month mm, year yyyy", "2026-03-04 00:00:00"),
+    ("2026-03-04", "yyyy-mm-dd (day dd, month mm)", "2026-03-04 00:00:00"),
+    ("2026-03-04", "day_dd month_mm year_yyyy", "2026-03-04 00:00:00"),
+    # The month comes before the day, or the word only holds the letters of a day.
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "year, then the month, then the day of that month", "year, month and date; not day/month",
+        "a\u00f1o, mes y d\u00eda del mes", "yyyy, mm, day of the month", "year mediante mes",
+        "year, today's month", "year, dated by month", "yyyy-mm-dd at midnight", "yyyy-mm-dd (dia dd mm)",
+    )],
 ])
 def test_correction_accepts_a_year_month_day_format_it_does_not_parse(cell, date_format, expected):
     action = {"action": "convert_date", "column": "date", "format": date_format}
     assert str(_correct(_dates_csv(cell), action)["date"][0]) == expected
 
 
-def test_correction_does_not_take_a_second_fraction_for_a_compact_date():
+@pytest.mark.parametrize("date_format", ["%b %d, %Y %H:%M:%S.%f", "fecha de la planilla"])
+def test_correction_does_not_take_a_second_fraction_for_a_compact_date(date_format):
     cell = "Apr 4, 2026 10:00:00.12345678"
-    action = {"action": "convert_date", "column": "date", "format": "%b %d, %Y %H:%M:%S.%f"}
+    action = {"action": "convert_date", "column": "date", "format": date_format}
     value = _correct(_dates_csv(cell), action)["date"][0]
     assert value.strftime("%Y-%m-%d %H:%M:%S.%f") == "2026-04-04 10:00:00.123456"
 
@@ -2828,7 +2848,7 @@ def test_correction_keeps_the_sign_of_an_offset_written_after_utc_or_gmt(cell):
 @pytest.mark.parametrize("cell", [
     "2026-04-03 8:00 PM -10:00", "2026-04-03 11:00:00 PM-12:00", "2026-04-03 3:00 PM -05:00",
     "2026-04-03 08:00:00 Z-11", "2026-04-03 08:00:00 Z-12", "2026-04-03 08:00:00 Z -11",
-    "2026-04-03 9 PM-0500",
+    "2026-04-03 9 PM-0500", "2026-04-03T10:00:00-05:60", "2026-04-03T10:00:00-05:75",
 ])
 def test_correction_rejects_a_suffix_that_is_not_surely_an_offset(cell):
     with pytest.raises(ValidationError, match="could not be converted"):
@@ -2869,6 +2889,7 @@ def test_correction_rejects_a_suffix_that_is_not_surely_an_offset(cell):
     ("2026-04-03 10:00:00 -05:15", "2026-04-03 15:15:00"),
     ("2026-04-03T10:30-09:15", "2026-04-03 19:45:00"),
     ("2026-04-03T10:00:00-00:01", "2026-04-03 10:01:00"),
+    ("2026-04-03T10:00:00-05:59", "2026-04-03 15:59:00"),
 ])
 def test_correction_reads_an_explicit_offset_whatever_the_clock_hour(cell, expected):
     converted = _correct(_dates_csv(cell), {"action": "convert_date", "column": "date"})["date"]
@@ -2904,6 +2925,16 @@ def test_correction_checks_an_offset_that_follows_the_date_in_every_cell(cells):
     *[("2026-03-04", date_format) for date_format in (
         "YearDayMonth", "AnioDiaMes", "Y D M", "Y - D - M", "Y, D, M", "JJJJTTMM", "AAAA-JJ-MM",
         "%Y-%e-%m", "yyyy-Do-MMMM", "year then day then month",
+        "Y_D_M", "ydm_HMS", "YDMHMS", "YY-DD-MM", "AA-DD-MM", "uuuu-dd-MM", "jjjj-dd-mm",
+        "Anio-Dia-Mes", "A\u00f1o-Dia-Mes", "yyyy-tt-mm",
+        "%Y %d %B", "%Y %d %b", "%Y, %d %B", "%Y %e %m", "%Y%e%m", "%y %e %m", "%Y %e. %m", "%Y (%e/%m)",
+        "%Y then %d then %m",
+        # A lone 'a' or 'j' is also the year, and 't' the day.
+        "a_d_m", "A_D_M", "A_DD_MM", "j_t_m", "a_t_m", "y_t_m", "adm_HMS", "admHMS", "jttmm_HMS", "ytm_HMS",
+        # Words between the year, the day and the month, or another name for the day.
+        "a\u00f1o, luego d\u00eda, luego mes", "Year, then the day, then the month",
+        "a\u00f1o seguido del d\u00eda y el mes", "AAAA-GG-MM", "year then the day then month", "year/date/month",
+        "yyyy, day, mm", "anio, dia, mes", "yyyy luego date luego mm",
     )],
 ])
 def test_correction_rejects_an_unknown_format_with_the_day_after_the_year(cell, date_format):
@@ -2937,6 +2968,7 @@ def test_correction_ignores_an_unknown_format_when_month_and_day_are_equal(cell)
     ("2026 - 03 - 04",),
     ("2026. 03. 04",),
     ("20260304143000", "2026-Apr-05"),
+    ("2026/03/04",),
 ])
 def test_correction_rejects_an_unknown_format_if_any_date_could_be_swapped(cells):
     with pytest.raises(ValidationError, match="date format must be"):
