@@ -115,7 +115,7 @@ Docker Compose runs `db-init` (seeds `db/datagentra.db` if missing), `backend` o
 
 ### Access from another machine
 
-By default only this machine can use Datagentra: Docker publishes both ports on `127.0.0.1`, and the backend rejects any request whose `Origin` or `Host` is not local.
+By default only this machine can use Datagentra: Docker publishes both ports on `127.0.0.1`, the frontend started by `setup.sh` listens only there, and the backend rejects any request whose `Origin` or `Host` is not local.
 
 > **Warning:** there is no authentication. Once opened, anyone who can reach port `8000` can query your data, read and delete conversations, and change the model settings. Do it only on a network you trust.
 
@@ -130,7 +130,7 @@ To open it on purpose with Docker, for a machine whose address is `192.168.1.20`
 3. In `frontend/.env`, set `VITE_API_URL=http://192.168.1.20:8000`.
 4. Run `docker compose up --build` and open `http://192.168.1.20:5173`.
 
-Without Docker, set the same two variables in `backend/.env`, add `--host 0.0.0.0` to the `uvicorn` command in `setup.sh`, and answer `http://192.168.1.20:8000` when it asks for the backend URL.
+Without Docker, set the same two variables in `backend/.env`, add `--host 0.0.0.0` to the `uvicorn` command in `setup.sh` and `-- --host 0.0.0.0` to its `npm run dev`, and answer `http://192.168.1.20:8000` when it asks for the backend URL.
 
 ## Configuration
 

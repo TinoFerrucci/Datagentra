@@ -325,9 +325,13 @@ fi
 success "npm $(npm --version)"
 
 # ── Install frontend deps if needed ───────────────────────────────────────────
-if [[ ! -d "${SCRIPT_DIR}/frontend/node_modules" ]]; then
-    info "Installing frontend dependencies (first time)..."
-    (cd "${SCRIPT_DIR}/frontend" && npm install --silent)
+# npm ls fails when a package is missing or older than package.json asks for.
+if ! (cd "${SCRIPT_DIR}/frontend" && npm ls --depth=0) &>/dev/null; then
+    info "Installing frontend dependencies..."
+    if ! (cd "${SCRIPT_DIR}/frontend" && npm install --silent); then
+        error "Could not install the frontend dependencies. Run 'npm install' in frontend/ to see why."
+        exit 1
+    fi
     success "Frontend dependencies installed"
 fi
 
