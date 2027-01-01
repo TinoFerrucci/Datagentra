@@ -55,6 +55,14 @@ function exportConversationMd(messages: ChatMessage[], title: string) {
   URL.revokeObjectURL(url)
 }
 
+function fitHeight(box: HTMLTextAreaElement, view: HTMLElement | null) {
+  const top = view?.scrollTop
+  box.style.height = 'auto'
+  box.style.height = `${box.scrollHeight}px`
+  // Measuring the composer briefly makes the view taller, which can clamp its scroll.
+  if (view && top !== undefined && view.scrollTop < top) view.scrollTop = top
+}
+
 // A button that goes away while it has the focus would send it back to the document.
 function passFocus(from: HTMLElement | null, to: HTMLElement | null) {
   if (from && from === document.activeElement) to?.focus({ preventScroll: true })
@@ -519,6 +527,23 @@ export function ChatInterface({
     return () => observer.disconnect()
   }, [isEmpty])
 
+  // A column clicked in the schema panel goes where the cursor is, even while the panel covers the chat.
+  useEffect(() => {
+    const insertText = (e: Event) => {
+      const box = inputRef.current!
+      const at = box.selectionEnd
+      const before = box.value.slice(0, at)
+      const after = box.value.slice(at)
+      const head = before + (/\S$/.test(before) ? ' ' : '') + (e as CustomEvent<string>).detail
+      box.value = head + (/^\S/.test(after) ? ' ' : '') + after
+      box.setSelectionRange(head.length, head.length)
+      fitHeight(box, scrollRef.current)
+      setInput(box.value)
+    }
+    window.addEventListener('insert-text', insertText)
+    return () => window.removeEventListener('insert-text', insertText)
+  }, [])
+
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (scrollbarDragRef.current && !scrollbarDragRef.current.moved) {
       scrollbarDragRef.current.moved = true
@@ -817,15 +842,7 @@ export function ChatInterface({
               rows={1}
               className="flex-1 bg-transparent text-sm resize-none outline-none placeholder:text-muted-foreground min-h-[24px] max-h-40"
               style={{ height: 'auto' }}
-              onInput={(e) => {
-                const el = e.currentTarget
-                const view = scrollRef.current
-                const top = view?.scrollTop
-                el.style.height = 'auto'
-                el.style.height = `${el.scrollHeight}px`
-                // Measuring the composer briefly makes the view taller, which can clamp its scroll.
-                if (view && top !== undefined && view.scrollTop < top) view.scrollTop = top
-              }}
+              onInput={(e) => fitHeight(e.currentTarget, scrollRef.current)}
             />
             <button
               onClick={handleSubmit}
