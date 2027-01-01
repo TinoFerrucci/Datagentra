@@ -172,16 +172,19 @@ _EUROPEAN_NUMBER = r"[+-]?(?:(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+,\d+[e
 
 # '1,5', '2,5 kg', '1,5 m2', '1,5 m3/s', '1,5 m^3/s' or '1,5 g/100ml'; not a row number and the value after it, as in '1,30,Ana' or '1,10x20'.
 # Before a slash, digits only belong to a unit when they follow its letters: 'm3/s', not '12/100' or 'Calle 3/'.
-# A short unit prefix only counts before a power with a short unit after the slash: 'kg m^2/s', not 'Ref P^3/Norte'.
+# A short unit may come first, before a power with a slash or before ' /100': 'Pa m^3/mol', 'kg CO2 /100 km'.
+# It is not a word such as 'de' or 'Ref' ('A' is the ampere), and the unit after a power's slash is short: not 'P^3/Norte'.
 # A '^' or a space before /100 counts in the unit after the number, and a '^' also after a slash ('m/s^2/K'); not 'de cada /100' or 'Cartel P^3/'.
 # After several words, ' /100' needs a short unit word and a short unit after it: 'g de sal /100g', not 'de la serie /100 ud'.
-_NOT_PROSE_WORD = r"(?!(?i:a|al|and|an|are|as|at|be|but|by|con|de|del|el|en|es|fue|ha|han|has|hay|he|her|his|how|in|is|it|its|la|las|le|les|lo|los|me|mi|mis|más|no|not|o|of|on|or|os|our|out|per|por|que|se|she|si|sin|son|su|sus|te|the|to|tu|tus|un|una|uno|was|we|who|why|y|ya|you)\b)"
-_SLASH_UNIT = r"[^\W\d_]{1,2}(?:\^?[23])?(?![^\W\d_])"
+_NOT_PROSE_WORD = r"(?!(?i:(?-i:a)|al|and|an|are|as|at|be|but|by|con|de|del|el|en|es|fue|ha|han|has|hay|he|her|his|how|in|is|it|its|la|las|le|les|lo|los|me|mi|mis|más|no|not|o|of|on|or|os|our|out|per|por|que|se|she|si|sin|son|su|sus|te|the|to|tu|tus|un|una|uno|was|we|who|why|y|ya|you)\b)"
+_SHORT_PREFIX = _NOT_PROSE_WORD + r"(?![A-Z][a-z]{2}\s)[^\W\d_]{1,3}\s"
+_SLASH_UNIT = r"\(?[^\W\d_]{1,4}(?![^\W\d_])"
 _DECIMAL_COMMA_VALUE = (
     r"\s*\d+,\d+(?:[eE][+-]?\d+)?"
     r"(?:\s*(?:"
-    + _NOT_PROSE_WORD + r"(?:[a-z]{1,3}|[A-Z])\s[^\d\s,]*[^\W\d_]\^[23](?=/" + _SLASH_UNIT + r"(?:/" + _SLASH_UNIT + r")*)"
-    r"|[^\d\s,]*[^\W\d_](?:\^[23](?=/)|(?:\^?[23])?\s/100(?=\s?[^\W\d_]))"
+    + _SHORT_PREFIX + r"[^\d\s,]*[^\W\d_]\^[23](?=/" + _SLASH_UNIT + r")"
+    r"|[^\d\s,]*[^\W\d_]\^[23](?=/)"
+    r"|(?:" + _SHORT_PREFIX + r")?[^\d\s,]*[^\W\d_](?:\^?[23])?\s/100(?=\s?[^\W\d_])"
     r"|" + _NOT_PROSE_WORD + r"[^\W\d_]{1,3}(?:\s[^\W\d_]+)+\s/100\s?[^\W\d_]{1,2}(?![^\W\d_])))?"
     r"[^\d,]*"
     r"(?:(?:(?<=[^\W\d_])[23](?=/)|/[^\W\d_]+\^[23](?=/)|(?:(?<=[^\W\d_])|(?<=[^\W\d_][23])|(?<=[^\W\d_]\^[23]))/100(?=\s?[^\W\d_]))[^\d,]*)*"
