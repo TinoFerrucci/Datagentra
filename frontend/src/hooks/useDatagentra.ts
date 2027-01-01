@@ -240,6 +240,14 @@ class AskStreamError extends Error {
   }
 }
 
+async function responseError(res: Response): Promise<string> {
+  const body = await res.json().catch(() => null)
+  if (typeof body?.detail === 'string' && body.detail) return body.detail
+  // The server's own request limiter answers {"error": ...}, without `detail`.
+  if (res.status === 429) return 'Request limit reached: too many in a row. Wait a moment and try again.'
+  return `Request failed (${res.status})`
+}
+
 export type StreamMessagePatch = Partial<
   Pick<ChatMessage, 'content' | 'isStreaming' | 'streamingStep' | 'response'>
 >
@@ -736,20 +744,9 @@ export function useDatagentra() {
     try {
       const res = await fetch(`${API_URL}/api/suggest`)
       if (!res.ok) {
-        let detail = `Request failed (${res.status})`
-        try {
-          const body = await res.json()
-          if (body?.detail) detail = body.detail
-        } catch {
-          // no JSON body
-        }
-        if (res.status === 401) {
-          const err = new Error(detail) as Error & { status?: number }
-          err.status = 401
-          throw err
-        }
-        logger.warn('fetchSuggestions non-OK, keeping current suggestions', { status: res.status, detail })
-        return
+        const err = new Error(await responseError(res)) as Error & { status?: number }
+        err.status = res.status
+        throw err
       }
       const data = await res.json()
       if (request === suggestionsRequest.current && data.questions?.length > 0) {
@@ -833,10 +830,7 @@ export function useDatagentra() {
         body: JSON.stringify(body),
       })
 
-      if (!res.ok) {
-        const err = await res.json()
-        throw new Error(err.detail || 'Unknown error')
-      }
+      if (!res.ok) throw new Error(await responseError(res))
 
       // Connection established — replace spinner with streaming agent message
       updateReply({ isStreaming: true, streamingStep: 'Planning query...' })

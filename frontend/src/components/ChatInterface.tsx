@@ -744,7 +744,7 @@ export function ChatInterface({
                   {fetchingSuggestions ? 'Generating...' : 'Generate from schema'}
                 </button>
                 {suggestionsError && (
-                  <div className="text-xs text-destructive max-w-md text-center">
+                  <div className="text-xs text-destructive max-w-md text-center [overflow-wrap:anywhere]">
                     {suggestionsError}
                   </div>
                 )}

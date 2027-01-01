@@ -67,6 +67,7 @@ let reloadFailure: 'network' | 'http' | null
 let schemaSource: typeof DEFAULT_SOURCE | null
 let tables: Record<string, SchemaTable> | null
 let suggestionResponse: ReturnType<typeof json>
+let askRefusal: Response | null
 let conversationList: { id: string }[]
 // While it is an array, reloads wait in it and then answer what the server had when they were sent.
 let held: (() => void)[] | null
@@ -86,6 +87,7 @@ beforeEach(() => {
   schemaSource = null
   tables = null
   suggestionResponse = json({ questions: MODEL_QUESTIONS })
+  askRefusal = null
   conversationList = []
   held = null
   heldPost = null
@@ -93,6 +95,7 @@ beforeEach(() => {
     if (url.endsWith('/api/ask/stream')) {
       askBodies.push(JSON.parse(init?.body as string))
       await streamReady
+      if (askRefusal) return askRefusal
       if (askBodies[askBodies.length - 1].conversation_id) {
         return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }))
       }
@@ -299,6 +302,43 @@ it('preserves the 401 status and detail for the suggestions error', async () => 
 
   await expect(render().fetchSuggestions()).rejects.toMatchObject({ status: 401, message: 'Invalid API key.' })
   expect(render().suggestions).toEqual(DEFAULT_QUESTIONS)
+})
+
+// What slowapi answers: there is no `detail` in it.
+const LIMITED = { error: 'Rate limit exceeded: 10 per 1 minute' }
+const LIMIT_MESSAGE = 'Request limit reached: too many in a row. Wait a moment and try again.'
+
+it.each([
+  [503, { detail: 'Could not reach the LLM provider.' }, 'Could not reach the LLM provider.'],
+  [429, { detail: 'The LLM provider is busy.' }, 'The LLM provider is busy.'],
+  [429, LIMITED, LIMIT_MESSAGE],
+  [500, {}, 'Request failed (500)'],
+])('rejects with the reason and keeps the suggestions on a %s with %o', async (status, body, message) => {
+  await select(DEFAULT_SOURCE.id, DEFAULT_SOURCE.type)
+  suggestionResponse = json(body, status)
+
+  await expect(render().fetchSuggestions()).rejects.toThrow(message)
+  expect(render().suggestions).toEqual(DEFAULT_QUESTIONS)
+})
+
+it('rejects with the status when the suggestions error has no JSON body', async () => {
+  await select(DEFAULT_SOURCE.id, DEFAULT_SOURCE.type)
+  suggestionResponse = { ok: false, status: 502, json: async () => JSON.parse('Bad Gateway') }
+
+  await expect(render().fetchSuggestions()).rejects.toThrow('Request failed (502)')
+})
+
+it.each([
+  [429, JSON.stringify(LIMITED), LIMIT_MESSAGE],
+  [403, JSON.stringify({ detail: 'Origin not allowed.' }), 'Origin not allowed.'],
+  [422, JSON.stringify({ detail: [{ msg: 'Field required' }] }), 'Request failed (422)'],
+  [502, '<html>Bad Gateway</html>', 'Request failed (502)'],
+])('explains in the chat a question refused with %s: %s', async (status, body, message) => {
+  askRefusal = new Response(body, { status })
+
+  await render().ask('List products')
+
+  expect(render().messages.slice(-1)[0]).toMatchObject({ type: 'error', content: message })
 })
 
 it.each([
