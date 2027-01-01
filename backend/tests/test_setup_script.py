@@ -32,7 +32,7 @@ def setup_copy(tmp_path, monkeypatch):
     return tmp_path
 
 
-def run_setup(setup_copy, answers="\n\n\n", *, terminal=False):
+def run_setup(setup_copy, answers="\n\n\n", *, terminal=False, returncode=0):
     env = {**os.environ, "BASH_COMPAT": "3.2", "PATH": f"{setup_copy / 'bin'}:{os.environ['PATH']}"}
     command = ["bash", "setup.sh"]
     if not terminal:
@@ -51,7 +51,7 @@ def run_setup(setup_copy, answers="\n\n\n", *, terminal=False):
             os.close(writer)
 
     output = result.stdout + result.stderr
-    assert result.returncode == 0, output
+    assert result.returncode == returncode, output
     return output
 
 
@@ -405,3 +405,29 @@ def test_first_setup_writes_original_defaults(setup_copy):
         "# App config\n"
         "MAX_UPLOAD_SIZE_MB=50\n"
     ).encode()
+
+
+@pytest.mark.parametrize(
+    ("ls_status", "install_status", "returncode", "calls"),
+    [
+        (0, 0, 0, ["ls --depth=0", "run dev"]),
+        (1, 0, 0, ["ls --depth=0", "install --silent", "run dev"]),
+        (1, 1, 1, ["ls --depth=0", "install --silent"]),
+    ],
+    ids=["current", "outdated", "install-fails"],
+)
+def test_setup_installs_outdated_frontend_dependencies_before_launching(
+    setup_copy, monkeypatch, ls_status, install_status, returncode, calls
+):
+    # A shell function stands in for npm: the test directory may not run new scripts.
+    npm_log = setup_copy / "npm.log"
+    stub = setup_copy / "npm.sh"
+    stub.write_text(
+        f'npm() {{ echo "$*" >> "{npm_log}"; case $1 in ls) return {ls_status};; install) return {install_status};; esac; }}\n'
+    )
+    monkeypatch.setenv("BASH_ENV", str(stub))
+
+    output = run_setup(setup_copy, returncode=returncode)
+
+    assert [call for call in npm_log.read_text().splitlines() if call != "--version"] == calls
+    assert ("Could not install the frontend dependencies" in output) is bool(returncode)
