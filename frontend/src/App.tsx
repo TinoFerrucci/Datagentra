@@ -36,6 +36,9 @@ type RightPanel = 'schema' | 'sql'
 const BELOW_MD = 'not all and (min-width: 768px)'
 const BELOW_LG = 'not all and (min-width: 1024px)'
 
+// The longest pause between the clicks of a double click, by default in Windows.
+const DOUBLE_CLICK_MS = 500
+
 // Lowercase and without optional diacritics (Latin, Greek, Arabic, Hebrew),
 // so that "vision" finds "Visión", but marks that change letters in other scripts stay.
 // In Cyrillic only the stress accent and the dots of ё are optional (ѓ and ќ are letters).
@@ -201,6 +204,7 @@ export default function App() {
   const [search, setSearch] = useState('')
   const editInputRef = useRef<HTMLInputElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const closeTimer = useRef<ReturnType<typeof setTimeout>>()
 
   const {
     messages,
@@ -239,7 +243,11 @@ export default function App() {
   useEffect(() => {
     const md = window.matchMedia(BELOW_MD)
     const lg = window.matchMedia(BELOW_LG)
-    const onMd = () => setSidebarOpen(false)
+    const onMd = () => {
+      setSidebarOpen(false)
+      // A hidden confirmation must not stay waiting for Escape.
+      if (md.matches) setConfirmingId(null)
+    }
     const onLg = () => {
       setNarrow(lg.matches)
       setPanelOpen(false)
@@ -263,6 +271,8 @@ export default function App() {
   }
 
   const togglePanel = () => {
+    // The panel covers the sidebar, where a confirmation would still take Escape.
+    if (narrow && rightCollapsed) setConfirmingId(null)
     if (narrow) setPanelOpen(rightCollapsed)
     else setWideCollapsed(!rightCollapsed)
     focusSoon(rightCollapsed ? 'close-panel' : 'open-panel')
@@ -328,8 +338,18 @@ export default function App() {
     }, 0)
   }
 
+  // Closing at once would hide the row before the second click of a double click, which renames.
+  const chooseConversation = (id: string, clicks: number) => {
+    clearTimeout(closeTimer.current)
+    loadConversation(id)
+    // No clicks: the row was activated with the keyboard.
+    if (!clicks) closeSidebar()
+    else if (clicks === 1 && sidebarOpen) closeTimer.current = setTimeout(closeSidebar, DOUBLE_CLICK_MS)
+  }
+
   // Inline rename helpers
   const startEdit = (conv: Conversation) => {
+    clearTimeout(closeTimer.current)
     setEditingConvId(conv.id)
     setEditingTitle(conv.title)
     setTimeout(() => editInputRef.current?.select(), 0)
@@ -479,7 +499,7 @@ export default function App() {
                 ) : (
                   /* Normal row */
                   <button
-                    onClick={() => { closeSidebar(); loadConversation(conv.id) }}
+                    onClick={(e) => chooseConversation(conv.id, e.detail)}
                     onDoubleClick={() => startEdit(conv)}
                     className="flex items-center gap-2 px-2 py-1.5 w-full text-left min-w-0 max-md:pr-14"
                   >

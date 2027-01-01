@@ -22,6 +22,13 @@ function truncate(s: string, max: number) {
   return s.length > max ? s.slice(0, max - 1) + '…' : s
 }
 
+// Keeps both ends, because names of one family often differ only in the last words.
+function truncateMiddle(s: string, max: number) {
+  if (s.length <= max) return s
+  const head = Math.floor((max - 1) / 2) - 1
+  return s.slice(0, head) + '…' + s.slice(head + 1 - max).trimStart()
+}
+
 export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps) {
   const theme = useChartTheme()
   // The same limit as the max-sm classes.
@@ -68,7 +75,14 @@ export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps)
               dataKey: xKey,
               scaleType: 'band',
               width: yAxisWidth,
-              valueFormatter: (v: string) => truncate(String(v ?? ''), Math.floor(yAxisWidth / 7)),
+              // Only the axis is short of room: the tooltip shows the whole name.
+              valueFormatter: (v: string, context) => {
+                const name = String(v ?? '')
+                if (context.location !== 'tick') return name
+                const max = Math.floor(yAxisWidth / 7)
+                // At most 13 on a phone, or the chart would cut the end again to fit the column.
+                return phone ? truncateMiddle(name, Math.min(max, 13)) : truncate(name, max)
+              },
             }]}
             xAxis={[{ valueFormatter: fmtVal }]}
             series={yKeys.map((key, i) => ({
@@ -95,7 +109,8 @@ export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps)
           xAxis={[{
             dataKey: xKey,
             scaleType: 'band',
-            valueFormatter: (v: string) => truncate(String(v ?? ''), 16),
+            valueFormatter: (v: string, context) =>
+              context.location === 'tick' ? truncate(String(v ?? ''), 16) : String(v ?? ''),
           }]}
           yAxis={[{ valueFormatter: fmtVal, width: 52 }]}
           series={yKeys.map((key, i) => ({
