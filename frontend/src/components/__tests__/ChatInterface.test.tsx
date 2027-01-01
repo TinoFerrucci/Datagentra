@@ -1004,8 +1004,8 @@ function mountChat(initial: ChatMessage[]) {
       target: { closest: (asked: string) => (asked === selector ? {} : null) },
     }))
 
-  const wheel = (deltaY: number, deltaX = 0, ctrlKey = false, target: object = view) =>
-    fire(() => container().props.onWheel({ deltaY, deltaX, ctrlKey, target, currentTarget: view }))
+  const wheel = (deltaY: number, deltaX = 0, ctrlKey = false, target: object = view, shiftKey = false) =>
+    fire(() => container().props.onWheel({ deltaY, deltaX, ctrlKey, shiftKey, target, currentTarget: view }))
 
   const press = (key: string, shiftKey = false, target: object = view) =>
     fire(() => container().props.onKeyDown({ key, shiftKey, target, currentTarget: view }))
@@ -1034,6 +1034,7 @@ function mountChat(initial: ChatMessage[]) {
 
   // The message that gets the focus when the button goes away.
   const latest = () => findElement(tree, (element) => element.props.role === 'article' && Boolean(element.ref))
+  const textarea = () => findElement(tree, (element) => element.type === 'textarea')
 
   const anchoring = () => !String(container().props.className).includes('[overflow-anchor:none]')
 
@@ -1056,7 +1057,7 @@ function mountChat(initial: ChatMessage[]) {
   scrollTo(1500)
   scrollIntoView.mockClear()
   const jump = () => fire(jumpButton()!.props.onClick)
-  return { render, scrollTo, resize, click, wheel, press, touch, scrollbar, scrollbarDown, drag, latest, anchoring, container, focusButton, scrollViewTo, scrollIntoView, focus, jumpButton, jump, view, content, observed }
+  return { render, scrollTo, resize, click, wheel, press, touch, scrollbar, scrollbarDown, drag, latest, textarea, anchoring, container, focusButton, scrollViewTo, scrollIntoView, focus, jumpButton, jump, view, content, observed }
 }
 
 afterEach(() => {
@@ -1325,6 +1326,23 @@ it('compares a scroll with the position that a change of size left', () => {
   expect(chat.jumpButton()).toBeDefined()
 })
 
+it('restores the scroll that measuring the composer clamped from the end', () => {
+  const chat = mountChat(answer('One'))
+  const composer = {
+    style: {} as Record<string, string>,
+    get scrollHeight() {
+      chat.view.scrollTop = 1460
+      return 72
+    },
+  }
+
+  chat.textarea()!.props.onInput({ currentTarget: composer })
+  chat.render(answer('One two'))
+
+  expect(chat.view.scrollTop).toBe(1500)
+  expect(chat.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth' })
+})
+
 // A node inside a box of a message that is this far down, by default one with its own scroll.
 const inside = (chat: ReturnType<typeof mountChat>, scrollTop: number, box: object = {}) => ({
   scrollTop: 0,
@@ -1359,6 +1377,34 @@ it('keeps following while one wheel gesture takes a table down and back to its t
   chat.render(answer('One two'))
 
   expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it('keeps following when the wheel moves a scrolled table with overflow-y scroll', () => {
+  const chat = goingDown()
+
+  chat.wheel(-40, 0, false, inside(chat, 40, { overflowY: 'scroll' }))
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it('stops following when a finger drags up in short steps', () => {
+  const chat = goingDown()
+  const at = (clientY: number) => ({
+    touches: [{ clientX: 100, clientY }],
+    target: chat.view,
+    currentTarget: chat.view,
+  })
+
+  chat.container().props.onTouchStart(at(100))
+  for (const clientY of [104, 108, 112, 116]) {
+    chat.container().props.onTouchMove(at(clientY))
+  }
+  chat.scrollTo(920)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeDefined()
 })
 
 it('keeps following while one finger takes a table down and back to its top', () => {
@@ -1415,6 +1461,17 @@ it('keeps following a person who presses Shift and space on a button', () => {
   chat.render(answer('One two'))
 
   expect(chat.scrollIntoView).toHaveBeenCalled()
+})
+
+it.each(['ArrowUp', 'PageUp', 'Home'])('stops following when %s is pressed on a button', (key) => {
+  const chat = goingDown()
+
+  chat.press(key, false, { scrollTop: 0, parentElement: chat.view, closest: (asked: string) => (asked === 'button' ? {} : null) })
+  chat.scrollTo(920)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeDefined()
 })
 
 it.each<[string, [number, number]]>([
@@ -1486,9 +1543,21 @@ it.each<[string, (chat: ReturnType<typeof mountChat>) => void]>([
   expect(chat.jumpButton()).toBeUndefined()
 })
 
+it('forgets a scrollbar press released outside before the next scroll', () => {
+  const chat = goingDown()
+
+  chat.drag('Pointer', {}, { buttons: 0 })
+  chat.scrollTo(920)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
 it.each<[string, (chat: ReturnType<typeof mountChat>) => void]>([
   ['wheels down', (chat) => chat.wheel(40)],
   ['swipes sideways', (chat) => chat.wheel(-2, 40)],
+  ['scrolls sideways with Shift and the wheel', (chat) => chat.wheel(-40, 0, false, chat.view, true)],
   ['zooms with the wheel', (chat) => chat.wheel(-40, 0, true)],
   ['presses the down arrow', (chat) => chat.press('ArrowDown')],
   ['presses space', (chat) => chat.press(' ')],
