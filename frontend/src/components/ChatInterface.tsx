@@ -441,6 +441,25 @@ function AgentMessage({ message }: { message: ChatMessage }) {
   )
 }
 
+// Whether a box between the target and the view takes the gesture instead of the view.
+function takenInside(target: EventTarget, view: Element, takes: (box: Element) => boolean) {
+  for (let node = target as Element | null; node && node !== view; node = node.parentElement) {
+    if (takes(node)) return true
+  }
+  return false
+}
+
+// A key moves a box while it has somewhere to go up to.
+const isScrolledDown = (box: Element) => box.scrollTop > 0
+
+// A wheel or a finger stays with the box it started in, even once that box is back at its top.
+// If the browser passes it on to the view, the scroll of the view tells.
+const hasOwnScroll = (box: Element) =>
+  box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY)
+
+// A tap slides a few pixels, which scrolls nothing.
+const TOUCH_SLOP_PX = 10
+
 export function ChatInterface({
   messages,
   isLoading,
@@ -465,15 +484,13 @@ export function ChatInterface({
   const jumpRef = useRef<HTMLButtonElement>(null)
   const touchRef = useRef<{ x: number; y: number } | null>(null)
   const scrollbarDragRef = useRef<{ y: number; moved: boolean } | null>(null)
-  const layoutChangedRef = useRef(false)
   const seenMessagesRef = useRef<ChatMessage[]>([])
   const [showJump, setShowJump] = useState(false)
-
-  if (messages !== seenMessagesRef.current) layoutChangedRef.current = true
 
   useEffect(() => {
     if (startsOver(seenMessagesRef.current, messages)) {
       followingRef.current = true
+      scrollbarDragRef.current = null
       passFocus(jumpRef.current, latestRef.current)
       setShowJump(false)
     }
@@ -507,9 +524,7 @@ export function ChatInterface({
       scrollbarDragRef.current.moved = true
       followingRef.current = false
     }
-    const layoutChanged = layoutChangedRef.current
-    layoutChangedRef.current = false
-    followingRef.current = shouldFollow(followingRef.current, lastViewRef.current, e.currentTarget, layoutChanged)
+    followingRef.current = shouldFollow(followingRef.current, lastViewRef.current, e.currentTarget)
     lastViewRef.current = positionOf(e.currentTarget)
     if (followingRef.current) passFocus(jumpRef.current, latestRef.current)
     setShowJump(!followingRef.current)
@@ -517,12 +532,19 @@ export function ChatInterface({
 
   // The browser stops its smooth scroll by itself on these, and the next scroll shows the button.
   const handleScrollIntent = (e: React.WheelEvent<HTMLDivElement> | React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.currentTarget.scrollTop > 0 && asksToGoUp(e)) followingRef.current = false
+    const view = e.currentTarget
+    if (view.scrollTop <= 0 || !asksToGoUp(e)) return
+    if (takenInside(e.target, view, 'key' in e ? isScrolledDown : hasOwnScroll)) return
+    // Space on a button presses it and scrolls nothing.
+    if ('key' in e && e.key === ' ' && (e.target as Element).closest('button')) return
+    followingRef.current = false
   }
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     const touch = e.touches[0]
-    touchRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null
+    touchRef.current = touch && !takenInside(e.target, e.currentTarget, hasOwnScroll)
+      ? { x: touch.clientX, y: touch.clientY }
+      : null
   }
 
   // A finger moving down pulls the view up, even if the smooth scroll moved it further down between events.
@@ -532,6 +554,7 @@ export function ChatInterface({
     if (!touch || !last) return
     const dx = touch.clientX - last.x
     const dy = touch.clientY - last.y
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < TOUCH_SLOP_PX) return
     touchRef.current = { x: touch.clientX, y: touch.clientY }
     if (e.currentTarget.scrollTop > 0 && dy > Math.abs(dx)) followingRef.current = false
   }
@@ -544,7 +567,7 @@ export function ChatInterface({
   const handleScrollbarDown = (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
     if ('pointerType' in e && e.pointerType !== 'mouse') return
     const view = e.currentTarget
-    if (e.target !== view) return
+    if (e.button !== 0 || e.target !== view) return
     if (e.clientX >= view.getBoundingClientRect().right - 24) {
       scrollbarDragRef.current = { y: e.clientY, moved: false }
     }
@@ -553,6 +576,11 @@ export function ChatInterface({
   const handleScrollbarMove = (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
     const drag = scrollbarDragRef.current
     if (!drag) return
+    // The button can be released outside the view, which then never hears of it.
+    if (!(e.buttons & 1)) {
+      scrollbarDragRef.current = null
+      return
+    }
     if (e.clientY < drag.y && e.currentTarget.scrollTop > 0) followingRef.current = false
     drag.y = e.clientY
     drag.moved = true
@@ -573,6 +601,7 @@ export function ChatInterface({
 
   const jumpToLatest = () => {
     followingRef.current = true
+    scrollbarDragRef.current = null
     setShowJump(false)
     // The button goes away, so the focus moves to what the person came to read.
     latestRef.current?.focus({ preventScroll: true })
@@ -656,7 +685,8 @@ export function ChatInterface({
       {/* Messages */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto"
+        // While following, the browser must not move the view to keep the visible text in place.
+        className={cn('flex-1 overflow-y-auto', !showJump && '[overflow-anchor:none]')}
         onScroll={handleScroll}
         onWheel={handleScrollIntent}
         onKeyDown={handleScrollIntent}

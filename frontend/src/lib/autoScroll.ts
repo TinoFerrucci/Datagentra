@@ -14,13 +14,12 @@ export function shouldFollow(
   following: boolean,
   previous: ViewPosition,
   next: ViewPosition,
-  layoutChanged = false,
 ): boolean {
   const end = ({ scrollHeight, clientHeight }: ViewPosition) => scrollHeight - clientHeight
   if (end(next) - next.scrollTop <= NEAR_BOTTOM_PX) return true
-  // The app only scrolls down. The view also goes up on its own to keep the visible text in
-  // place when its end changes or when a response grows below while the text above shrinks.
-  return following && (layoutChanged || next.scrollTop >= previous.scrollTop || end(next) !== end(previous))
+  // The app only scrolls down, and the browser does not anchor the view while it follows,
+  // so on its own the view only goes up when its end does.
+  return following && (next.scrollTop >= previous.scrollTop || end(next) < end(previous))
 }
 
 /** Whether a wheel turn or a key asks to go up, which the position alone cannot tell during a smooth scroll. */
