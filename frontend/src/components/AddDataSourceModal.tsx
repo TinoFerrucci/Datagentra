@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react'
-import type { FormEvent } from 'react'
+import type { FormEvent, KeyboardEvent } from 'react'
 import { useDropzone } from 'react-dropzone'
 import {
   X, Database, Loader2, CheckCircle2, AlertCircle,
@@ -7,6 +7,7 @@ import {
   ChevronDown, ChevronUp, HardDrive,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Modal } from '@/components/Modal'
 import { CsvSeparatorQuestion } from '@/hooks/useDatagentra'
 import type { CsvSeparatorOption, CsvUploadOptions, ExternalConnection, UploadResult } from '@/hooks/useDatagentra'
 
@@ -56,10 +57,10 @@ export function AddDataSourceModal({
   const [applying, setApplying] = useState(false)
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/20 dark:bg-black/55 backdrop-blur-[2px]">
+    <Modal titleId="add-data-source-title" onClose={applying ? undefined : onClose} fallbackFocusId="connect-database">
       <div className="w-full max-w-lg bg-card border border-border rounded-xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-          <h2 className="min-w-0 truncate font-semibold text-base tracking-tight">
+          <h2 id="add-data-source-title" className="min-w-0 truncate font-semibold text-base tracking-tight">
             {replaces ? `Replace ${replaces.name}` : 'Add data source'}
           </h2>
           <button
@@ -113,7 +114,7 @@ export function AddDataSourceModal({
           {(tab === 'postgres' || tab === 'mysql') && <RemoteTab dbType={tab} onConnect={onConnect} onSwitchSource={onSwitchSource} />}
         </div>
       </div>
-    </div>
+    </Modal>
   )
 }
 
@@ -345,7 +346,7 @@ function LocalTab({
               type="text"
               value={correction}
               onChange={(event) => setCorrection(event.target.value)}
-              disabled={applying || step === 'confirming'}
+              readOnly={applying || step === 'confirming'}
               className={cn(INPUT_CLASS, 'min-w-0 font-sans')}
             />
             <button
@@ -542,10 +543,19 @@ function ColumnRow({
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(name)
   const [loading, setLoading] = useState(false)
+  const [cancelled, setCancelled] = useState(false)
+
+  // Closes the field without renaming, and gives the focus back to the pencil that opened it.
+  const cancelRename = () => {
+    setCancelled(true)
+    setEditing(false)
+    setDraft(name)
+  }
 
   const commitRename = async () => {
+    if (loading) return
     const trimmed = draft.trim()
-    if (!trimmed || trimmed === name) { setEditing(false); setDraft(name); return }
+    if (!trimmed || trimmed === name) { cancelRename(); return }
     setLoading(true)
     try {
       await onRename(name, trimmed)
@@ -569,29 +579,36 @@ function ColumnRow({
     }
   }
 
+  // Escape cancels only this rename, from the field or from its two buttons.
+  const cancelOnEscape = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return
+    // Used up here, so the window stays open.
+    e.stopPropagation()
+    cancelRename()
+  }
+
   return (
     <div className="flex items-center gap-2 px-3 py-2 text-xs group bg-background">
       {editing ? (
-        <div className="flex items-center gap-1 flex-1 min-w-0">
+        <div className="flex items-center gap-1 flex-1 min-w-0" onKeyDown={cancelOnEscape}>
           <input
+            aria-label={`New name for ${name}`}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') commitRename()
-              if (e.key === 'Escape') {
-                e.stopPropagation()
-                setEditing(false)
-                setDraft(name)
-              }
+              // The focus may move to the pencil during this key, and Enter would press it.
+              if (e.key === 'Enter') { e.preventDefault(); commitRename() }
+              cancelOnEscape(e)
             }}
             className="flex-1 min-w-0 bg-transparent border-b border-accent outline-none font-mono text-sm"
             autoFocus
-            disabled={loading}
+            // Not disabled while renaming: losing the focus, Escape would close the window.
+            readOnly={loading}
           />
-          <button onClick={commitRename} disabled={loading} title="Confirm rename" aria-label="Confirm rename" className="text-accent hover:text-accent/80 flex-shrink-0">
+          <button onClick={commitRename} aria-disabled={loading} title="Confirm rename" aria-label="Confirm rename" className="text-accent hover:text-accent/80 flex-shrink-0">
             {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
           </button>
-          <button onClick={() => { setEditing(false); setDraft(name) }} title="Cancel rename" aria-label="Cancel rename" className="text-muted-foreground hover:text-foreground flex-shrink-0">
+          <button onClick={cancelRename} title="Cancel rename" aria-label="Cancel rename" className="text-muted-foreground hover:text-foreground flex-shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -609,6 +626,7 @@ function ColumnRow({
               onClick={() => { setEditing(true); setDraft(name) }}
               title="Rename column"
               aria-label="Rename column"
+              autoFocus={cancelled}
               className="p-0.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted"
             >
               <Pencil className="w-3 h-3" />
@@ -704,8 +722,9 @@ function RemoteTab({
 
   const canConnect = host.trim() && database.trim() && user.trim()
 
-  const handleConnect = async () => {
-    if (!canConnect) return
+  const handleConnect = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!canConnect || connecting) return
     setConnecting(true)
     setError(null)
     try {
@@ -739,19 +758,21 @@ function RemoteTab({
   }
 
   return (
-    <div className="p-5 space-y-4">
+    <form onSubmit={handleConnect} className="p-5 space-y-4">
       <div className="grid grid-cols-3 gap-3">
         <div className="col-span-2 space-y-2">
-          <label className="text-sm font-medium">Host</label>
+          <label htmlFor="db-host" className="text-sm font-medium">Host</label>
           <input
+            id="db-host"
             type="text" value={host} onChange={(e) => setHost(e.target.value)}
             placeholder="localhost"
             className={INPUT_CLASS}
           />
         </div>
         <div className="space-y-2">
-          <label className="text-sm font-medium">Port</label>
+          <label htmlFor="db-port" className="text-sm font-medium">Port</label>
           <input
+            id="db-port"
             type="number" value={port} onChange={(e) => setPort(Number(e.target.value))}
             className={INPUT_CLASS}
           />
@@ -759,8 +780,9 @@ function RemoteTab({
       </div>
 
       <div className="space-y-2">
-        <label className="text-sm font-medium">Database</label>
+        <label htmlFor="db-database" className="text-sm font-medium">Database</label>
         <input
+          id="db-database"
           type="text" value={database} onChange={(e) => setDatabase(e.target.value)}
           placeholder="my_database"
           className={INPUT_CLASS}
@@ -769,16 +791,18 @@ function RemoteTab({
 
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-2">
-          <label className="text-sm font-medium">User</label>
+          <label htmlFor="db-user" className="text-sm font-medium">User</label>
           <input
+            id="db-user"
             type="text" value={user} onChange={(e) => setUser(e.target.value)}
             placeholder="root"
             className={INPUT_CLASS}
           />
         </div>
         <div className="space-y-2">
-          <label className="text-sm font-medium">Password</label>
+          <label htmlFor="db-password" className="text-sm font-medium">Password</label>
           <input
+            id="db-password"
             type="password" value={password} onChange={(e) => setPassword(e.target.value)}
             placeholder="••••••••"
             className={INPUT_CLASS}
@@ -787,10 +811,11 @@ function RemoteTab({
       </div>
 
       <div className="space-y-2">
-        <label className="text-sm font-medium">
+        <label htmlFor="db-name" className="text-sm font-medium">
           Display name <span className="text-muted-foreground font-normal">(optional)</span>
         </label>
         <input
+          id="db-name"
           type="text" value={name} onChange={(e) => setName(e.target.value)}
           placeholder="e.g. Production DB"
           className={cn(INPUT_CLASS, 'font-sans')}
@@ -798,15 +823,17 @@ function RemoteTab({
       </div>
 
       {error && (
-        <div className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+        <div role="alert" className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
           <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       <button
-        onClick={handleConnect}
-        disabled={!canConnect || connecting}
+        type="submit"
+        disabled={!canConnect}
+        // Not disabled while connecting, so it keeps the focus; handleConnect does not send twice.
+        aria-disabled={connecting}
         className={cn(
           'w-full px-5 py-2.5 rounded-lg text-sm font-medium transition-colors active:scale-[0.98] flex items-center justify-center gap-2',
           canConnect && !connecting
@@ -816,6 +843,6 @@ function RemoteTab({
       >
         {connecting ? <><Loader2 className="w-4 h-4 animate-spin" /> Connecting...</> : 'Connect'}
       </button>
-    </div>
+    </form>
   )
 }

@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { X, Cpu, Bot, Eye, EyeOff, CheckCircle2, Loader2, AlertTriangle, Wifi, WifiOff, RefreshCw } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Modal } from '@/components/Modal'
 import type { SetupStatus } from '@/hooks/useDatagentra'
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
@@ -134,6 +135,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
   }
 
   const handleSave = async () => {
+    if (saving) return
     setSaving(true)
     setError(null)
     try {
@@ -164,11 +166,11 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
       : ollamaRunning === true && !!selectedOllamaModel
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/20 dark:bg-black/55 backdrop-blur-[2px]">
+    <Modal titleId="settings-title" onClose={onClose}>
       <div className="w-full max-w-md bg-card border border-border rounded-xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-          <h2 className="font-semibold text-base tracking-tight">LLM settings</h2>
+          <h2 id="settings-title" className="font-semibold text-base tracking-tight">LLM settings</h2>
           <button
             onClick={onClose}
             title="Close"
@@ -182,10 +184,11 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
         <div className="px-5 py-5 space-y-5 max-h-[80vh] overflow-y-auto">
           {/* Provider toggle */}
           <div className="space-y-2">
-            <label className="text-sm font-medium">Provider</label>
-            <div className="grid grid-cols-2 gap-2">
+            <span id="settings-provider-label" className="text-sm font-medium">Provider</span>
+            <div role="group" aria-labelledby="settings-provider-label" className="grid grid-cols-2 gap-2">
               <button
                 onClick={() => setProvider('openai')}
+                aria-pressed={provider === 'openai'}
                 className={cn(
                   'flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-sm font-medium transition-colors',
                   provider === 'openai'
@@ -198,6 +201,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               </button>
               <button
                 onClick={() => setProvider('ollama')}
+                aria-pressed={provider === 'ollama'}
                 className={cn(
                   'flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-sm font-medium transition-colors',
                   provider === 'ollama'
@@ -216,7 +220,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
             <div className="space-y-4">
               {/* API Key input */}
               <div className="space-y-2">
-                <label className="text-sm font-medium">
+                <label htmlFor="settings-api-key" className="text-sm font-medium">
                   {current?.provider === 'openai'
                     ? 'New API key (optional — enter to change)'
                     : 'API key'}
@@ -226,6 +230,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                   keyError && 'border-destructive'
                 )}>
                   <input
+                    id="settings-api-key"
                     type={showKey ? 'text' : 'password'}
                     value={apiKey}
                     onChange={(e) => handleKeyChange(e.target.value)}
@@ -242,7 +247,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
                     {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-                {keyError && <p className="text-xs text-destructive">{keyError}</p>}
+                {keyError && <p role="alert" className="text-xs text-destructive">{keyError}</p>}
               </div>
 
               {/* Validate button — only when a new key is being entered */}
@@ -274,18 +279,19 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               {openaiModels !== null && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <label className="text-sm font-medium">Model</label>
+                    <span id="settings-model-label" className="text-sm font-medium">Model</span>
                     {apiKey.trim() && (
                       <span className="text-xs text-accent font-medium flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" /> Key validated
                       </span>
                     )}
                   </div>
-                  <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  <div role="group" aria-labelledby="settings-model-label" className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
                     {openaiModels.map((m) => (
                       <button
                         key={m.id}
                         onClick={() => setSelectedOpenaiModel(m.id)}
+                        aria-pressed={selectedOpenaiModel === m.id}
                         className={cn(
                           'w-full flex items-center justify-between rounded-lg border px-4 py-2.5 text-sm transition-colors text-left',
                           selectedOpenaiModel === m.id
@@ -314,7 +320,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               )}>
                 {checkingOllama ? <Loader2 className="w-4 h-4 animate-spin" /> :
                  ollamaRunning ? <Wifi className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
-                <span className="flex-1">
+                <span role="status" className="flex-1">
                   {checkingOllama ? 'Checking...' :
                    ollamaRunning ? `${ollamaModels.length} model${ollamaModels.length !== 1 ? 's' : ''} available` :
                    'Ollama not reachable'}
@@ -331,11 +337,12 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
               </div>
 
               {ollamaRunning && ollamaModels.length > 0 && (
-                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                <div role="group" aria-label="Model" className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
                   {ollamaModels.map((m) => (
                     <button
                       key={m.name}
                       onClick={() => setSelectedOllamaModel(m.name)}
+                      aria-pressed={selectedOllamaModel === m.name}
                       className={cn(
                         'w-full flex items-center justify-between rounded-lg border px-4 py-2.5 text-sm transition-colors text-left',
                         selectedOllamaModel === m.name
@@ -360,7 +367,7 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
           )}
 
           {error && (
-            <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+            <div role="alert" className="rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
               {error}
             </div>
           )}
@@ -376,7 +383,9 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
           </button>
           <button
             onClick={handleSave}
-            disabled={!canSave || saving}
+            disabled={!canSave}
+            // Not disabled while saving, so it keeps the focus; handleSave does not save twice.
+            aria-disabled={saving}
             className={cn(
               'px-5 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-2 active:scale-[0.98]',
               canSave && !saving
@@ -394,6 +403,6 @@ export function SettingsModal({ current, onSave, onClose }: SettingsModalProps) 
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   )
 }

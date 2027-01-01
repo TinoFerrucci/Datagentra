@@ -3,7 +3,15 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { AddDataSourceModal } from '@/components/AddDataSourceModal'
 import { useDatagentra } from '@/hooks/useDatagentra'
 
-const { slots, cursor, dropzone, clicks, editName, correction } = vi.hoisted(() => ({
+type KeyEvent = { key: string; preventDefault: () => void; stopPropagation: () => void }
+
+const { slots, cursor, dropzone, clicks, editName, correction, keys } = vi.hoisted(() => ({
+  // What hears a key in the window, in the row of a rename and in its field.
+  keys: {
+    dialog: undefined as ((event: KeyEvent) => void) | undefined,
+    row: undefined as ((event: KeyEvent) => void) | undefined,
+    field: undefined as ((event: KeyEvent) => void) | undefined,
+  },
   slots: [] as unknown[],
   cursor: { index: 0 },
   dropzone: vi.fn<(options: { onDrop: (files: File[]) => Promise<void> }) => void>(),
@@ -48,7 +56,11 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
         onSubmit?: typeof correction.submit
         'aria-expanded'?: boolean
         'aria-label'?: string
+        onKeyDown?: typeof keys.field
       }
+      if (args[0] === 'dialog') keys.dialog = props.onKeyDown
+      if (args[0] === 'div' && props.onKeyDown) keys.row = props.onKeyDown
+      if (args[0] === 'input' && props.onKeyDown) keys.field = props.onKeyDown
       if (args[0] === 'button') {
         const { children, onClick, 'aria-label': label } = props
         // A button with a spinner has its text as the last child.
@@ -67,12 +79,12 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   }
 })
 
-function UploadDialog({ replaces }: { replaces?: { id: string; name: string } }) {
+function UploadDialog({ replaces, onClose = () => {} }: { replaces?: { id: string; name: string }; onClose?: () => void }) {
   const upload = useDatagentra()
   return (
     <AddDataSourceModal
       replaces={replaces}
-      onClose={() => {}}
+      onClose={onClose}
       onConnect={upload.connectDatabase}
       onSwitchSource={upload.switchDataSource}
       onUpload={upload.uploadFile}
@@ -84,13 +96,15 @@ function UploadDialog({ replaces }: { replaces?: { id: string; name: string } })
   )
 }
 
-function render(replaces?: { id: string; name: string }) {
+function render(replaces?: { id: string; name: string }, onClose?: () => void) {
   cursor.index = 0
+  keys.row = undefined
+  keys.field = undefined
   clicks.clear()
   editName.current = undefined
   correction.change = undefined
   correction.submit = undefined
-  return renderToStaticMarkup(<UploadDialog replaces={replaces} />)
+  return renderToStaticMarkup(<UploadDialog replaces={replaces} onClose={onClose} />)
 }
 
 afterEach(() => {
@@ -388,6 +402,10 @@ it.each(['csv', 'xlsx'])('applies a correction to an uploaded %s and refreshes t
   const pending = correction.submit!({ preventDefault: vi.fn() })
   const applying = render()
   expect(applying).toContain('Applying…')
+  // The field has the focus when Enter sends it: disabled, it would lose it.
+  const field = applying.match(/<input id="upload-correction"[^>]*>/)![0]
+  expect(field).toContain('readonly=""')
+  expect(field).not.toContain('disabled=""')
   expect(applying).toMatch(/<fieldset[^>]*disabled=""[^>]*>[\s\S]*?aria-label="Rename column"[\s\S]*?aria-label="Delete column"/)
   expect(applying).toMatch(/<button[^>]*disabled=""[^>]*>Cancel<\/button>/)
   expect(applying).toMatch(/<button[^>]*disabled=""[^>]*>Use this source<\/button>/)
@@ -467,4 +485,107 @@ it.each(['rename', 'drop'])('keeps Apply disabled while a column %s is pending',
   finish(Response.json(uploaded))
   await pending
   expect(render()).not.toMatch(disabledApply)
+})
+
+const keyEvent = (key: string) => ({ key, preventDefault: vi.fn(), stopPropagation: vi.fn() })
+
+it('does not close with Escape while a correction is being applied', async () => {
+  let finish: (response: Response) => void = () => {}
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url).pathname
+    if (path === '/api/upload/fix') return new Promise<Response>((resolve) => { finish = resolve })
+    return Response.json(path === '/api/upload'
+      ? { session_id: 'csv-preview', source_type: 'csv', filename: 'data.csv', columns_info: { a: { dtype: 'INT', null_pct: 0 } }, preview_rows: [] }
+      : { sources: [], active: null })
+  }))
+  vi.useFakeTimers()
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([new File(['a\n1\n'], 'data.csv')])
+  render()
+  correction.change!({ target: { value: 'Drop a' } })
+  render()
+  const pending = correction.submit!({ preventDefault: vi.fn() })
+  const onClose = vi.fn()
+  render(undefined, onClose)
+  keys.dialog!(keyEvent('Escape'))
+  expect(onClose).not.toHaveBeenCalled()
+
+  finish(Response.json({ detail: 'No correction.' }, { status: 422 }))
+  await pending
+  render(undefined, onClose)
+  keys.dialog!(keyEvent('Escape'))
+  expect(onClose).toHaveBeenCalledOnce()
+})
+
+it.each(['field', 'button'])('keeps the focus on a rename sent from the %s, so Escape cancels only the rename', async (sentFrom) => {
+  let finish: (response: Response) => void = () => {}
+  const fetchData = vi.fn(async (url: string) => {
+    const path = new URL(url).pathname
+    if (path === '/api/upload/rename-column') return new Promise<Response>((resolve) => { finish = resolve })
+    return Response.json(path === '/api/upload'
+      ? { session_id: 'csv-preview', source_type: 'csv', filename: 'data.csv', columns_info: { a: { dtype: 'INT', null_pct: 0 }, b: { dtype: 'INT', null_pct: 0 } }, preview_rows: [] }
+      : { sources: [], active: null })
+  })
+  vi.stubGlobal('fetch', fetchData)
+  vi.useFakeTimers()
+  const onClose = vi.fn()
+  const confirm = () => sentFrom === 'field' ? keys.field!(keyEvent('Enter')) : clicks.get('Confirm rename')!()
+  // A disabled control loses the focus to the page, and Escape would then close the window.
+  const expectFocusable = (html: string) => {
+    expect(html.match(/<input[^>]*aria-label="New name for b"[^>]*>/)![0]).not.toContain('disabled=""')
+    expect(html.match(/<button[^>]*aria-label="Confirm rename"[^>]*>/)![0]).not.toContain('disabled=""')
+  }
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([new File(['a,b\n1,2\n'], 'data.csv')])
+  render()
+  // The last of the two columns, b.
+  clicks.get('Rename column')!()
+  render()
+  editName.current!({ target: { value: 'a' } })
+  render()
+  confirm()
+  const pending = render()
+  expectFocusable(pending)
+  expect(pending).toMatch(/<input[^>]*aria-label="New name for b"[^>]*readonly=""/)
+  expect(pending).toMatch(/<button[^>]*aria-disabled="true"[^>]*aria-label="Confirm rename"/)
+  confirm()
+  expect(fetchData.mock.calls.filter(([url]) => new URL(url).pathname === '/api/upload/rename-column')).toHaveLength(1)
+
+  finish(Response.json({ detail: 'A column named a already exists.' }, { status: 422 }))
+  await vi.waitFor(() => expect(render()).toContain('A column named a already exists.'))
+  expectFocusable(render(undefined, onClose))
+
+  // Escape from the field, or from the button, which the row hears.
+  const event = keyEvent('Escape')
+  const handler = sentFrom === 'field' ? keys.field! : keys.row!
+  handler(event)
+  // Stopped there, so the window does not hear it.
+  expect(event.stopPropagation).toHaveBeenCalledOnce()
+  expect(onClose).not.toHaveBeenCalled()
+  expect(render()).not.toContain('New name for b')
+})
+
+it.each(['Escape', 'Cancel rename', 'Enter with the same name'])('gives the focus back to the pencil of the column after %s', async (way) => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(new URL(url).pathname === '/api/upload'
+    ? { session_id: 'csv-preview', source_type: 'csv', filename: 'data.csv', columns_info: { a: { dtype: 'INT', null_pct: 0 }, b: { dtype: 'INT', null_pct: 0 } }, preview_rows: [] }
+    : { sources: [], active: null })))
+  vi.useFakeTimers()
+  // Whether the pencil of each column takes the focus when it shows up.
+  const pencils = (html: string) => [...html.matchAll(/<button[^>]*aria-label="Rename column"[^>]*>/g)].map(([tag]) => tag.includes('autofocus=""'))
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([new File(['a,b\n1,2\n'], 'data.csv')])
+  expect(pencils(render())).toEqual([false, false])
+  // The last of the two columns, b.
+  clicks.get('Rename column')!()
+  render()
+  const event = keyEvent('Enter')
+  if (way === 'Cancel rename') clicks.get('Cancel rename')!()
+  else keys.field!(way === 'Escape' ? keyEvent('Escape') : event)
+
+  expect(pencils(render())).toEqual([false, true])
+  // The key is used up: the pencil has the focus by then, and Enter would press it and reopen the field.
+  expect(event.preventDefault).toHaveBeenCalledTimes(way === 'Enter with the same name' ? 1 : 0)
 })

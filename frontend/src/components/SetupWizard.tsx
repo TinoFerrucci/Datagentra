@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { Bot, Cpu, Wifi, WifiOff, RefreshCw, AlertTriangle, CheckCircle2, Eye, EyeOff, ChevronRight, ChevronLeft, Loader2 } from 'lucide-react'
 import logoUrl from '../../statics/logo.png'
 import { cn } from '@/lib/utils'
+import { Modal } from '@/components/Modal'
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
@@ -88,7 +89,7 @@ function OllamaStep({
         ) : (
           <WifiOff className="w-4 h-4" />
         )}
-        <span className="flex-1">
+        <span role="status" className="flex-1">
           {checking ? 'Checking Ollama...' :
            ollamaRunning ? `Ollama is running — ${models.length} model${models.length !== 1 ? 's' : ''} available` :
            'Ollama is not running or not reachable'}
@@ -131,12 +132,13 @@ function OllamaStep({
       {/* Model list */}
       {ollamaRunning && models.length > 0 && (
         <div className="space-y-2">
-          <p className="text-sm font-medium">Select a model</p>
-          <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+          <p id="setup-models-label" className="text-sm font-medium">Select a model</p>
+          <div role="group" aria-labelledby="setup-models-label" className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
             {models.map((m) => (
               <button
                 key={m.name}
                 onClick={() => setSelected(m.name)}
+                aria-pressed={selected === m.name}
                 className={cn(
                   'w-full flex items-center justify-between rounded-lg border px-4 py-3 text-sm transition-colors text-left',
                   selected === m.name
@@ -242,12 +244,13 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
     <div className="space-y-5">
       {/* API Key input */}
       <div className="space-y-2">
-        <label className="text-sm font-medium">OpenAI API key</label>
+        <label htmlFor="setup-api-key" className="text-sm font-medium">OpenAI API key</label>
         <div className={cn(
           'flex gap-2 items-center rounded-lg border border-border bg-card px-3 py-2.5 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 transition-colors',
           keyError && 'border-destructive'
         )}>
           <input
+            id="setup-api-key"
             type={showKey ? 'text' : 'password'}
             value={apiKey}
             onChange={(e) => handleKeyChange(e.target.value)}
@@ -266,7 +269,7 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
           </button>
         </div>
         {keyError ? (
-          <p className="text-xs text-destructive">{keyError}</p>
+          <p role="alert" className="text-xs text-destructive">{keyError}</p>
         ) : (
           <p className="text-xs text-muted-foreground">
             Get your key at{' '}
@@ -303,11 +306,12 @@ function OpenAIStep({ onSelect }: { onSelect: (model: string, apiKey: string) =>
             Key valid — {models.length} models available
           </div>
 
-          <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+          <div role="group" aria-label="Select a model" className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
             {models.map((m) => (
               <button
                 key={m.id}
                 onClick={() => setSelected(m.id)}
+                aria-pressed={selected === m.id}
                 className={cn(
                   'w-full flex items-center justify-between rounded-lg border px-4 py-2.5 text-sm transition-colors text-left',
                   selected === m.id
@@ -362,13 +366,13 @@ export function SetupWizard({ onSave }: SetupWizardProps) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-foreground/20 dark:bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <Modal titleId="setup-title">
       <div className="w-full max-w-lg rounded-xl border border-border bg-card shadow-sm overflow-hidden">
         {/* Header */}
         <div className="px-6 pt-6 pb-5 border-b border-border">
           <div className="flex items-center gap-3 mb-2">
             <img src={logoUrl} alt="Datagentra" className="w-8 h-8 object-contain" />
-            <h1 className="text-lg font-semibold tracking-tight">Welcome to Datagentra</h1>
+            <h1 id="setup-title" className="text-lg font-semibold tracking-tight">Welcome to Datagentra</h1>
           </div>
           <p className="text-muted-foreground text-sm">
             {step === 'provider'
@@ -442,7 +446,7 @@ export function SetupWizard({ onSave }: SetupWizardProps) {
           )}
 
           {error && (
-            <div className="mt-4 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+            <div role="alert" className="mt-4 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">
               {error}
             </div>
           )}
@@ -461,6 +465,6 @@ export function SetupWizard({ onSave }: SetupWizardProps) {
           </div>
         )}
       </div>
-    </div>
+    </Modal>
   )
 }
