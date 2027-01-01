@@ -541,6 +541,7 @@ export default function App() {
                 Data sources
               </p>
               <button
+                id="connect-database"
                 onClick={() => setShowDBConnect(true)}
                 title="Connect database"
                 aria-label="Connect database"

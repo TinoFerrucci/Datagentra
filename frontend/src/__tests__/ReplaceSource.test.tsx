@@ -57,7 +57,8 @@ it('offers to replace an uploaded CSV from the list of sources, and only that on
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) })
 
-  render()
+  // Where the focus goes after a replacement, which removes the button that opened the window.
+  expect(render()).toMatch(/<button id="connect-database"[^>]*aria-label="Connect database"/)
   expect([...clicks.keys()].filter((label) => label.startsWith('Replace '))).toEqual(['Replace ventas.csv with a new CSV'])
   clicks.get('Replace ventas.csv with a new CSV')!()
 
