@@ -1,9 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 
 type Props = {
-  onClick?: (e: { stopPropagation: () => void }) => void
+  onClick?: (e: { detail?: number; stopPropagation: () => void }) => void
   onDoubleClick?: () => void
   autoFocus?: boolean
   inert?: string
@@ -18,6 +18,7 @@ const { slots, cursor, elements, effects, hook } = vi.hoisted(() => ({
   elements: [] as { type: unknown; props: unknown }[],
   hook: {
     conversations: [{ id: 'c1', title: 'Ventas' }],
+    dataSources: [{ id: 'csv', type: 'csv', name: 'ventas', active: false }],
     activeConversationId: null as string | null,
     setupStatus: null as { configured: boolean } | null,
     loadConversation: vi.fn(),
@@ -43,6 +44,12 @@ vi.mock('react', async (importOriginal) => ({
     return [slots[index], (next: unknown) => {
       slots[index] = typeof next === 'function' ? next(slots[index]) : next
     }]
+  },
+  // A ref keeps its object from one render to the next, as in React.
+  useRef: (initial: unknown) => {
+    const index = cursor.index++
+    if (index === slots.length) slots.push({ current: initial })
+    return slots[index]
   },
   useEffect: (effect: () => void | (() => void)) => { effects.push(effect) },
 }))
@@ -300,4 +307,82 @@ it.each([
   // Below the limit it starts closed again.
   resize(640)
   expect(classes(panel())).toContain('max-lg:hidden')
+})
+
+const row = () => props().find((p) => p.onDoubleClick)!
+
+// A click with the mouse or a finger, where detail counts the clicks in a row.
+function tapRow(detail: number) {
+  row().onClick!({ detail, stopPropagation: () => {} })
+  vi.advanceTimersByTime(100)
+  return render()
+}
+
+it.each([360, 640])('renames with a double click at %i px', (at) => {
+  open(at)
+  click(OPEN_SIDEBAR)
+  tapRow(1)
+  tapRow(2)
+  row().onDoubleClick!()
+  vi.runAllTimers()
+  render()
+  expect(elements.some((e) => e.type === 'input' && (e.props as { value?: string }).value === 'Ventas')).toBe(true)
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+})
+
+it('closes the sidebar shortly after a single click, once the chance of a second one is gone', () => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  tapRow(1)
+  expect(hook.loadConversation).toHaveBeenCalledWith('c1')
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+  vi.advanceTimersByTime(500)
+  render()
+  expect(classes(sidebar())).toContain('max-md:hidden')
+})
+
+it('keeps the sidebar open when the pencil is used right after a click on the row', () => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  tapRow(1)
+  click('Rename conversation')
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+})
+
+describe.each([
+  ['sidebar', OPEN_SIDEBAR, sidebar, 'max-md:hidden'],
+  ['panel', OPEN_PANEL, panel, 'max-lg:hidden'],
+])('with the %s open', (_, opener, box, hidden) => {
+  it.each([
+    ['settings', 'LLM settings', 'Close settings'],
+    ['add data source', 'Connect database', 'Close add data source'],
+    ['replace file', 'Replace ventas with a new CSV', 'Close add data source'],
+  ])('leaves it open when Escape is pressed under the %s dialog', (_, openDialog, closeDialog) => {
+    open(360)
+    click(opener)
+    // The fake page lets the button be used although the panel covers it.
+    click(openDialog)
+    press('Escape')
+    expect(classes(box())).not.toContain(hidden)
+
+    // The dialogs close through their own buttons, which the test renders too.
+    click(closeDialog)
+    press('Escape')
+    expect(classes(box())).toContain(hidden)
+  })
+})
+
+it.each([768, 800, 1023])('closes the panel with one Escape over a pending deletion at %i px', (at) => {
+  open(at)
+  click('Delete conversation')
+  expect(click(OPEN_PANEL)).not.toContain('Delete?')
+  press('Escape')
+  expect(classes(panel())).toContain('max-lg:hidden')
+})
+
+it('forgets a pending deletion when narrowing the window hides the sidebar', () => {
+  open(1280)
+  click('Delete conversation')
+  expect(resize(800)).toContain('Delete?')
+  expect(resize(640)).not.toContain('Delete?')
 })
