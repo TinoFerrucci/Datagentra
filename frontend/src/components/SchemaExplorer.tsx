@@ -1,5 +1,6 @@
-import { useState } from 'react'
-import { ChevronDown, ChevronRight, Table2, Rows3, Key, Link, GitFork } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { ChevronDown, ChevronRight, Table2, Rows3, Key, Link, GitFork, Search, X } from 'lucide-react'
+import { foldText } from '@/lib/utils'
 import type { SchemaTable, SchemaColumn } from '@/hooks/useDatagentra'
 
 interface SchemaExplorerProps {
@@ -100,7 +101,15 @@ function RelationsPanel({ relations }: { relations: Relation[] }) {
 
 export function SchemaExplorer({ schema, onColumnClick }: SchemaExplorerProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
-  const toggle = (table: string) => setExpanded(prev => ({ ...prev, [table]: !prev[table] }))
+  const [search, setSearch] = useState('')
+  // Tables opened or closed during a search, apart from `expanded` so that clearing restores it.
+  const [searchOpen, setSearchOpen] = useState<Record<string, boolean>>({})
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  const changeSearch = (value: string) => {
+    setSearch(value)
+    setSearchOpen({})
+  }
 
   const tables = Object.entries(schema)
 
@@ -118,16 +127,62 @@ export function SchemaExplorer({ schema, onColumnClick }: SchemaExplorerProps) {
     }
   }
 
+  const searchText = foldText(search)
+  // A table whose name matches lists all its columns; any other, only the matching ones.
+  const visibleTables = tables.flatMap(([tableName, tableInfo]) => {
+    const nameMatches = foldText(tableName).includes(searchText)
+    const matches = tableInfo.columns.filter(c => foldText(c.name).includes(searchText))
+    if (!nameMatches && matches.length === 0) return []
+    return [{ tableName, tableInfo, columns: nameMatches ? tableInfo.columns : matches, hasMatch: matches.length > 0 }]
+  })
+
   return (
     <div className="flex flex-col h-full">
+      <div className="px-3 pt-3 flex-shrink-0">
+        <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-md border border-border focus-within:border-accent">
+          <Search className="w-3.5 h-3.5 flex-shrink-0 text-muted-foreground" />
+          <input
+            ref={searchInputRef}
+            value={search}
+            onChange={(e) => changeSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== 'Escape' || !search) return
+              // Clearing the search uses up this Escape: the panel over the chat stays open.
+              e.stopPropagation()
+              changeSearch('')
+            }}
+            placeholder="Search tables and columns"
+            aria-label="Search tables and columns"
+            className="flex-1 min-w-0 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
+          />
+          {search && (
+            <button
+              onClick={() => { changeSearch(''); searchInputRef.current?.focus() }}
+              title="Clear search"
+              aria-label="Clear search"
+              className="text-muted-foreground hover:text-foreground"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
       <div className="flex-1 overflow-y-auto space-y-0.5 py-2">
-        {tables.map(([tableName, tableInfo]) => {
-          const isOpen = !!expanded[tableName]
+        {visibleTables.length === 0 && (
+          <p className="px-4 py-4 text-center text-sm text-muted-foreground">No matching tables or columns</p>
+        )}
+        {visibleTables.map(({ tableName, tableInfo, columns, hasMatch }) => {
+          const isOpen = searchText ? searchOpen[tableName] ?? hasMatch : !!expanded[tableName]
+          const toggle = () => {
+            const set = searchText ? setSearchOpen : setExpanded
+            set(prev => ({ ...prev, [tableName]: !isOpen }))
+          }
           const fkCount = tableInfo.columns.filter(c => c.fk).length
           return (
             <div key={tableName}>
               <button
-                onClick={() => toggle(tableName)}
+                onClick={toggle}
                 className="w-full flex items-center gap-2 px-3 py-2 text-sm rounded-md hover:bg-muted transition-colors group"
               >
                 {isOpen
@@ -151,7 +206,7 @@ export function SchemaExplorer({ schema, onColumnClick }: SchemaExplorerProps) {
 
               {isOpen && (
                 <div className="ml-4 mb-1 border-l border-border/50 pl-1">
-                  {tableInfo.columns.map(col => (
+                  {columns.map(col => (
                     <ColumnRow key={col.name} col={col} onColumnClick={onColumnClick} />
                   ))}
                 </div>

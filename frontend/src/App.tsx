@@ -27,7 +27,7 @@ import { SchemaExplorer } from './components/SchemaExplorer'
 import { SetupWizard } from './components/SetupWizard'
 import { SettingsModal } from './components/SettingsModal'
 import { AddDataSourceModal } from './components/AddDataSourceModal'
-import { cn } from './lib/utils'
+import { cn, foldText } from './lib/utils'
 import type { Conversation, DataSource } from './hooks/useDatagentra'
 
 type RightPanel = 'schema' | 'sql'
@@ -38,29 +38,6 @@ const BELOW_LG = 'not all and (min-width: 1024px)'
 
 // The longest pause between the clicks of a double click, by default in Windows.
 const DOUBLE_CLICK_MS = 500
-
-// Lowercase and without optional diacritics (Latin, Greek, Arabic, Hebrew),
-// so that "vision" finds "Visión", but marks that change letters in other scripts stay.
-// In Cyrillic only the stress accent and the dots of ё are optional (ѓ and ќ are letters).
-const CYRILLIC_LETTER = /^\p{Script=Cyrillic}$/u
-
-const foldText = (text: string | null | undefined) =>
-  typeof text === 'string'
-    ? text.normalize('NFD')
-      .replace(
-        /(.)?([\u0300-\u036f]+)/gu,
-        (_, base: string | undefined, marks: string) => {
-          if (!base || !CYRILLIC_LETTER.test(base)) return base ?? ''
-          if (!/[гк]/i.test(base)) marks = marks.replace(/\u0301/g, '')
-          if (/е/i.test(base)) marks = marks.replace(/\u0308/g, '')
-          return base + marks
-        }
-      )
-      .replace(/[\u0591-\u05bd\u05bf\u05c1-\u05c2\u05c4-\u05c5\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]/g, '')
-      .normalize('NFC')
-      .toLowerCase()
-      .replace(/ς/g, 'σ')
-    : ''
 
 import type { ChatMessage } from './hooks/useDatagentra'
 
@@ -767,6 +744,8 @@ export default function App() {
           <div className="flex-1 overflow-y-auto">
             {rightPanel === 'schema' && (
               <SchemaExplorer
+                // A new source starts with an empty search.
+                key={activeSource?.id}
                 schema={schema}
                 onColumnClick={(text) => {
                   window.dispatchEvent(new CustomEvent('insert-text', { detail: text }))
