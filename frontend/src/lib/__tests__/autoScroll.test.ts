@@ -18,14 +18,14 @@ it.each([
   expect(shouldFollow(following, view(previousTop), view(scrollTop))).toBe(expected)
 })
 
-it.each<[string, { scrollHeight: number; clientHeight: number }, boolean]>([
-  ['the text above got shorter', { scrollHeight: 1800, clientHeight: 500 }, false],
-  ['the window got taller', { scrollHeight: 2000, clientHeight: 700 }, false],
-  ['the answer grew below as the text above shrank', { scrollHeight: 2200, clientHeight: 500 }, false],
-  ['the answer kept the same end after a layout change', { scrollHeight: 2000, clientHeight: 500 }, true],
-  ['the window got shorter', { scrollHeight: 2000, clientHeight: 400 }, false],
-])('keeps following a move up when %s', (_case, size, layoutChanged) => {
-  expect(shouldFollow(true, view(900), { scrollTop: 800, ...size }, layoutChanged)).toBe(true)
+it.each([
+  ['follows a move up when the text above got shorter', { scrollHeight: 1800, clientHeight: 500 }, true],
+  ['follows a move up when the window got taller', { scrollHeight: 2000, clientHeight: 700 }, true],
+  ['leaves on a move up when the answer grew below', { scrollHeight: 2200, clientHeight: 500 }, false],
+  ['leaves on a move up when the end stayed in place', { scrollHeight: 2000, clientHeight: 500 }, false],
+  ['leaves on a move up when the window got shorter', { scrollHeight: 2000, clientHeight: 400 }, false],
+])('%s', (_case, size, expected) => {
+  expect(shouldFollow(true, view(900), { scrollTop: 800, ...size })).toBe(expected)
 })
 
 const message = (id: string, type: ChatMessage['type'], content = ''): ChatMessage =>
