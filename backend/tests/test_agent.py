@@ -293,6 +293,19 @@ def test_plan_reads_json_wrapped_on_the_opening_line_or_after_text(response):
     assert plan["row_limit"] == 10
 
 
+@pytest.mark.parametrize("response", [
+    'For instance {"intent": "ranking"}\n```\njson: the fix\n{"intent": "listing"}\n```',
+    'For instance {"intent": "ranking"}\n```json\n[{"intent": "listing"',
+    '```json\n{"intent": "ranking"} || drop()\n```',
+])
+def test_plan_falls_back_when_another_answer_may_contradict(response):
+    from app.agent import _plan_query
+    mock_llm = _make_mock_llm(response)
+    with patch("app.agent.get_llm", return_value=mock_llm):
+        plan = _plan_query("top productos", "TABLE x (y INT)")
+    assert plan["intent"] == "exploration"
+
+
 def test_plan_clamps_oversized_limit_when_not_extensive():
     from app.agent import EXTENSIVE_ROW_LIMIT, _plan_query
     plan_json = (

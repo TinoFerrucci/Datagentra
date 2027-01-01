@@ -91,8 +91,10 @@ def _format_history(history: list[dict]) -> str:
 
 
 # Words that say an object is not the answer, in an introduction, a note in parentheses or a block's opening line.
+# Not when they describe the change: "no longer needed", "not affected", a column called "sample".
 _DENIAL_WORD = (
-    r"(?:(?:not|never|no|nunca|jamás|cannot|avoid|bad|wrong|incorrect|sample|mistake|forbidden|example|ejemplo"
+    r"(?:(?!no[ \t]++longer[ \t]++needed\b|not[ \t]++affected\b|(?:sample|mistake)[\"'`]?+[ \t]++column\b)"
+    r"(?:not|never|no|nunca|jamás|cannot|avoid|bad|wrong|incorrect|sample|mistake|forbidden|example|ejemplo"
     r"|e\.g|an[ \t]++explanation)\b|\w*?n['’]t\b)"
 )
 _NEGATED_NOTE = r"(?![^()\n]*?\b" + _DENIAL_WORD + ")"
@@ -118,7 +120,7 @@ _JSON_BLOCK_START = re.compile(
     # say it is wrong or an example, on the opening line or after empty, comment or "json" lines.
     r"|(?:[ \t]*+(?:json[ \t]*+|(?://|#)[^\n]*+)?+\r?+\n)*+[ \t]*+"
     r"(?:\d++\)[ \t]*+|(?:\d++\)[ \t]*+)?+(?:\*\*)?+"
-    r"(?:(?![\"'`]?+(?:(?!no[ \t]++longer[ \t]++needed[ \t]*+(?:\*\*)?+:)" + _DENIAL_WORD + r"|pass[ \t]*+;))"
+    r"(?:(?![\"'`]?+(?:" + _DENIAL_WORD + r"|pass[ \t]*+;))"
     r"(?:\"[\w.-]++(?: [\w.-]++)*+\"|`[\w.-]++(?: [\w.-]++)*+`|[\w'’.-]++)[ \t,;]*+)++"
     r"(?:\(" + _NEGATED_NOTE + r"[^(){}\n]*+\))?+(?:\*\*)?+:(?:\*\*)?+\s*+(?:(?://|#)[^\n]*+\n\s*+)*+))"
     r"(?=\{)",
@@ -134,19 +136,32 @@ _NOT_TO_RUN_LABEL = re.compile(
     r"(?:[ \t]++this)?+)(?:[ \t]*+\([^()\n]*+\))?+[ \t*]*+:)[ \t*]*+",
     re.IGNORECASE,
 )
-# A block tagged as JSON, or with a note, whose object comes on a later line.
-_NOTED_JSON_BLOCK = re.compile(
-    r"[ \t]*+(?:json[c5]?+[ \t]++(?=\S)|\()[^\n]*+\n(?:[^\n]*+\n)*?[ \t]*+\{", re.IGNORECASE,
+# The opening line of a block that is tagged as JSON, has a note or is a sentence, not the name of a language.
+_NOTED_OPENING = re.compile(
+    r"[ \t]*+(?:(?i:json[c5]?+)(?!\w)(?:[ \t]*+\S|[ \t\r]*+$)|\(|"
+    r"(?:\*\*[ \t]*+)?+[A-Za-z¡¿][\w'’,-]*+(?:[ \t]++[\w'’,-]++)++[ \t]*+[.!:?])",
+    re.IGNORECASE,
 )
 # Right before a loose object, these deny it, so there is no telling what the response asks for.
-_DENIAL_BEFORE = re.compile(r"\b(?:not|never)[ \t*:]*+\Z", re.IGNORECASE)
-# Right after an object, these make it part of a line of code.
-_CODE_SUFFIX = re.compile(r"[\[(]|\.\w|[ \t]*+[\[|&^%=<>+]")
+_DENIAL_BEFORE = re.compile(r"(?<!\bwhy )(?<!\bor )\b(?:not|never)[ \t*:]*+\Z", re.IGNORECASE)
+# Right after an object, these make it part of a line of code. Notes such as "<- drops b", "<br>",
+# "[applied]", "= drop of b" or "| drops column b" are not taken for code.
+_CODE_SUFFIX = re.compile(
+    r"[\[(]|\.\w|[ \t]*+(?:\[[ \t]*+[\"'\d:-]|"
+    r"(?!(?:=>|<-|<[A-Za-z][^>\n]*>))(?:"
+    r"[|&^%=<>+!]{2}[^\n]*+"
+    r"|[|&^%=<>+][ \t]*+(?:"
+    r"\{[^\n]*+|\[[^\n]*+|\"[^\"\n]*+"
+    r"|[\w.]++[.(\[][^\n]*+"
+    r"|\d[\w.]*+[^\n]*+"
+    r"|[\w.]++[ \t\r;]*+(?:\n|\Z)"
+    r")))"
+)
 # Where an object or a list of them starts; a lone "[" in prose is not one.
 _JSON_CONTAINER_START = re.compile(r"\{|\[(?=\s*+[\[{])")
 _JSON_STRING_OR_BRACKET = re.compile(r'"(?:[^"\\\n]|\\.)*+"|[{}\[\]]')
-# Where an object with something in it may start.
-_OBJECT_START = re.compile(r'\{(?=\s*+")')
+# A brace, a quoted key and a colon: an object, even if it is cut short.
+_OBJECT_MEMBER = re.compile(r'\{\s*+"(?:[^"\\\n]|\\.)*+"\s*+:')
 
 
 def _closing_position(text: str, start: int) -> int | None:
@@ -163,19 +178,8 @@ def _closing_position(text: str, start: int) -> int | None:
     return None
 
 
-def _holds_object(text: str, position: int) -> bool:
-    decoder = json.JSONDecoder()
-    for start in _OBJECT_START.finditer(text, position):
-        try:
-            decoder.raw_decode(text, start.start())
-        except (ValueError, RecursionError):
-            continue
-        return True
-    return False
-
-
-def _json_objects(text: str) -> list[dict] | None:
-    """Objects at the top level of a text, or None when one is denied or may be inside broken JSON."""
+def _json_objects(text: str, key: str) -> list[dict] | None:
+    """Objects at the top level of a text, or None when an answer is denied or may be cut short or nested."""
     decoder = json.JSONDecoder()
     objects = []
     position = 0
@@ -186,19 +190,19 @@ def _json_objects(text: str) -> list[dict] | None:
             # Skip it whole: what it holds is not an answer on its own.
             position = _closing_position(text, start.start())
             if position is None:
-                # Its end is unknown, so an object after it may be a part of it.
-                if _holds_object(text, start.end()):
+                # Its end is unknown, so what looks like an object from here on may be a part of it.
+                if _OBJECT_MEMBER.search(text, start.start()):
                     return None
                 break
             continue
         before = text[:start.start()]
         if _NOT_TO_RUN_LABEL.fullmatch(before.rstrip().rpartition("\n")[2]):
             continue
-        if _DENIAL_BEFORE.search(before.rpartition("\n")[2]):
-            return None
         if isinstance(value, list) and len(value) == 1:
             value = value[0]
         if isinstance(value, dict):
+            if key in value and _DENIAL_BEFORE.search(before.rpartition("\n")[2]):
+                return None
             objects.append(value)
     return objects
 
@@ -232,36 +236,48 @@ def _extract_json_object(raw: str, key: str) -> dict | None:
     parts = re.split(r"`{3,}", cleaned)
     decoder = json.JSONDecoder()
     answers = []
+    unread = []
     for before, block in zip(parts[::2], parts[1::2], strict=False):
         if _NOT_TO_RUN_LABEL.fullmatch(before.rstrip().rpartition("\n")[2]):
             continue
         if not (start := _JSON_BARE_BLOCK_START.match(block) or _JSON_BLOCK_START.match(block)):
             # It may hold the answer in a format that is not read, so a loose example must not take its place.
-            opening = block.partition("\n")[0]
-            if _NOTED_JSON_BLOCK.match(block) and not re.search(r"\b" + _DENIAL_WORD, opening, re.IGNORECASE):
-                return None
+            opening = next(
+                (line for line in block.splitlines()
+                 if line.strip() and not line.lstrip().startswith(("//", "#"))),
+                "",
+            )
+            if _NOTED_OPENING.match(opening) and not re.search(r"\b" + _DENIAL_WORD, opening, re.IGNORECASE):
+                if (found := _json_objects(block, key)) is not None:
+                    unread += [value for value in found if key in value]
+                elif f'"{key}"' in block:
+                    return None
             continue
         try:
             value, end = decoder.raw_decode(block, start.end())
         except (ValueError, RecursionError):
+            # A cut answer must not leave another one as the only answer.
+            if _closing_position(block, start.end()) is None and _OBJECT_MEMBER.match(block, start.end()):
+                return None
             continue
         if _CODE_SUFFIX.match(block, end):
             continue
         answers.append(value)
         # Later objects in the block are never run by themselves, but they can contradict the first.
         if key in value:
-            if (later := _json_objects(block[end:])) is None:
+            if (later := _json_objects(block[end:], key)) is None:
                 return None
             answers += [other for other in later if key in other]
     # Objects outside the blocks are read one by one, so other braces in the prose do not hide them.
     for part in parts[::2]:
-        if (loose := _json_objects(part)) is None:
+        if (loose := _json_objects(part, key)) is None:
             return None
         answers += loose
 
     # With two different answers either could be the example, so neither is run.
     marked = [value for value in answers if key in value]
-    if len({_comparable_json(value) for value in marked}) > 1:
+    # An unread block is never run, but it can contradict the answer or leave only an example to run.
+    if len({_comparable_json(value) for value in marked + unread}) > 1 or (unread and not marked):
         return None
     return next(iter(marked or answers), None)
 
