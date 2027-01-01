@@ -696,3 +696,208 @@ it('pairs two identical local exchanges with at most one saved pair each', async
   await render().loadConversation('A')
   expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Four'])
 })
+
+it('pairs each saved answer with the nearest identical question before it', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Count?')
+  await flush()
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  stream!.close()
+  await second
+  stream = firstStream
+  emit({ ...done, question: 'Count?', summary: 'Five' })
+  stream!.close()
+  await first
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'agent', content: 'Four' },
+    { id: '3', type: 'user', content: 'Count?' },
+    { id: '4', type: 'agent', content: 'Five' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Five'])
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Five'])
+})
+
+it('keeps an unfinished exchange when another saved pair follows its saved question', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Total?')
+  await flush()
+  emit({ ...done, question: 'Total?', summary: 'Ten' })
+  stream!.close()
+  await second
+  stream = firstStream
+  emit({ event: 'summary_chunk', chunk: 'Fiv' })
+  await flush()
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'user', content: 'Total?' },
+    { id: '3', type: 'agent', content: 'Ten' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Fiv', 'Total?', 'Ten'])
+  expect(render().messages[1]).toMatchObject({ isStreaming: true })
+
+  emit(failure)
+  stream!.close()
+  await first
+  expect(render().messages).toMatchObject([
+    { type: 'user', content: 'Count?' },
+    { type: 'error', content: failure.detail, failedSql: failure.sql, dbError: failure.db_error },
+    { type: 'user', content: 'Total?' },
+    { type: 'agent', content: 'Ten' },
+  ])
+})
+
+it('keeps an unfinished identical question when its saved answer is not the following one', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Count?')
+  await flush()
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  stream!.close()
+  await second
+  stream = firstStream
+  emit({ event: 'summary_chunk', chunk: 'Fiv' })
+  await flush()
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'user', content: 'Count?' },
+    { id: '3', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Fiv', 'Count?', 'Four'])
+
+  emit({ ...done, question: 'Count?', summary: 'Five' })
+  stream!.close()
+  await first
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Five', 'Count?', 'Four'])
+})
+
+it('removes two pending saved questions without touching earlier messages on reload', async () => {
+  historyA = [
+    { id: 'old', type: 'user', content: 'Old' },
+    { id: 'old-a', type: 'agent', content: 'Before' },
+  ]
+  await render().loadConversation('A')
+  const first = render().ask('First?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Second?')
+  await flush()
+
+  historyA = [
+    ...historyA,
+    { id: '1', type: 'user', content: 'First?' },
+    { id: '2', type: 'user', content: 'Second?' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Old', 'Before', 'First?', '', 'Second?', ''])
+
+  emit({ ...done, question: 'Second?', summary: 'Two' })
+  stream!.close()
+  await second
+  stream = firstStream
+  emit({ ...done, question: 'First?', summary: 'One' })
+  stream!.close()
+  await first
+})
+
+it.each(['Total?', 'Count?'])('does not duplicate on a later reload after a hidden question is answered (other: %s)', async (other) => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask(other)
+  await flush()
+  emit({ ...done, question: other, summary: 'Ten' })
+  stream!.close()
+  await second
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'user', content: other },
+    { id: '3', type: 'agent', content: 'Ten' },
+  ]
+  await render().loadConversation('A')
+  stream = firstStream
+  emit({ ...done, question: 'Count?', summary: 'Five' })
+  stream.close()
+  await first
+
+  historyA = [...historyA, { id: '4', type: 'agent', content: 'Five' }]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', other, 'Ten', 'Five'])
+})
+
+it('does not duplicate a finished exchange first reloaded between its two writes', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Total?')
+  await flush()
+  emit({ ...done, question: 'Total?', summary: 'Ten' })
+  stream!.close()
+  await second
+  stream = firstStream
+  emit({ ...done, question: 'Count?', summary: 'Five' })
+  stream.close()
+  await first
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'user', content: 'Total?' },
+    { id: '3', type: 'agent', content: 'Ten' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Five', 'Total?', 'Ten'])
+
+  historyA = [...historyA, { id: '4', type: 'agent', content: 'Five' }]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Total?', 'Ten', 'Five'])
+})
+
+it('does not duplicate identical questions that were both pending on a reload', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('Count?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Count?')
+  await flush()
+  const secondStream = stream!
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'user', content: 'Count?' },
+  ]
+  await render().loadConversation('A')
+
+  stream = firstStream
+  emit({ ...done, question: 'Count?', summary: 'Four' })
+  stream.close()
+  await first
+  historyA = [...historyA, { id: '3', type: 'agent', content: 'Four' }]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', ''])
+
+  stream = secondStream
+  emit({ ...done, question: 'Count?', summary: 'Five' })
+  stream.close()
+  await second
+  historyA = [...historyA, { id: '4', type: 'agent', content: 'Five' }]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Count?', 'Four', 'Five'])
+})
