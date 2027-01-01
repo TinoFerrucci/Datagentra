@@ -947,16 +947,22 @@ _NEGATIVE_ZONE = re.compile(r"-(0\d|1[0-2])(?::?([0-5]\d))?(?!:?\d)", re.IGNOREC
 # Formats that name date fields; arbitrary prose without them does not explain a year-first date.
 _DATE_FORMAT_HINT = re.compile(
     r"%[a-z]"
-    r"|yyyy|uuuu|aaaa|jjjj|a(?:ñ|ni)o|year|month|day|mes|d[ií]a|iso|rfc|auto|datetime|date|mixed|timestamp|time|tt"
-    r"|\b(?![ay]\b)[ymdjat]{1,8}\b",  # a lone 'a' or 'y' is a Spanish word
+    r"|yyyy|uuuu|aaaa|jjjj|a(?:ñ|ni)o|year|month|mes|d[ií]a|iso|rfc|auto|date|mixed|time"
+    # Letters of a date, maybe followed by those of the time, as in 'ymd_HMS' or 'YmdHMS': '_' also
+    # separates them. A lone 'a' or 'y' is a Spanish word.
+    r"|(?<![^\W_])(?![ay](?![^\W_]))[ymdjat]{1,8}(?:h{1,2}(?:m{1,2}(?:s{1,2})?)?)?(?![^\W_])",
     re.IGNORECASE,
 )
 # A format that puts the day right after the year contradicts a cell such as '2026-03-04'.
 _YEAR_DAY_FORMAT = re.compile(
-    r"(?:%y|yyyy|yy|aaaa|aa|jjjj|uuuu|a(?:ñ|ni)o|year|(?<![a-z])y(?=[-/._]|d{1,2}m))"
+    r"(?:%y|yy|aa|jjjj|uuuu|a(?:ñ|ni)o|year|(?<![a-z])y(?=[-/._]|d{1,2}m))"
     r"(?:[^a-z]|then)*"
     r"(?:%[de]|(?:dd?|do|jj|tt|d[ií]a|day)(?![a-ln-z]))"  # followed by the month or by no letter
-    r"|(?<![a-z])y[^a-z]+d{1,2}[^a-z]+m",  # 'Y D M'; 'y día' alone is Spanish for 'and day'
+    r"|(?<![a-z])y[^a-z]+d{1,2}[^a-z]+m"  # 'Y D M'; 'y día' alone is Spanish for 'and day'
+    r"|(?<![a-z])[yaj][^a-z]*(?:d{1,2}|t{1,2})[^a-z]*m(?![a-gi-ln-z])"  # 'a_d_m', 'j_t_m', 'adm_HMS'
+    # In words, as in 'año, luego día, luego mes': no month between the year and the day.
+    r"|(?:year|a(?:ñ|ni)o|yyyy|aaaa)(?:(?!month|mes|mm)[\s\S])*?"
+    r"(?<![^\W\d_])(?:day|d[ií]a|date|gg)(?![^\W\d_])[\s\S]*?(?:month|mes|mm)",
     re.IGNORECASE,
 )
 # ctime writes the year after the time: 'Thu Jan 15 10:00:00 UTC 2026'.
