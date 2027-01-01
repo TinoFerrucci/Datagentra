@@ -263,6 +263,23 @@ it('does not expose previously streamed SQL for other errors', () => {
   expect(html).not.toContain('Copy SQL')
 })
 
+it.each([
+  ['inline', '![Sales chart](https://example.invalid/a.png?d=Alice)'],
+  ['reference', '![Sales chart][pic]\n\n[pic]: https://example.invalid/a.png?d=Alice'],
+  ['linked', '[![Sales chart](https://example.invalid/a.png?d=Alice)](#total)'],
+])('shows the alternative text of an %s image instead of loading it, also while streaming', (_, image) => {
+  const content = `**Total** is 3\n\n- one\n- two\n\n${image}`
+
+  for (const isStreaming of [true, false]) {
+    const html = renderChat([{ id: 'image', type: 'agent', content, isStreaming, timestamp: new Date(0) }])
+
+    expect(html).not.toContain('example.invalid')
+    expect(html).toContain('Sales chart')
+    expect(html).toContain('<strong>Total</strong>')
+    expect(html.match(/<li>/g)).toHaveLength(2)
+  }
+})
+
 it('renders a single-query response without queries the same as before', () => {
   const html = renderChat([
     {
