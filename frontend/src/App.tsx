@@ -16,6 +16,8 @@ import {
   Copy,
   Upload,
   Search,
+  Menu,
+  PanelRight,
 } from 'lucide-react'
 import logoUrl from '../statics/logo.png'
 import datagentraUrl from '../statics/datagentra.png'
@@ -29,6 +31,10 @@ import { cn } from './lib/utils'
 import type { Conversation, DataSource } from './hooks/useDatagentra'
 
 type RightPanel = 'schema' | 'sql'
+
+// The same limits as the max-md and max-lg classes.
+const BELOW_MD = 'not all and (min-width: 768px)'
+const BELOW_LG = 'not all and (min-width: 1024px)'
 
 // Lowercase and without optional diacritics (Latin, Greek, Arabic, Hebrew),
 // so that "vision" finds "Visión", but marks that change letters in other scripts stay.
@@ -171,7 +177,14 @@ function ConfirmDelete({ name, onConfirm, onCancel, paused }: {
 export default function App() {
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('theme') === 'dark')
   const [rightPanel, setRightPanel] = useState<RightPanel>('schema')
-  const [rightCollapsed, setRightCollapsed] = useState(false)
+  // Below lg the right panel lies over the chat, so it starts closed there. That is kept
+  // apart from the choice made in a wide window, which must survive a resize or a zoom.
+  const [narrow, setNarrow] = useState(() => window.matchMedia(BELOW_LG).matches)
+  const [panelOpen, setPanelOpen] = useState(false)
+  const [wideCollapsed, setWideCollapsed] = useState(false)
+  const rightCollapsed = narrow ? !panelOpen : wideCollapsed
+  // Only below md: wider windows always show the sidebar.
+  const [sidebarOpen, setSidebarOpen] = useState(false)
   const [editingConvId, setEditingConvId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
   // Id of the conversation or connection whose row is asking to be deleted.
@@ -216,6 +229,57 @@ export default function App() {
     else document.documentElement.classList.remove('dark')
   }, [darkMode])
 
+  // Zooming or resizing crosses the limits with the page open.
+  useEffect(() => {
+    const md = window.matchMedia(BELOW_MD)
+    const lg = window.matchMedia(BELOW_LG)
+    const onMd = () => setSidebarOpen(false)
+    const onLg = () => {
+      setNarrow(lg.matches)
+      setPanelOpen(false)
+    }
+    md.addEventListener('change', onMd)
+    lg.addEventListener('change', onLg)
+    return () => {
+      md.removeEventListener('change', onMd)
+      lg.removeEventListener('change', onLg)
+    }
+  }, [])
+
+  // After the next render, because the element may be hidden or inert until then.
+  const focusSoon = (id: string) => setTimeout(() => document.getElementById(id)?.focus(), 0)
+
+  const closeSidebar = () => {
+    if (!sidebarOpen) return
+    setSidebarOpen(false)
+    setConfirmingId(null)
+    focusSoon('open-sidebar')
+  }
+
+  const togglePanel = () => {
+    if (narrow) setPanelOpen(rightCollapsed)
+    else setWideCollapsed(!rightCollapsed)
+    focusSoon(rightCollapsed ? 'close-panel' : 'open-panel')
+  }
+
+  const panelOverChat = narrow && !rightCollapsed
+  const overlayOpen = sidebarOpen || panelOverChat
+  const closeOverlay = () => (sidebarOpen ? closeSidebar() : togglePanel())
+  // What an overlay covers takes no focus and no clicks.
+  const inertIf = (covered: boolean) => (covered ? { inert: '' } : {})
+  const dialogOpen = showSettings || showDBConnect || replaceSource !== null || (setupStatus !== null && !setupStatus.configured)
+
+  useEffect(() => {
+    if (!overlayOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      // An open delete confirmation or dialog is on top, so Escape is for it.
+      if (e.key !== 'Escape' || confirmingId || dialogOpen) return
+      closeOverlay()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  })
+
   const toggleDark = () => {
     setDarkMode((d) => {
       localStorage.setItem('theme', d ? 'light' : 'dark')
@@ -232,7 +296,6 @@ export default function App() {
   const searchText = foldText(search)
   const visibleConversations = conversations.filter((c) =>
     c.id === editingConvId || foldText(c.title).includes(searchText))
-  const dialogOpen = showSettings || showDBConnect || replaceSource !== null || (setupStatus !== null && !setupStatus.configured)
 
   const changeSearch = (value: string) => {
     setSearch(value)
@@ -242,6 +305,7 @@ export default function App() {
   // A new conversation must show up in the list, so it drops the filter. It does so after
   // the reply, or a search typed while waiting would hide the new row.
   const newConversation = async () => {
+    closeSidebar()
     await createConversation()
     setSearch('')
   }
@@ -275,25 +339,45 @@ export default function App() {
   const cancelEdit = () => setEditingConvId(null)
 
   return (
-    <div className={cn('flex h-screen bg-background text-foreground overflow-hidden', darkMode && 'dark')}>
+    <div className={cn('flex h-dvh bg-background text-foreground overflow-hidden', darkMode && 'dark')}>
       {/* ================================================================
           LEFT SIDEBAR — Conversations & Data sources
       ================================================================ */}
-      <aside className="w-60 border-r border-border flex flex-col bg-card flex-shrink-0">
+      <aside
+        id="sidebar"
+        {...inertIf(panelOverChat)}
+        className={cn(
+          'w-60 border-r border-border flex flex-col bg-card flex-shrink-0',
+          sidebarOpen ? 'max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:shadow-xl' : 'max-md:hidden'
+        )}
+      >
         {/* Brand header */}
         <div className="h-14 px-4 border-b border-border flex items-center justify-between flex-shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <img src={logoUrl} alt="Datagentra" className="w-6 h-6 object-contain" />
             <span className="font-semibold text-sm tracking-tight truncate">Datagentra</span>
           </div>
-          <button
-            onClick={newConversation}
-            title="New conversation"
-            aria-label="New conversation"
-            className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-0.5">
+            <button
+              onClick={newConversation}
+              title="New conversation"
+              aria-label="New conversation"
+              className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+            {sidebarOpen && (
+              <button
+                onClick={closeSidebar}
+                title="Close"
+                aria-label="Close conversations and data sources"
+                className="md:hidden p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                autoFocus
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Conversations */}
@@ -389,9 +473,9 @@ export default function App() {
                 ) : (
                   /* Normal row */
                   <button
-                    onClick={() => loadConversation(conv.id)}
+                    onClick={() => { closeSidebar(); loadConversation(conv.id) }}
                     onDoubleClick={() => startEdit(conv)}
-                    className="flex items-center gap-2 px-2 py-1.5 w-full text-left min-w-0"
+                    className="flex items-center gap-2 px-2 py-1.5 w-full text-left min-w-0 max-md:pr-14"
                   >
                     <MessageSquare className="w-3.5 h-3.5 flex-shrink-0" />
                     <span className="truncate flex-1">{conv.title}</span>
@@ -400,7 +484,7 @@ export default function App() {
 
                 {/* Hover actions */}
                 {editingConvId !== conv.id && confirmingId !== conv.id && (
-                  <div className="absolute right-1 hidden group-hover:flex group-focus-within:flex items-center gap-0.5 bg-inherit">
+                  <div className="absolute right-1 hidden max-md:flex group-hover:flex group-focus-within:flex items-center gap-0.5 bg-inherit">
                     <button
                       onClick={(e) => { e.stopPropagation(); startEdit(conv) }}
                       title="Rename"
@@ -534,7 +618,31 @@ export default function App() {
       {/* ================================================================
           MAIN CHAT AREA
       ================================================================ */}
-      <main className="flex-1 flex flex-col min-w-0">
+      <main {...inertIf(overlayOpen)} className="relative flex-1 flex flex-col min-w-0">
+        {/* One button for the chat and the welcome screen, so it keeps the focus between them. */}
+        <button
+          id="open-sidebar"
+          onClick={() => setSidebarOpen(true)}
+          title="Conversations and data sources"
+          aria-label="Open conversations and data sources"
+          aria-controls="sidebar"
+          aria-expanded={sidebarOpen}
+          className="md:hidden absolute top-3 left-3 z-10 p-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+        >
+          <Menu className="w-4 h-4" />
+        </button>
+        <button
+          id="open-panel"
+          onClick={togglePanel}
+          title="Schema and SQL"
+          aria-label="Open schema and SQL"
+          aria-controls="right-panel"
+          aria-expanded={!rightCollapsed}
+          className="lg:hidden absolute top-3 right-3 z-10 p-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+        >
+          <PanelRight className="w-4 h-4" />
+        </button>
+
         {activeConversationId ? (
           <ChatInterface
             messages={messages}
@@ -582,9 +690,12 @@ export default function App() {
           RIGHT PANEL — Schema Explorer / SQL
       ================================================================ */}
       <aside
+        id="right-panel"
         className={cn(
           'border-l border-border flex flex-col bg-card transition-all duration-200 flex-shrink-0',
-          rightCollapsed ? 'w-12' : 'w-72'
+          rightCollapsed
+            ? 'w-12 max-lg:hidden'
+            : 'w-72 max-lg:fixed max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-xl'
         )}
       >
         {/* Panel header */}
@@ -614,7 +725,8 @@ export default function App() {
             </div>
           )}
           <button
-            onClick={() => setRightCollapsed((c) => !c)}
+            id="close-panel"
+            onClick={togglePanel}
             title={rightCollapsed ? 'Expand panel' : 'Collapse panel'}
             aria-label={rightCollapsed ? 'Expand panel' : 'Collapse panel'}
             className="ml-auto p-1 rounded-md hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
@@ -640,6 +752,14 @@ export default function App() {
           </div>
         )}
       </aside>
+
+      {overlayOpen && (
+        <div
+          aria-hidden="true"
+          onClick={closeOverlay}
+          className="fixed inset-0 z-20 bg-foreground/20 dark:bg-black/55"
+        />
+      )}
 
       {/* Setup wizard — shown when LLM is not configured */}
       {setupStatus !== null && !setupStatus.configured && (

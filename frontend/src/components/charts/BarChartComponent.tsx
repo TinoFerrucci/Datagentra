@@ -1,4 +1,5 @@
 import { ThemeProvider } from '@mui/material/styles'
+import useMediaQuery from '@mui/material/useMediaQuery'
 import { BarChart } from '@mui/x-charts/BarChart'
 import { CHART_COLORS, toSeriesValue } from '@/lib/utils'
 import { useChartTheme } from './useChartTheme'
@@ -23,6 +24,8 @@ function truncate(s: string, max: number) {
 
 export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps) {
   const theme = useChartTheme()
+  // The same limit as the max-sm classes.
+  const phone = useMediaQuery('not all and (min-width: 640px)')
 
   const xKey = chartConfig.x_key || columns[0]
   const rawYKeys = chartConfig.y_keys?.length ? chartConfig.y_keys : columns.slice(1)
@@ -51,7 +54,7 @@ export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps)
       : dataset
 
     const longestLabel = sorted.reduce((m, d) => Math.max(m, String(d[xKey] ?? '').length), 0)
-    const yAxisWidth = Math.min(Math.max(longestLabel * 7, 80), 200)
+    const yAxisWidth = Math.min(Math.max(longestLabel * 7, 80), phone ? 100 : 200)
     const barH = 36
     const chartHeight = Math.max(280, sorted.length * barH + 60)
 
@@ -74,7 +77,7 @@ export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps)
               color: CHART_COLORS[i % CHART_COLORS.length],
             }))}
             height={chartHeight}
-            margin={{ top: 8, right: yKeys.length === 1 ? 80 : 16, bottom: 8, left: 8 }}
+            margin={{ top: 8, right: yKeys.length === 1 && !phone ? 80 : 16, bottom: 8, left: 8 }}
             grid={{ vertical: true }}
             hideLegend={yKeys.length === 1}
           />
