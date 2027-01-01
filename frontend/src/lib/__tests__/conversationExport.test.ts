@@ -284,4 +284,131 @@ describe('images in the exported Markdown', () => {
     expect(exported('Done.', { queries })).toContain(sql)
     expect(exported(`${mark}\nopen`, { queries })).not.toMatch(/!\[|<img/)
   })
+
+  it.each(['```', '~~~', '$$', '%%'])('keeps a query intact when an earlier query has the same block mark: %s', (mark) => {
+    const firstSql = `SELECT '${mark}' AS mark`
+    const secondSql = `SELECT '${mark}' AS mark\nWHERE a <b`
+    const queries = [
+      okQuery('First', firstSql, ['mark'], [[1]]),
+      okQuery('Second', secondSql, ['mark'], [[2]]),
+    ]
+
+    const md = exported('Done.', { queries })
+
+    expect(md).toContain(firstSql)
+    expect(md).toContain(secondSql)
+    expect(md).not.toContain('a &lt;b')
+  })
+
+  it.each(['```', '~~~'])('does not leave a Mermaid image node in a %s block', (fence) => {
+    const summary = `${fence}mermaid\nflowchart LR\n  A@{ img: "https://example.invalid/a.png?d=dato" }\n${fence}`
+
+    const md = exported(summary)
+
+    expect(md).toContain('example.invalid')
+    expect(md).not.toMatch(/@\{\s*img\s*:/i)
+  })
+
+  it.each(['`List<String>`', '`<br>`', '`a <b`'])('keeps %s in inline code as it is', (code) => {
+    const md = exported(`Use ${code} here`)
+
+    expect(md).toContain(code)
+    expect(md).not.toContain('&lt;')
+  })
+
+  it('keeps an indented code block as it is', () => {
+    const summary = 'Values:\n\n    List<String>\n    <br>\n    a <b'
+    const md = exported(summary)
+
+    expect(md).toContain('List<String>')
+    expect(md).toContain('<br>')
+    expect(md).toContain('a <b')
+    expect(md).not.toContain('&lt;')
+  })
+
+  it('keeps an autolink as a link without taking its closing angle bracket into the address', () => {
+    const summary = 'See <https://example.invalid/a?d=1> now'
+    const md = exported(summary)
+
+    expect(md).toContain('<https://example.invalid/a?d=1>')
+    expect(render(md)).toContain('<a href="https://example.invalid/a?d=1">')
+  })
+
+  const address = 'https://example.invalid/a'
+
+  it.each([
+    ['escaped', `\\<xx:![a](${address}.png)>`, '<xx:'],
+    ['holding an image', `<xx:![a](${address}.png)>`, '!['],
+  ])('does not keep an autolink that is %s', (_, text, gone) => {
+    for (const md of [exported(text), exported('Done.', { rows: [[text, 1]] })]) {
+      expect(render(md)).not.toContain('<img')
+      expect(md).not.toContain(gone)
+    }
+  })
+
+  it.each(['# ', '> ', '- ', '* ', '+ ', '1. ', '2) ', '<i>', '```', '~~~'])(
+    'does not take inline code past a line that starts with %j',
+    (start) => {
+      expect(exported('Done.', { rows: [[`a \`\n${start} <b \``, 1]] })).toContain('&lt;b')
+    },
+  )
+
+  const attribute = 'background=//example.invalid/a>'
+
+  it.each([
+    ['backticks in two paragraphs', `a \` b\n\n<table \`\n${attribute}`],
+    ['backticks around a block start', `a \` b\n<table \`\n${attribute}`],
+    ['an escaped backtick', `\\\` <table \`\n${attribute}`],
+    ['indented list content', `- a\n\n    <table\n  ${attribute}`],
+    ['a fence right after the code', `a \`\n<table \`\n\`\`\`\n${attribute}\n\`\`\``],
+  ])('leaves no HTML tag because of %s, in the summary or in a cell', (_, text) => {
+    for (const md of [exported(text), exported('Done.', { rows: [[text, 1]] })]) {
+      expect(md).not.toMatch(/<table/)
+    }
+  })
+
+  it('leaves no HTML tag when the attribute is in the next table row', () => {
+    const md = exported('Done.', { rows: [['x\n\n    <table', 1], [attribute, 2]] })
+
+    expect(md).not.toMatch(/<table/)
+  })
+
+  it('does not let a later query close a block that escaped SQL opened', () => {
+    const queries = [
+      okQuery('First', "SELECT '\n```\n~~~\n'", ['a'], [[1]]),
+      okQuery('Second', `SELECT '\n~~~\n\n${image}\n'`, ['a'], [[2]]),
+    ]
+
+    expect(exported('```\nopen', { queries })).not.toContain('![')
+  })
+
+  const node = `A@{ img: "${address}.png" }`
+
+  it.each([
+    ['right after another block', `\`\`\`sql\nSELECT 1\n\`\`\`\n\`\`\`mermaid\nflowchart LR\n  ${node}\n\`\`\``],
+    ['with a brace in an earlier value', `\`\`\`mermaid\nflowchart LR\n  A@{ label: "}", img: "${address}.png" }\n\`\`\``],
+    ['with an escaped key', `\`\`\`mermaid\nflowchart LR\n  A@{ "i\\x6dg": "${address}.png" }\n\`\`\``],
+  ])('breaks a Mermaid node %s, in every place', (_, text) => {
+    const query = okQuery(text, 'SELECT 1', ['a'], [[text]])
+    const md = buildConversationMarkdown(
+      [
+        { id: 'q', type: 'user', content: text, timestamp: new Date(0) },
+        agent(text, { ...baseResponse, queries: [query, { ...query, status: 'error', error: text }] }),
+        { id: 'e', type: 'error', content: text, timestamp: new Date(0) },
+      ],
+      text,
+    )
+
+    expect(md).not.toContain('@{')
+  })
+
+  it('keeps an indented code block right after a heading', () => {
+    expect(exported('# T\n    a <b')).toContain('    a <b')
+  })
+
+  it.each(['```\nx = 1\n```', '```\nx\n```\ny = 1'])('keeps an autolink right after the block %j', (block) => {
+    const link = '<https://example.invalid/a?d=1>'
+
+    expect(exported(`${block}\n${link}`)).toContain(link)
+  })
 })
