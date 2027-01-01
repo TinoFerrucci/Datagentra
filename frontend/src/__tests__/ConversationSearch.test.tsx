@@ -128,6 +128,20 @@ it('does not strip marks that distinguish letters or vowels in other scripts', (
   expect(titles(search('かき'))).toEqual([])
 })
 
+it('keeps Cyrillic marks that distinguish letters', () => {
+  hook.conversations = [
+    { id: 'ru', title: 'мой' },
+    { id: 'uk', title: 'їжак' },
+    { id: 'be', title: 'ў' },
+  ]
+  expect(titles(search('мои'))).toEqual([])
+  expect(titles(search('і'))).toEqual([])
+  expect(titles(search('у'))).toEqual([])
+  expect(titles(search('мой'))).toEqual(['мой'])
+  expect(titles(search('ї'))).toEqual(['їжак'])
+  expect(titles(search('ў'))).toEqual(['ў'])
+})
+
 it('keeps the rest of the sidebar when a conversation arrived without a title', () => {
   hook.conversations = [
     { id: 'broken', detail: 'Service unavailable' } as never,
@@ -197,14 +211,15 @@ it('keeps the rename editor visible until cancelled when the title stops matchin
   find((type, props) => type === 'input' && props.value === 'New conversation')
     .onChange!({ target: { value: 'Ventas por región' } })
   hook.conversations = hook.conversations.map((c) =>
-    c.id === 'c0' ? { ...c, title: 'Ventas por región' } : c)
+    c.id === 'c0' ? { ...c, title: 'Presupuesto anual' } : c)
   render()
   expect(find((type, props) => type === 'input' && props.value === 'Ventas por región'))
     .toBeTruthy()
+  expect(() => find((type, props) => type === 'input' && props.value === 'Presupuesto anual')).toThrow()
 
   labelled('Cancel').onClick!({ stopPropagation: () => {} })
-  expect(titles(render())).not.toContain('Ventas por región')
-  expect(() => find((type, props) => type === 'input' && props.value === 'Ventas por región')).toThrow()
+  expect(titles(render())).not.toContain('Presupuesto anual')
+  expect(() => find((type, props) => type === 'input' && props.value !== 'new')).toThrow()
 })
 
 it('saves the renamed conversation after the title stops matching the search', async () => {
@@ -220,10 +235,11 @@ it('saves the renamed conversation after the title stops matching the search', a
   find((type, props) => type === 'input' && props.value === 'New conversation')
     .onChange!({ target: { value: 'Ventas por región' } })
   hook.conversations = hook.conversations.map((c) =>
-    c.id === 'c0' ? { ...c, title: 'Ventas por región' } : c)
+    c.id === 'c0' ? { ...c, title: 'Presupuesto anual' } : c)
   render()
   expect(find((type, props) => type === 'input' && props.value === 'Ventas por región'))
     .toBeTruthy()
+  expect(() => find((type, props) => type === 'input' && props.value === 'Presupuesto anual')).toThrow()
 
   labelled('Save').onClick!({ stopPropagation: () => {} })
   await Promise.resolve()

@@ -32,10 +32,16 @@ type RightPanel = 'schema' | 'sql'
 
 // Lowercase and without optional diacritics (Latin, Greek, Arabic, Hebrew),
 // so that "vision" finds "Visión", but marks that change letters in other scripts stay.
+const CYRILLIC_LETTER = /^\p{Script=Cyrillic}$/u
+
 const foldText = (text: string | null | undefined) =>
   typeof text === 'string'
     ? text.normalize('NFD')
-      .replace(/[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1-\u05c2\u05c4-\u05c5\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]/g, '')
+      .replace(
+        /(.)?([\u0300-\u036f]+)/gu,
+        (run: string, base: string | undefined) => (base && CYRILLIC_LETTER.test(base) ? run : base ?? '')
+      )
+      .replace(/[\u0591-\u05bd\u05bf\u05c1-\u05c2\u05c4-\u05c5\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]/g, '')
       .normalize('NFC')
       .toLowerCase()
       .replace(/ς/g, 'σ')
