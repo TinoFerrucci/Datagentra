@@ -39,11 +39,16 @@ vi.mock('react', async (importOriginal) => {
     },
     useRef: (initial: unknown) =>
       hooks.active ? hooks.slots[slot(() => ({ current: initial }))] : react.useRef(initial),
-    useEffect: (effect: () => void, deps?: unknown[]) => {
+    useEffect: (effect: () => void | (() => void), deps?: unknown[]) => {
       if (!hooks.active) return react.useEffect(effect, deps)
       const index = slot<{ deps?: unknown[] }>(() => ({}))
-      const last = hooks.slots[index] as { deps?: unknown[] }
-      if (!deps || !last.deps || deps.some((dep, i) => !Object.is(dep, last.deps![i]))) hooks.effects.push(effect)
+      const last = hooks.slots[index] as { deps?: unknown[]; cleanup?: void | (() => void) }
+      if (!deps || !last.deps || deps.some((dep, i) => !Object.is(dep, last.deps![i]))) {
+        hooks.effects.push(() => {
+          last.cleanup?.()
+          last.cleanup = effect()
+        })
+      }
       last.deps = deps
     },
   }
@@ -937,6 +942,26 @@ function mountChat(initial: ChatMessage[]) {
     observe(target: unknown) { observed.add(target) }
     disconnect() {}
   })
+  const window = new EventTarget()
+  vi.stubGlobal('window', window)
+  // A textarea moves its cursor to the end when code sets its value.
+  let text = ''
+  const box = {
+    get value() { return text },
+    set value(next: string) {
+      text = next
+      box.selectionStart = box.selectionEnd = next.length
+    },
+    selectionStart: 0,
+    selectionEnd: 0,
+    setSelectionRange(start: number, end: number) {
+      box.selectionStart = start
+      box.selectionEnd = end
+    },
+    // One line of 24px for each 20 characters.
+    get scrollHeight() { return 24 * Math.max(1, Math.ceil(text.length / 20)) },
+    style: { height: 'auto' },
+  }
   vi.stubGlobal('getComputedStyle', (node: { overflowY?: string }) => ({ overflowY: node.overflowY ?? 'visible' }))
   let messages = initial
   let tree: unknown
@@ -964,6 +989,10 @@ function mountChat(initial: ChatMessage[]) {
       attach({ focus }, (element) => element.props.role === 'article')
       const button = findElement(tree, (element) => element.type === 'button' && Boolean(element.ref))
       if (button) button.ref!.current = buttonNode
+      const textarea = findElement(tree, (element) => element.type === 'textarea')!
+      textarea.ref!.current = box
+      // As React does, only a value that differs is written.
+      if (box.value !== textarea.props.value) box.value = textarea.props.value
       hooks.effects.forEach((effect) => effect())
     } finally {
       hooks.active = false
@@ -1053,11 +1082,26 @@ function mountChat(initial: ChatMessage[]) {
     document.activeElement = buttonNode
   }
 
+  const composer = () => textarea()!.props.value as string
+
+  const sendButton = () => findElement(tree, (element) => element.props['aria-label'] === 'Send message')!
+
+  const type = (value: string, cursor = value.length) => {
+    box.value = value
+    box.setSelectionRange(cursor, cursor)
+    fire(() => textarea()!.props.onChange({ target: box }))
+  }
+
+  const insert = (name: string) =>
+    fire(() => window.dispatchEvent(new CustomEvent('insert-text', { detail: name })))
+
+  const unmount = () => hooks.slots.forEach((slot) => (slot as { cleanup?: () => void } | null)?.cleanup?.())
+
   render()
   scrollTo(1500)
   scrollIntoView.mockClear()
   const jump = () => fire(jumpButton()!.props.onClick)
-  return { render, scrollTo, resize, click, wheel, press, touch, scrollbar, scrollbarDown, drag, latest, textarea, anchoring, container, focusButton, scrollViewTo, scrollIntoView, focus, jumpButton, jump, view, content, observed }
+  return { render, scrollTo, resize, click, wheel, press, touch, scrollbar, scrollbarDown, drag, latest, textarea, anchoring, container, focusButton, scrollViewTo, scrollIntoView, focus, jumpButton, jump, view, content, observed, box, composer, sendButton, type, insert, unmount }
 }
 
 afterEach(() => {
@@ -1632,4 +1676,82 @@ it('does not take the focus from elsewhere when the button goes away', () => {
   chat.scrollTo(1500)
 
   expect(chat.focus).not.toHaveBeenCalled()
+})
+
+it('writes the clicked column into the empty composer and enables Send', () => {
+  const chat = mountChat(answer('One'))
+  expect(chat.sendButton().props.disabled).toBe(true)
+
+  chat.insert('total_amount')
+
+  expect(chat.composer()).toBe('total_amount')
+  expect(chat.sendButton().props.disabled).toBe(false)
+})
+
+it.each<[string, string, number, string]>([
+  ['at the end', 'Sum of', 6, 'Sum of total_amount'],
+  ['after a space that is already there', 'Sum of ', 7, 'Sum of total_amount'],
+  ['between two words', 'Sum of by month', 6, 'Sum of total_amount by month'],
+  ['before the text', 'by month', 0, 'total_amount by month'],
+  ['after a line break', 'Sum of\n', 7, 'Sum of\ntotal_amount'],
+])('inserts the column at the cursor, %s', (_case, written, cursor, expected) => {
+  const chat = mountChat(answer('One'))
+  chat.type(written, cursor)
+
+  chat.insert('total_amount')
+
+  expect(chat.composer()).toBe(expected)
+})
+
+it('leaves the cursor after the inserted column, so the next one follows it', () => {
+  const chat = mountChat(answer('One'))
+  chat.type('Compare by month', 7)
+
+  chat.insert('total_amount')
+  chat.insert('tax')
+
+  expect(chat.composer()).toBe('Compare total_amount tax by month')
+})
+
+it('does not delete the selected text', () => {
+  const chat = mountChat(answer('One'))
+  chat.type('Sum of sales')
+  chat.box.setSelectionRange(7, 12)
+
+  chat.insert('total_amount')
+
+  expect(chat.composer()).toBe('Sum of sales total_amount')
+})
+
+it('fits the composer height to the inserted text', () => {
+  const chat = mountChat(answer('One'))
+  chat.type('Show the monthly sum of')
+
+  chat.insert('total_amount')
+
+  expect(chat.box.style.height).toBe('48px')
+})
+
+it('keeps the scroll of the messages when an inserted column is measured', () => {
+  const chat = mountChat(answer('One'))
+  Object.defineProperty(chat.box, 'scrollHeight', {
+    get: () => {
+      chat.view.scrollTop = 1460
+      return 72
+    },
+  })
+
+  chat.insert('total_amount')
+
+  expect(chat.view.scrollTop).toBe(1500)
+})
+
+it('stops listening for columns when the chat goes away', () => {
+  const chat = mountChat(answer('One'))
+  chat.insert('total_amount')
+  chat.unmount()
+
+  chat.insert('tax')
+
+  expect(chat.composer()).toBe('total_amount')
 })

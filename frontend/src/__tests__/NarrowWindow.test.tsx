@@ -127,6 +127,8 @@ beforeEach(() => {
   cleanups = []
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   vi.stubGlobal('window', {
+    addEventListener: () => {},
+    removeEventListener: () => {},
     matchMedia: (query: string) => {
       const limit = Number(/^not all and \(min-width: (\d+)px\)$/.exec(query)![1])
       return {
