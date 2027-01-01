@@ -870,6 +870,71 @@ it('does not duplicate a finished exchange first reloaded between its two writes
   expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Total?', 'Ten', 'Five'])
 })
 
+it('keeps both pending exchanges when only one saved answer is available', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('First?')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('Second?')
+  await flush()
+  const secondStream = stream!
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Second?' },
+    { id: '2', type: 'user', content: 'First?' },
+    { id: '3', type: 'agent', content: 'One' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['First?', 'One', 'Second?', ''])
+  expect(render().messages[3]).toMatchObject({ isStreaming: true })
+
+  firstStream.close()
+  secondStream.close()
+  await Promise.all([first, second])
+})
+
+it('uses the saved answer that follows a finished identical question', async () => {
+  await render().loadConversation('A')
+  const first = render().ask('P1')
+  await flush()
+  const firstStream = stream!
+  const second = render().ask('P2')
+  await flush()
+  emit({ ...done, question: 'P2', summary: 'R2' })
+  stream!.close()
+  await second
+
+  historyA = [
+    { id: '1', type: 'user', content: 'P1' },
+    { id: '2', type: 'user', content: 'P2' },
+    { id: '3', type: 'agent', content: 'R2' },
+    { id: '4', type: 'agent', content: 'R1' },
+  ]
+  stream = firstStream
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['P1', 'P2', 'R2', 'R1'])
+  expect(render().messages.some(m => m.isStreaming)).toBe(false)
+
+  firstStream.close()
+  await first
+})
+
+it('does not hide a saved question that already has an answer when another finished answer is missing', async () => {
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  await flush()
+  emit({ ...done, question: 'Count?', summary: 'Five' })
+  stream!.close()
+  await asking
+
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Five', 'Count?', 'Four'])
+})
+
 it('does not duplicate identical questions that were both pending on a reload', async () => {
   await render().loadConversation('A')
   const first = render().ask('Count?')
