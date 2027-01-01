@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ChatMessage } from '@/hooks/useDatagentra'
-import { shouldFollow, startsOver } from '@/lib/autoScroll'
+import { asksToGoUp, shouldFollow, startsOver } from '@/lib/autoScroll'
 
 // The end of this view is at scrollTop 1500.
 const view = (scrollTop: number) => ({ scrollTop, scrollHeight: 2000, clientHeight: 500 })
@@ -26,6 +26,29 @@ it.each([
   ['leaves on a move up when the window got shorter', { scrollHeight: 2000, clientHeight: 400 }, false],
 ])('%s', (_case, size, expected) => {
   expect(shouldFollow(true, view(900), { scrollTop: 800, ...size })).toBe(expected)
+})
+
+it.each([
+  ['the end stayed in place', { scrollHeight: 2000, clientHeight: 500 }],
+  ['the end grew with a new line', { scrollHeight: 2040, clientHeight: 500 }],
+])('keeps following when measuring the composer clamped the view up and %s', (_case, size) => {
+  expect(shouldFollow(true, view(1500), { scrollTop: 1460, ...size })).toBe(true)
+})
+
+it.each<[string, Parameters<typeof asksToGoUp>[0], boolean]>([
+  ['a wheel turn up', { deltaX: 0, deltaY: -40, ctrlKey: false }, true],
+  ['a wheel turn down', { deltaX: 0, deltaY: 40, ctrlKey: false }, false],
+  ['a sideways swipe', { deltaX: 40, deltaY: -2, ctrlKey: false }, false],
+  ['Shift and the wheel', { deltaX: 0, deltaY: -40, ctrlKey: false, shiftKey: true }, false],
+  ['Ctrl and the wheel', { deltaX: 0, deltaY: -40, ctrlKey: true }, false],
+  ['the up arrow', { key: 'ArrowUp', shiftKey: false }, true],
+  ['Page Up', { key: 'PageUp', shiftKey: false }, true],
+  ['Home', { key: 'Home', shiftKey: false }, true],
+  ['the down arrow', { key: 'ArrowDown', shiftKey: false }, false],
+  ['space', { key: ' ', shiftKey: false }, false],
+  ['Shift and space', { key: ' ', shiftKey: true }, true],
+])('tells whether %s asks to go up', (_case, input, expected) => {
+  expect(asksToGoUp(input)).toBe(expected)
 })
 
 const message = (id: string, type: ChatMessage['type'], content = ''): ChatMessage =>

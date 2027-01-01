@@ -819,8 +819,12 @@ export function ChatInterface({
               style={{ height: 'auto' }}
               onInput={(e) => {
                 const el = e.currentTarget
+                const view = scrollRef.current
+                const top = view?.scrollTop
                 el.style.height = 'auto'
                 el.style.height = `${el.scrollHeight}px`
+                // Measuring the composer briefly makes the view taller, which can clamp its scroll.
+                if (view && top !== undefined && view.scrollTop < top) view.scrollTop = top
               }}
             />
             <button
