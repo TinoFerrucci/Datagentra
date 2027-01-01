@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import sqlite3
+import struct
 import threading
 import zipfile
 import zlib
@@ -16,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+import xlrd
 from fastapi import Request
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
@@ -2240,7 +2242,7 @@ def test_upload_rejects_a_damaged_or_non_excel_xls(client, content):
     assert response.json()["detail"].startswith("Could not parse Excel file: ")
 
 
-def test_upload_loads_an_xls_whose_formatting_records_are_damaged(client, monkeypatch):
+def test_upload_rejects_an_xls_whose_formatting_records_are_damaged(client, monkeypatch):
     from app import data_loader
 
     monkeypatch.setattr(data_loader, "_sessions", {})
@@ -2251,8 +2253,9 @@ def test_upload_loads_an_xls_whose_formatting_records_are_damaged(client, monkey
 
     response = client.post("/api/upload", files={"file": ("sales.xls", content)})
 
-    assert response.status_code == 200, response.text
-    assert [row["product"] for row in response.json()["preview_rows"]] == ["Café", "Té"]
+    assert response.status_code == 422, response.text
+    assert "format" in response.json()["detail"].lower()
+    assert data_loader._sessions == {}
 
 
 def test_upload_xls_keeps_numbers_with_unit_formats(client, monkeypatch):
@@ -2351,6 +2354,20 @@ _XLS_BIFF4 = zlib.decompress(base64.b64decode(
 ))
 
 
+def test_upload_rejects_a_damaged_xls_whose_durations_lose_their_formats(client, monkeypatch):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+    content = _XLS_SHIFTS.replace(b"\x08\x02\x10\x00", b"\xab\x00\x10\x00", 1)
+    assert content != _XLS_SHIFTS
+
+    response = client.post("/api/upload", files={"file": ("shifts.xls", content)})
+
+    assert response.status_code == 422, response.text
+    assert "format" in response.json()["detail"].lower()
+    assert data_loader._sessions == {}
+
+
 def _xlsx_shifts():
     workbook, buffer = Workbook(), io.BytesIO()
     sheet = workbook.active
@@ -2446,6 +2463,83 @@ def test_upload_normalizes_a_raw_biff4_xls(client, monkeypatch):
         {"worked": 129600.0, "day": "2026-01-02T00:00:00"},
         {"worked": 43200.0, "day": ""},
     ]
+
+
+def _biff_workbook(biff_version):
+    def record(opcode, body):
+        return struct.pack("<HH", opcode, len(body)) + body
+
+    if biff_version == 2:
+        bof = record(0x0009, struct.pack("<HH", 0x0007, 0x0010))
+    else:
+        bof = record(0x0209, struct.pack("<HH", 0x0000, 0x0010) + b"\x00\x00")
+    cells = record(0x001e, b"\x06[h]:mm")
+    cells += record(0x0004, struct.pack("<HH", 0, 0) + b"\x00\x00\x00" + b"\x01w")
+    for row, value in ((1, 1.5), (2, 0.5)):
+        cells += record(0x0003, struct.pack("<HH", row, 0) + b"\x00\x00\x00" + struct.pack("<d", value))
+    return bof + cells + record(0x000a, b"")
+
+
+@pytest.mark.parametrize("content", [_biff_workbook(2), _biff_workbook(3)], ids=["biff2", "biff3"])
+def test_upload_normalizes_a_raw_biff2_and_biff3_xls(client, monkeypatch, content):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+
+    upload = client.post("/api/upload", files={"file": ("old.xls", content)})
+
+    assert upload.status_code == 200, upload.text
+    data = upload.json()
+    assert {name: column["dtype"] for name, column in data["columns_info"].items()} == {"w": "VARCHAR"}
+    assert data["preview_rows"] == [{"w": 129600.0}, {"w": 43200.0}]
+
+
+def test_upload_xls_treats_a_literal_hour_format_as_a_number(client, monkeypatch):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+    content = _XLS_BIFF4.replace(b"[h]:mm", b'"[h]" ')
+
+    upload = client.post("/api/upload", files={"file": ("literal.xls", content)})
+
+    assert upload.status_code == 200, upload.text
+    data = upload.json()
+    assert {name: column["dtype"] for name, column in data["columns_info"].items()} == {
+        "worked": "FLOAT", "day": "DATE",
+    }
+    assert data["preview_rows"] == [
+        {"worked": 1.5, "day": "2026-01-02T00:00:00"},
+        {"worked": 0.5, "day": ""},
+    ]
+
+
+def test_upload_rejects_an_xls_with_an_unreadable_cell_format(client, monkeypatch):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "_sessions", {})
+    real_open = xlrd.open_workbook
+
+    def open_with_broken_cell(*args, **kwargs):
+        book = real_open(*args, **kwargs)
+        if kwargs.get("formatting_info"):
+            sheet = book.sheet_by_index(0)
+            original = sheet.cell_xf_index
+
+            def cell_xf_index(row, column):
+                if (row, column) == (1, 0):
+                    raise IndexError("broken format")
+                return original(row, column)
+
+            sheet.cell_xf_index = cell_xf_index
+        return book
+
+    monkeypatch.setattr(xlrd, "open_workbook", open_with_broken_cell)
+
+    upload = client.post("/api/upload", files={"file": ("shifts.xls", _XLS_SHIFTS)})
+
+    assert upload.status_code == 422, upload.text
+    assert "format" in upload.json()["detail"].lower()
+    assert data_loader._sessions == {}
 
 
 def _xls_durations_with_text():

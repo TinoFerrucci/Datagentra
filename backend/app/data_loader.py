@@ -685,13 +685,12 @@ def _open_xls(content: bytes) -> xlrd.Book:
     """Open an .xls so that durations and impossible dates read as they do from an .xlsx."""
     book = xlrd.open_workbook(file_contents=content)
     # Only this reading knows each cell's format. pandas gets the other one: here, formatted empty cells count as data.
-    # A file with a damaged record that only this mode reads still loads, without its format details.
     try:
         styles = xlrd.open_workbook(file_contents=content, formatting_info=True)
         style_sheet = styles.sheet_by_index(0)
     except Exception as exc:
         logger.warning("Could not read .xls formats | error=%r", exc)
-        styles = style_sheet = None
+        raise ValidationError("Could not read .xls formats to distinguish durations from dates.") from exc
     sheet = book.sheet_by_index(0)
     for row in range(sheet.nrows):
         for column in range(sheet.ncols):
@@ -701,14 +700,12 @@ def _open_xls(content: bytes) -> xlrd.Book:
             value = sheet.cell_value(row, column)
             if not math.isfinite(value):
                 continue  # pandas keeps it, so validation rejects the infinity
-            number_format = None
-            if style_sheet is not None:
-                try:
-                    style = styles.xf_list[style_sheet.cell_xf_index(row, column)]
-                    number_format = styles.format_map[style.format_key].format_str
-                except Exception as exc:
-                    logger.warning("Could not read .xls cell format | error=%r", exc)
-                    styles = style_sheet = None
+            try:
+                style = styles.xf_list[style_sheet.cell_xf_index(row, column)]
+                number_format = styles.format_map[style.format_key].format_str
+            except Exception as exc:
+                logger.warning("Could not read .xls cell format | error=%r", exc)
+                raise ValidationError("Could not read .xls formats to distinguish durations from dates.") from exc
             try:
                 if number_format and is_timedelta_format(number_format) and is_date_format(number_format):
                     sheet.put_cell(row, column, xlrd.XL_CELL_TEXT, from_excel(value, timedelta=True), 0)
