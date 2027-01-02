@@ -968,15 +968,32 @@ _DATE_FORMAT_HINT = re.compile(
     re.IGNORECASE,
 )
 # A format that puts the day right after the year contradicts a cell such as '2026-03-04'.
+_YEAR_IN_FORMAT = (
+    r"(?<![^\W\d_])(?:%y|yyyy|yy|aaaa|aa|jjjj|uuuu|year|a(?:ñ|ni)o|[yaj])(?![^\W\d_])"
+)
+_DAY_IN_FORMAT = (
+    r"(?<![^\W\d_])(?:day|d[ií]a|date|gg|do|jj|tt|dd?|%[de])(?![^\W\d_])"
+)
+# A lone 'M' is the month, and 'comma' or 'mesa' are not 'mm' or 'mes'.
+_MONTH_IN_FORMAT = r"(?<![^\W\d_])(?:months?|mes(?:es)?|mm|m{1,4}|%m)(?![^\W\d_])"
+# The month in 'day of the month' or 'día del mes' only names the day.
+_MONTH_BUT_IN_DAY = (
+    r"(?<!(?:day|ate) of )(?<!(?:day|ate) of the )(?<!(?:day|ate) of that )(?<!d[ií]a del )(?<!d[ií]a de ese )"
+    + _MONTH_IN_FORMAT
+)
 _YEAR_DAY_FORMAT = re.compile(
-    r"(?:%y|yy|aa|jjjj|uuuu|a(?:ñ|ni)o|year|(?<![a-z])y(?=[-/._]|d{1,2}m))"
+    r"(?:%y|yy|aa|jjjj|uuuu|a(?:ñ|ni)o|year)"
     r"(?:[^a-z]|then)*"
     r"(?:%[de]|(?:dd?|do|jj|tt|d[ií]a|day)(?![a-ln-z]))"  # followed by the month or by no letter
     r"|(?<![a-z])y[^a-z]+d{1,2}[^a-z]+m"  # 'Y D M'; 'y día' alone is Spanish for 'and day'
+    r"|(?<![a-z])y\s*[-/._]\s*(?:%[de]|(?:dd?|do|jj|tt|d[ií]a|day)(?![a-ln-z]))"  # 'y-d-LLL', 'y/day'
     r"|(?<![a-z])[yaj][^a-z]*(?:d{1,2}|t{1,2})[^a-z]*m(?![a-gi-ln-z])"  # 'a_d_m', 'j_t_m', 'adm_HMS'
     # In words, as in 'año, luego día, luego mes': no month between the year and the day.
-    r"|(?:year|a(?:ñ|ni)o|yyyy|aaaa)(?:(?!month|mes|mm)[\s\S])*?"
-    r"(?<![^\W\d_])(?:day|d[ií]a|date|gg)(?![^\W\d_])[\s\S]*?(?:month|mes|mm)",
+    # 'month first' or 'month before day' tells the order, and so does 'month - day'.
+    rf"|{_YEAR_IN_FORMAT}(?:(?!{_MONTH_BUT_IN_DAY})[\s\S])*?{_DAY_IN_FORMAT}"
+    rf"(?:(?!{_MONTH_BUT_IN_DAY})[\s\S])*?{_MONTH_BUT_IN_DAY}"
+    r"(?!\s*(?:first|primero)\b|\s*(?:before|antes)\s+(?:(?:the|del|que el)\s+)?(?:day|date|d[ií]a)\b)"
+    r"(?!\s*[-/]\s*(?:d[ií]a|day)(?![a-z]))",
     re.IGNORECASE,
 )
 # ctime writes the year after the time: 'Thu Jan 15 10:00:00 UTC 2026'.
