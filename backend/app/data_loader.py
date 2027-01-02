@@ -975,31 +975,44 @@ _DATE_FORMAT_HINT = re.compile(
 )
 # A format that puts the day right after the year contradicts a cell such as '2026-03-04'.
 _YEAR_IN_FORMAT = (
-    r"(?<![^\W\d_])(?:%y|yyyy|yy|aaaa|aa|jjjj|uuuu|year|a(?:ñ|ni)o|[yaj])(?![^\W\d_])"
+    r"(?<![^\W\d_])(?:%y|yyyy|yy|aaaa|aa|jjjj|uuuu|years?|a(?:ñ|ni)os?|j)(?![^\W\d_])"
 )
-_DAY_IN_FORMAT = (
-    r"(?<![^\W\d_])(?:day|d[ií]a|date|gg|do|jj|tt|dd?|%[de])(?![^\W\d_])"
-)
+# 'do' in 'do not' is not a day, and 'date' is the label of the date when its order is explained.
+_DO_DAY = r"do(?!\s+not(?![^\W\d_]))"
+_DAY_SPELLING = rf"(?:{_DO_DAY}|dd?|jj|tt|d[ií]a|day)"
+_DAY_WORD = rf"(?:{_DAY_SPELLING}|gg)"
+_DAY_TOKEN = rf"(?:%[de]|{_DAY_SPELLING}(?![a-ln-z]))"
+_DAY_IN_FORMAT = rf"(?<![^\W\d_])(?:{_DAY_WORD}|%[de])(?![^\W\d_])"
+_DATE_WORD = r"(?<![^\W\d_])date(?![^\W\d_])"
 # A lone 'M' is the month, and 'comma' or 'mesa' are not 'mm' or 'mes'.
-_MONTH_IN_FORMAT = r"(?<![^\W\d_])(?:months?|mes(?:es)?|mm|m{1,4}|%m)(?![^\W\d_])"
+_MONTH_IN_FORMAT = r"(?<![^\W\d_])(?:month[a-z]*|mes(?:es)?|m{1,4}|%b|l{3,4})(?![^\W\d_])"
 # The month in 'day of the month' or 'día del mes' only names the day.
 _MONTH_BUT_IN_DAY = (
     r"(?<!(?:day|ate) of )(?<!(?:day|ate) of the )(?<!(?:day|ate) of that )(?<!d[ií]a del )(?<!d[ií]a de ese )"
     + _MONTH_IN_FORMAT
 )
+# A note after 'date' can still say that the month comes first.
+_FORMAT_ORDER_AFTER_MONTH = (
+    r"(?!\s*(?:first|primero)\b"
+    r"|\s*(?:before|antes)\s+(?:(?:the|del)\s+)?(?:day|date|d[ií]a)\b"
+    r"|\s*(?:then|luego)\s+(?:day|date|d[ií]a|d{1,2})(?![^\W\d_])"
+    r"|\s*[-/]\s*(?:day|date|d[ií]a|d{1,2})(?![^\W\d_]))"
+)
+_MAX_DATE_FORMAT_CHARS = 200
 _YEAR_DAY_FORMAT = re.compile(
     r"(?:%y|yy|aa|jjjj|uuuu|a(?:ñ|ni)o|year)"
     r"(?:[^a-z]|then)*"
-    r"(?:%[de]|(?:dd?|do|jj|tt|d[ií]a|day)(?![a-ln-z]))"  # followed by the month or by no letter
+    rf"{_DAY_TOKEN}"  # followed by the month or by no letter
     r"|(?<![a-z])y[^a-z]+d{1,2}[^a-z]+m"  # 'Y D M'; 'y día' alone is Spanish for 'and day'
-    r"|(?<![a-z])y\s*[-/._]\s*(?:%[de]|(?:dd?|do|jj|tt|d[ií]a|day)(?![a-ln-z]))"  # 'y-d-LLL', 'y/day'
-    r"|(?<![a-z])[yaj][^a-z]*(?:d{1,2}|t{1,2})[^a-z]*m(?![a-gi-ln-z])"  # 'a_d_m', 'j_t_m', 'adm_HMS'
+    # A lone 'y' joined to a day: 'y-d-LLL', 'y--d-LLL' or 'y, luego día, luego mes'.
+    rf"|(?<![a-z])y(?:[\s\-/._]*[-/._][\s\-/._]*|\s*,\s*(?:(?:luego|then)\s+)?){_DAY_TOKEN}"
+    r"|(?<![a-z])[yaj][^a-z]*(?:d{1,2}|t{1,2})[^a-z]*m(?![a-gi-ln-su-z])"  # 'a_d_m', 'j_t_m', 'adm_HMS'
     # In words, as in 'año, luego día, luego mes': no month between the year and the day.
-    # 'month first' or 'month before day' tells the order, and so does 'month - day'.
     rf"|{_YEAR_IN_FORMAT}(?:(?!{_MONTH_BUT_IN_DAY})[\s\S])*?{_DAY_IN_FORMAT}"
     rf"(?:(?!{_MONTH_BUT_IN_DAY})[\s\S])*?{_MONTH_BUT_IN_DAY}"
-    r"(?!\s*(?:first|primero)\b|\s*(?:before|antes)\s+(?:(?:the|del|que el)\s+)?(?:day|date|d[ií]a)\b)"
-    r"(?!\s*[-/]\s*(?:d[ií]a|day)(?![a-z]))",
+    # With 'date' as the label, 'month first', 'month before day' or 'month - day' still sets the order.
+    rf"|{_YEAR_IN_FORMAT}(?:(?!{_MONTH_BUT_IN_DAY})[\s\S])*?{_DATE_WORD}"
+    rf"(?:(?!{_MONTH_BUT_IN_DAY})[\s\S])*?{_MONTH_BUT_IN_DAY}{_FORMAT_ORDER_AFTER_MONTH}",
     re.IGNORECASE,
 )
 # ctime writes the year after the time: 'Thu Jan 15 10:00:00 UTC 2026'.
@@ -1126,12 +1139,15 @@ def _corrected_dates(series: pd.Series, date_format: object = None) -> pd.Series
     numbers = text.str.extract(_YEAR_FIRST_NUMBERS).astype(float)
     month, day = numbers[0].fillna(numbers[2]), numbers[1].fillna(numbers[3])
     format_text = str(date_format)
-    if not format_read and (
-        needs_order.any()
-        or _YEAR_DAY_FORMAT.search(format_text)
-        or (month.notna() & month.ne(day)).any() and not _DATE_FORMAT_HINT.search(format_text)
-    ):
-        raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
+    if not format_read:
+        if len(format_text) > _MAX_DATE_FORMAT_CHARS:
+            raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
+        if (
+            needs_order.any()
+            or _YEAR_DAY_FORMAT.search(format_text)
+            or (month.notna() & month.ne(day)).any() and not _DATE_FORMAT_HINT.search(format_text)
+        ):
+            raise ValidationError("The date format must be DD/MM/YYYY or MM/DD/YYYY.")
     day_first = stated is True or bool(day_month[0].gt(12).any())
     month_first = stated is False or bool(day_month[1].gt(12).any())
 
