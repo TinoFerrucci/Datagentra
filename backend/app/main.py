@@ -8,8 +8,10 @@ import os
 import re
 import threading
 import time
+from contextlib import aclosing, closing
 from typing import Any
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +23,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy.exc import SQLAlchemyError, StatementError
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import conversations as conv
 from app import data_loader as dl
@@ -89,33 +92,50 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def reject_foreign_origins(request: Request, call_next):
+# Middlewares pass receive and send through directly: BaseHTTPMiddleware buffers
+# the response, so streamed events could get ahead of a disconnect.
+def reject_foreign_origins(app: ASGIApp) -> ASGIApp:
     """CORS only hides the response: a request without preflight would still run."""
-    origin = request.headers.get("origin")
-    if origin is not None and origin not in _ALLOWED_ORIGINS:
-        return JSONResponse(status_code=403, content={"detail": "Origin not allowed. See ALLOWED_ORIGINS in the README."})
-    return await call_next(request)
+    async def middleware(scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "http":
+            origin = Request(scope).headers.get("origin")
+            if origin is not None and origin not in _ALLOWED_ORIGINS:
+                detail = "Origin not allowed. See ALLOWED_ORIGINS in the README."
+                return await JSONResponse(status_code=403, content={"detail": detail})(scope, receive, send)
+        await app(scope, receive, send)
 
+    return middleware
+
+
+app.add_middleware(reject_foreign_origins)
 
 # Stops DNS rebinding: a foreign domain that resolves to this machine keeps its own Host.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=_ALLOWED_HOSTS)
 
 
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    t0 = time.perf_counter()
-    response = await call_next(request)
-    duration_ms = (time.perf_counter() - t0) * 1000
-    logger.info(
-        "%s %s %d %.0fms | ip=%s",
-        request.method,
-        request.url.path,
-        response.status_code,
-        duration_ms,
-        request.client.host if request.client else "unknown",
-    )
-    return response
+def log_requests(app: ASGIApp) -> ASGIApp:
+    async def middleware(scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+
+        t0 = time.perf_counter()
+
+        async def log_start(message: Message):
+            if message["type"] == "http.response.start":
+                request = Request(scope)
+                logger.info(
+                    "%s %s %d %.0fms | ip=%s",
+                    request.method, request.url.path, message["status"], (time.perf_counter() - t0) * 1000,
+                    request.client.host if request.client else "unknown",
+                )
+            await send(message)
+
+        await app(scope, receive, log_start)
+
+    return middleware
+
+
+app.add_middleware(log_requests)
 
 
 @app.on_event("startup")
@@ -400,14 +420,35 @@ async def ask(request: Request, req: AskRequest):
 
 # ------ Streaming ask endpoint ------
 
-async def _save_stream_result(req: AskRequest, result: dict) -> str:
+class AskStreamResponse(StreamingResponse):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        async def send_event(message: Message):
+            await send(message)
+            # Buffered sends may not yield control to the disconnect listener.
+            await anyio.lowlevel.checkpoint()
+
+        # Listen even on ASGI 2.4+, where StreamingResponse only detects a
+        # disconnect on the next send (potentially after saving the answer).
+        async with anyio.create_task_group() as group:
+            async def stream():
+                async with aclosing(self.body_iterator):
+                    await self.stream_response(send_event)
+                group.cancel_scope.cancel()
+
+            group.start_soon(stream)
+            await self.listen_for_disconnect(receive)
+            group.cancel_scope.cancel()
+
+
+def _save_stream_result(req: AskRequest, result: dict) -> str:
+    # Finish both writes in the same worker even if the client leaves during the save.
     conv_id = req.conversation_id
     if conv_id is None:
-        conversation = await asyncio.to_thread(conv.create_conversation)
+        conversation = conv.create_conversation()
         conv_id = conversation["id"]
-    await asyncio.to_thread(conv.auto_title, conv_id, req.question)
-    await asyncio.to_thread(conv.add_message, conv_id, "user", req.question)
-    await asyncio.to_thread(conv.add_message, conv_id, "agent", result["summary"], result)
+    conv.auto_title(conv_id, req.question)
+    conv.add_message(conv_id, "user", req.question)
+    conv.add_message(conv_id, "agent", result["summary"], result)
     return conv_id
 
 
@@ -447,13 +488,15 @@ async def ask_stream(request: Request, req: AskRequest):
             if plan.get("needs_multiple_queries"):
                 events = multi_query_events(
                     req.question, ddl, engine, history, plan, session_id, get_llm(),
-                    source_name=source_name, stream=True,
+                    source_name=source_name, stream=True, check_cancelled=anyio.from_thread.check_cancelled,
                 )
-                while (event := await asyncio.to_thread(next, events, None)) is not None:
-                    if event["event"] == "done":
-                        result = {k: v for k, v in event.items() if k != "event"}
-                        event["conversation_id"] = await _save_stream_result(req, result)
-                    yield json.dumps(event) + "\n"
+                with closing(events):
+                    while (event := await anyio.to_thread.run_sync(next, events, None)) is not None:
+                        await anyio.lowlevel.checkpoint_if_cancelled()
+                        if event["event"] == "done":
+                            result = {k: v for k, v in event.items() if k != "event"}
+                            event["conversation_id"] = await asyncio.to_thread(_save_stream_result, req, result)
+                        yield json.dumps(event) + "\n"
                 return
 
             # Step 2: Generate SQL (using the plan)
@@ -509,16 +552,22 @@ async def ask_stream(request: Request, req: AskRequest):
                     if not stopped.is_set():
                         loop.call_soon_threadsafe(updates.put_nowait, text)
                     return
-                for raw in llm.stream(summary_prompt):
-                    if stopped.is_set():
-                        return
-                    # Reasoning models may send empty chunks before any text.
-                    loop.call_soon_threadsafe(summary_started.set)
-                    chunk = raw if isinstance(raw, str) else (
-                        raw.content if hasattr(raw, "content") else str(raw)
-                    )
-                    if chunk:
-                        loop.call_soon_threadsafe(updates.put_nowait, chunk)
+                chunks = llm.stream(summary_prompt)
+                try:
+                    for raw in chunks:
+                        if stopped.is_set():
+                            return
+                        # Reasoning models may send empty chunks before any text.
+                        loop.call_soon_threadsafe(summary_started.set)
+                        chunk = raw if isinstance(raw, str) else (
+                            raw.content if hasattr(raw, "content") else str(raw)
+                        )
+                        if chunk:
+                            loop.call_soon_threadsafe(updates.put_nowait, chunk)
+                finally:
+                    # A local model keeps generating until its stream is closed.
+                    if hasattr(chunks, "close"):
+                        chunks.close()
 
             summary_started = asyncio.Event()
 
@@ -538,6 +587,8 @@ async def ask_stream(request: Request, req: AskRequest):
             try:
                 while pending:
                     update = await updates.get()
+                    # A disconnect can arrive together with the last update: do not go on to save.
+                    await anyio.lowlevel.checkpoint_if_cancelled()
                     if isinstance(update, str):
                         summary += update
                         yield json.dumps({"event": "summary_chunk", "chunk": update}) + "\n"
@@ -578,7 +629,7 @@ async def ask_stream(request: Request, req: AskRequest):
                 "llm_provider": llm.provider_name,
                 "llm_model": llm.model,
             }
-            conv_id = await _save_stream_result(req, full_result)
+            conv_id = await asyncio.to_thread(_save_stream_result, req, full_result)
 
             yield json.dumps({"event": "done", **full_result, "conversation_id": conv_id}) + "\n"
 
@@ -587,7 +638,7 @@ async def ask_stream(request: Request, req: AskRequest):
         except Exception as exc:
             yield json.dumps({"event": "error", "detail": _friendly_llm_error(exc) or str(exc)}) + "\n"
 
-    return StreamingResponse(generate(), media_type="application/x-ndjson")
+    return AskStreamResponse(generate(), media_type="application/x-ndjson")
 
 
 # ------ Schema question suggestions ------

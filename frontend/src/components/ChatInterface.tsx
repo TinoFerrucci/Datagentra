@@ -15,8 +15,11 @@ import { cn } from '@/lib/utils'
 
 interface ChatInterfaceProps {
   messages: ChatMessage[]
+  /** Whether an answer is running, in this conversation or in another one */
   isLoading: boolean
+  isDeleting: boolean
   onAsk: (question: string) => void
+  onStop: () => void
   onNew: () => void
   llmInfo: LLMInfo | null
   activeSourceName: string
@@ -444,6 +447,10 @@ function AgentMessage({ message }: { message: ChatMessage }) {
             />
           )
         )}
+
+        {message.stopped && (
+          <p role="status" className="text-sm text-muted-foreground">Response stopped and not saved.</p>
+        )}
       </div>
     </div>
   )
@@ -471,7 +478,9 @@ const TOUCH_SLOP_PX = 10
 export function ChatInterface({
   messages,
   isLoading,
+  isDeleting,
   onAsk,
+  onStop,
   onNew,
   llmInfo,
   activeSourceName,
@@ -633,9 +642,13 @@ export function ChatInterface({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }
 
+  const canAsk = !isLoading && !isDeleting
+  const answeringElsewhere = isLoading && !messages.some((m) => m.isStreaming)
+  const canSend = canAsk && input.trim() !== ''
+
   const handleSubmit = () => {
     const q = input.trim()
-    if (!q || isLoading) return
+    if (!canSend) return
     setInput('')
     onAsk(q)
   }
@@ -797,18 +810,6 @@ export function ChatInterface({
               </div>
             ))}
 
-            {isLoading && (
-              <div className="flex gap-3">
-                <div className="w-7 h-7 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 mt-0.5">
-                  <img src={logoUrl} alt="" className="w-4 h-4 object-contain opacity-70" />
-                </div>
-                <div className="flex-1 min-w-0 space-y-2 pt-0.5">
-                  <div className="h-3 w-3/4 rounded bg-muted animate-pulse" />
-                  <div className="h-3 w-1/2 rounded bg-muted animate-pulse" />
-                  <p className="text-[11px] text-muted-foreground pt-1">Analyzing query...</p>
-                </div>
-              </div>
-            )}
             <div ref={bottomRef} />
           </div>
         )}
@@ -840,29 +841,37 @@ export function ChatInterface({
               onKeyDown={handleKeyDown}
               placeholder="Ask a question about your data..."
               rows={1}
-              className="flex-1 bg-transparent text-sm resize-none outline-none placeholder:text-muted-foreground min-h-[24px] max-h-40"
+              aria-label="Question"
+              className="min-w-0 flex-1 bg-transparent text-sm resize-none outline-none placeholder:text-muted-foreground min-h-[24px] max-h-40"
               style={{ height: 'auto' }}
               onInput={(e) => fitHeight(e.currentTarget, scrollRef.current)}
             />
             <button
-              onClick={handleSubmit}
-              disabled={!input.trim() || isLoading}
-              title="Send"
-              aria-label="Send message"
+              onClick={isLoading ? onStop : handleSubmit}
+              disabled={!isLoading && !canSend}
+              title={isLoading ? 'Stop' : 'Send'}
+              aria-label={isLoading ? 'Stop' : 'Send message'}
               className={cn(
-                'w-8 h-8 rounded-lg flex items-center justify-center transition-all flex-shrink-0 active:scale-[0.98]',
-                input.trim() && !isLoading
+                'h-8 rounded-lg flex items-center justify-center transition-all flex-shrink-0 active:scale-[0.98]',
+                isLoading ? 'px-3 text-sm font-medium' : 'w-8',
+                isLoading || canSend
                   ? 'bg-primary text-primary-foreground hover:bg-primary/90'
                   : 'bg-muted text-muted-foreground cursor-not-allowed'
               )}
             >
-              {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+              {isLoading ? 'Stop' : <Send className="w-4 h-4" />}
             </button>
           </div>
-          <p className="text-[11px] text-muted-foreground mt-2 text-center flex items-center justify-center gap-1">
-            <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">Enter</kbd>
-            to send
-            <span className="mx-0.5">·</span>
+          <p className="text-[11px] text-muted-foreground mt-2 text-center flex flex-wrap items-center justify-center gap-1">
+            {isDeleting && <span>Deleting this conversation...</span>}
+            {answeringElsewhere && <span>Still answering in another conversation.</span>}
+            {canAsk && (
+              <>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">Enter</kbd>
+                to send
+                <span className="mx-0.5">·</span>
+              </>
+            )}
             <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">Shift</kbd>
             <span>+</span>
             <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">Enter</kbd>

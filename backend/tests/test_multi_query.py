@@ -1,4 +1,6 @@
+import asyncio
 import json
+import threading
 from unittest.mock import Mock
 
 import httpx
@@ -541,3 +543,94 @@ def test_decisions_receive_bounded_samples_until_fifth_query(ask, mock_llm):
         assert len(sample[0]["rows"]) == 30
     summary_prompt = mock_llm.invoke.call_args.args[0]
     assert "id: total=160.00, avg=2.50, min=1.00, max=4.00" in summary_prompt
+
+
+@pytest.mark.parametrize("multiple, disconnect_after", [
+    *((multiple, event) for multiple in (False, True) for event in ("plan", "data", "summary_chunk", "chart")),
+    (True, "decision"), (True, "reading"), (False, "reading"), (False, "thinking"),
+])
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_stream_disconnect(ask, test_app, mock_llm, multiple, disconnect_after, spec_version):
+    # TestClient buffers the whole response. Drive the ASGI app, including every middleware, directly.
+    answers = (PLAN, FIRST, NEXT, SECOND, STOP) if multiple else ('{"needs_chart": true}', FIRST)
+    incoming = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    replies = iter(answers)
+
+    def disconnect_in_worker():
+        loop.call_soon_threadsafe(incoming.put_nowait, {"type": "http.disconnect"})
+        assert release.wait(timeout=3)
+
+    def invoke(prompt):
+        if not multiple and "visualization engineer" in prompt:
+            # The chart is requested during the summary. Answer it once the summary has ended.
+            assert closed.wait(timeout=3)
+            return "table"
+        answer = next(replies)
+        if answer == NEXT and disconnect_after == "decision":
+            disconnect_in_worker()
+        return answer
+
+    mock_llm.invoke = Mock(side_effect=invoke)
+    chunks = iter(["partial", "remaining"])
+    closed = threading.Event()
+
+    def summary():
+        try:
+            if disconnect_after == "thinking":
+                disconnect_in_worker()
+            yield next(chunks)
+            if disconnect_after == "reading":
+                disconnect_in_worker()
+                yield "in flight"
+            elif disconnect_after == "summary_chunk" and not multiple:
+                # The next chunk is requested without waiting for this one to be sent.
+                assert release.wait(timeout=3)
+                yield "in flight"
+            yield from chunks
+        finally:
+            closed.set()
+
+    # Hold a reference so that garbage collection cannot stand in for close().
+    mock_llm.stream = Mock(return_value=summary())
+    conversation_id = conversations.create_conversation()["id"]
+    body = json.dumps({"question": QUESTION, "conversation_id": conversation_id}).encode()
+    scope = {
+        "type": "http", "method": "POST", "path": "/api/ask/stream", "query_string": b"",
+        "headers": [
+            (b"host", b"localhost:8000"), (b"origin", b"http://localhost:5173"), (b"content-type", b"application/json"),
+        ],
+        "asgi": {"spec_version": spec_version},
+    }
+    incoming.put_nowait({"type": "http.request", "body": body})
+    events = []
+
+    async def receive():
+        message = await incoming.get()
+        if message["type"] == "http.disconnect" and multiple:
+            loop.call_soon(release.set)
+        return message
+
+    async def send(message):
+        if message.get("body"):
+            event = json.loads(message["body"])
+            events.append(event["event"])
+            if events[-1] == disconnect_after:
+                incoming.put_nowait({"type": "http.disconnect"})
+
+    await asyncio.wait_for(test_app.app(scope, receive, send), timeout=5)
+    release.set()  # A single query does not wait for the chunk in flight.
+    expected = ["plan", "sql", "data"] + (["sql", "data"] if multiple else []) + ["summary_chunk", "summary_chunk", "chart"]
+    last_event = {"decision": "data", "thinking": "data", "reading": "summary_chunk"}.get(disconnect_after, disconnect_after)
+    assert events == expected[:expected.index(last_event) + 1]
+    calls = {"plan": 1, "data": 2, "decision": 3}.get(disconnect_after, len(answers))
+    charts = sum(not multiple and "visualization engineer" in call.args[0] for call in mock_llm.invoke.call_args_list)
+    assert mock_llm.invoke.call_count - charts == calls
+    if last_event == "data":
+        assert charts == 0
+    assert mock_llm.stream.call_count == int("summary_chunk" in events or disconnect_after == "thinking")
+    if last_event == "summary_chunk" or disconnect_after == "thinking":
+        assert closed.wait(timeout=3)
+        assert next(chunks, None) == "remaining"
+    assert conversations.get_conversation(conversation_id)["messages"] == []

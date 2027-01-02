@@ -2,7 +2,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it, vi } from 'vitest'
 import App from '@/App'
 
-const { slots, cursor, clicks } = vi.hoisted(() => ({
+const { slots, cursor, clicks, chat } = vi.hoisted(() => ({
+  chat: { busy: false, deleting: false, active: 'A' },
   slots: [] as unknown[],
   cursor: { index: 0 },
   clicks: new Map<string, () => void>(),
@@ -16,6 +17,14 @@ vi.mock('@/hooks/useDatagentra', async (importOriginal) => {
     ...original,
     useDatagentra: () => ({
       ...original.useDatagentra(),
+      isLoading: chat.busy,
+      messages: chat.busy && chat.active === 'A'
+        ? [{ id: 'a', type: 'agent', content: 'Partial', timestamp: new Date(0), isStreaming: true }]
+        : [],
+      answeringConversationId: chat.busy ? 'A' : null,
+      isDeleting: chat.deleting,
+      activeConversationId: chat.busy ? chat.active : null,
+      conversations: chat.busy ? [{ id: 'A', title: 'Sales' }, { id: 'B', title: 'Products' }] : [],
       dataSources: [
         { id: 'sqlite_default', type: 'sqlite', name: 'E-commerce (default)', active: true },
         { id: 'upload', type: 'csv', name: 'ventas.csv', active: false },
@@ -66,5 +75,27 @@ it('offers to replace an uploaded CSV from the list of sources, and only that on
   expect(dialog).toContain('Replace ventas.csv</h2>')
   clicks.get('Close add data source')!()
   expect(render()).not.toContain('Replace ventas.csv</h2>')
+  vi.unstubAllGlobals()
+})
+
+it.each(['A', 'B'])('keeps the other conversations available during an answer in A (viewing %s)', (active) => {
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
+  vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) })
+  slots.length = 0
+  chat.busy = true
+  chat.active = active
+  const html = render()
+  const buttons = html.match(/<button\b.*?<\/button>/g)!
+  const disabled = (text: string) => buttons.filter((b) => b.includes(text)).map((b) => b.includes('disabled=""'))
+  expect(disabled('title="New conversation"')).toEqual([false, false])
+  expect(disabled('>Sales<')).toEqual([false])
+  expect(disabled('>Products<')).toEqual([false])
+  expect(disabled('aria-label="Delete conversation"')).toEqual([true, false])
+  expect(disabled('>Stop<')).toEqual([false])
+  expect(html.includes('Still answering in another conversation.')).toBe(active === 'B')
+  chat.deleting = true
+  expect(render()).toContain('Deleting this conversation...')
+  chat.deleting = false
+  chat.busy = false
   vi.unstubAllGlobals()
 })
