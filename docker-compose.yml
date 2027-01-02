@@ -24,6 +24,8 @@ services:
     environment:
       SQLITE_DB_PATH: /app/db/datagentra.db
       CONVERSATIONS_DB_PATH: /app/db/conversations.db
+      # What is chosen in the page is saved here, and wins over backend/.env
+      LLM_SETTINGS_PATH: /app/db/llm.env
     # Only this machine: the API has no authentication (see "Access from another machine" in the README)
     ports:
       - "127.0.0.1:8000:8000"
