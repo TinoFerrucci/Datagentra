@@ -411,4 +411,114 @@ describe('images in the exported Markdown', () => {
 
     expect(exported(`${block}\n${link}`)).toContain(link)
   })
+
+  it.each([
+    ['a bullet list', '- Tipos\n\n    Use List<String> here', 'List&lt;String>'],
+    ['a numbered list', '1. Tipos\n\n    one<br>two', 'one&lt;br>two'],
+    ['a list marker followed by a tab', '-\tTipos\n\n      List<T>', 'List&lt;T>'],
+    ['a nested list', '- a\n\n  - b\n\n      List<T>', 'List&lt;T>'],
+    ['the outer item after a nested one', '- a\n\n  - b\n\n  c\n\n    List<T>', 'List&lt;T>'],
+    ['a list with a lazy line', '- a\nb\n\n    List<T>', 'List&lt;T>'],
+    ['a list with an indented fence', '- a\n\n  ```\n  x\n  ```\n\n    List<T>', 'List&lt;T>'],
+    ['a paragraph without an empty line before', 'Text\n    List<T>', 'List&lt;T>'],
+    ['a line after an indented block', '    code\nList<T>', 'List&lt;T>'],
+  ])('escapes text that is not code in %s', (_, summary, expected) => {
+    expect(exported(summary)).toContain(expected)
+  })
+
+  it.each([
+    ['inside a list item', '- a\n\n      a <b'],
+    ['after a list has ended', '- a\n\nText:\n\n    a <b'],
+    ['after a fence that ends a list', '- a\n\n```\nx\n```\n\n    a <b'],
+    ['after code that looks like a list', '    - x\n\n    a <b'],
+    ['with a tab', 'Values:\n\n\ta <b'],
+    ['with spaces and a tab', 'Values:\n\n  \ta <b'],
+    ['in an item whose marker is followed by a tab', '-\ta\n\n        a <b'],
+  ])('keeps an indented code block %s', (_, summary) => {
+    expect(exported(summary)).toContain('a <b')
+  })
+
+  it.each([
+    ['a row that starts with a pipe', '| `x | List<T> ` |'],
+    ['a quoted row', '> | `x | List<T> ` |'],
+    ['a table without outer pipes', 'a | b\n--|--\n`x | List<T> `'],
+    ['two rows of a table', 'a | b\n:-|-:\nc | `x\nList<T>` | d'],
+  ])('does not take inline code out of a cell in %s', (_, summary) => {
+    expect(exported(summary)).toContain('List&lt;T>')
+  })
+
+  it.each(['| `List<T>` |', '| `a \\| List<T>` |', '`a | List<T>`'])('keeps the inline code of %j', (summary) => {
+    expect(exported(summary)).toContain(summary)
+  })
+
+  it('does not open inline code with a backtick inside an autolink', () => {
+    expect(exported('<https://example.invalid/`> List<T> `')).toContain('List&lt;T>')
+  })
+
+  it.each(['javascript:alert(1)', 'data:text/html,x', 'vbscript:x'])('does not keep the autolink <%s>', (target) => {
+    expect(exported(`See <${target}>`)).toContain(`&lt;${target}>`)
+  })
+
+  it('keeps an email autolink', () => {
+    expect(exported('Write to <ana@example.invalid>')).toContain('<ana@example.invalid>')
+  })
+
+  it.each([
+    ['unclosed', `\`\`\`mermaid\nflowchart LR\n  ${node}`],
+    ['quoted', `> \`\`\`mermaid\n> flowchart LR\n>   ${node}\n> \`\`\``],
+  ])('breaks a Mermaid node in an %s block of the summary', (_, summary) => {
+    expect(exported(summary)).not.toContain('@{')
+  })
+
+  it.each(['`a < b`', '<https://example.invalid/a>', '<ana@example.invalid>'])(
+    'still escapes an image and a tag next to %s',
+    (safe) => {
+      const md = exported(`${safe}${image}<img src=x>${safe}`)
+
+      expect(md).toContain(safe)
+      expect(md).not.toMatch(/!\[|<img/)
+    },
+  )
+
+  it('does not leave an image in inline code', () => {
+    expect(exported(`\`${image} <img src=x>\``)).not.toMatch(/!\[|<img/)
+  })
+
+  it.each([
+    ['a heading', '- Item\n# Heading\n    List<T>'],
+    ['a quote', '- Item\n> quote\n\n    List<T>'],
+    ['a thematic break', '- Item\n***\n\n    List<T>'],
+    ['a paragraph with a margin', '- Item\n\n Text\n\n    List<T>'],
+    ['a fence', '- Item\n```\nx\n```\n\n    List<T>'],
+    ['a fence with a margin', '- Item\n\n ```\n x\n ```\n\n    List<T>'],
+    ['a line of a fence with less indentation', '- Item\n\n  ```\nx\n  ```\n\n    List<T>'],
+    ['a paragraph right after a fence', '- Item\n\n  ```\n  x\n  ```\ntext\n\n    List<T>'],
+    ['a paragraph right after an indented block', '- Item\n\n      x\ntext\n2. two\n\n      List<T>'],
+    ['a sublist, back in the parent', '- a\n\n     - b\n\n   c\n\n      List<T>'],
+    ['a sibling with less indentation', '  - a\n- b\n\n    <i>\n\n      List<T>'],
+    ['a thematic break that is not a list', '* * *\n\n    List<T>'],
+    ['a number in the middle of a paragraph', 'Total:\n2. results\n\n    List<T>'],
+    ['an empty marker in the middle of a paragraph', 'Total:\n*\n\n    List<T>'],
+    ['a dash in an indented line of a paragraph', 'Text\n    - note\n\n      List<T>'],
+    ['a fence that is not closed', '- Item\n```\n\n    List<T>'],
+    ['a tilde fence that is not closed', '- Item\n~~~\n\n    List<T>'],
+    ['a dash inside a fence', '   ```\n- x\n   ```\n\n    List<T>'],
+    ['a number in a paragraph after a fence', '```\nx\n```\ntext\n2. results\n\n      List<T>'],
+    ['a marker followed by many spaces', '-     code\n\n      List<T>'],
+    ['an empty marker followed by spaces', '-    \n  a\n\n      List<T>'],
+  ])('keeps an indented code block after %s', (_, summary) => {
+    expect(exported(summary)).toContain('    List<T>')
+  })
+
+  it.each([
+    ['a list right after a fence', '```\nx\n```\n- b\n\n    List<T>'],
+    ['a list that goes on with another kind of marker', '- a\n10. b\n\n      List<T>'],
+    ['a list with an empty line in its fence', '- a\n\n  ```\n  x\n\n  y\n  ```\n\n    List<T>'],
+    ['a numbered list that goes on', '1. a\n2. b\n\n    List<T>'],
+    ['a numbered list right after a paragraph', 'Steps:\n1. a\n\n    List<T>'],
+    ['a numbered list right after an indented block', '    x\n2. b\n\n    List<T>'],
+    ['the parent of a sublist, with a margin', '- a\n\n     - b\n\n   c\n\n     List<T>'],
+  ])('escapes the text of %s', (_, summary) => {
+    expect(exported(summary)).toContain('List&lt;T>')
+  })
 })
