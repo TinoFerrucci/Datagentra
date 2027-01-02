@@ -21,7 +21,9 @@ type Props = {
   ref?: (dialog: unknown) => void
   onKeyDownCapture?: (event: KeyEvent) => void
   onKeyDown?: (event: KeyEvent) => void
-  onCancel?: (event: { target: unknown; currentTarget: unknown; preventDefault: () => void }) => void
+  onClose?: (event: { currentTarget: unknown }) => void
+  onFocus?: (event: { target: unknown }) => void
+  onCancel?: (event: { cancelable: boolean; target: unknown; currentTarget: unknown; preventDefault: () => void }) => void
 }
 
 const { slots, cursor, elements, effects, dialog } = vi.hoisted(() => ({
@@ -173,11 +175,179 @@ it('gives the focus to "Connect database" when the button that opened the window
   expect(focused).toEqual(['connect'])
 })
 
+it('returns the focus of "Add data source" to the button that opened it while it is there', () => {
+  const focused: string[] = []
+  const opener = { isConnected: true, closest: () => null, focus: () => focused.push('opener') }
+  const connect = { closest: () => null, focus: () => focused.push('connect') }
+  vi.stubGlobal('document', { activeElement: opener, body: {}, getElementById: () => connect, addEventListener: () => {} })
+
+  render(addDataSource())
+  open()()
+  expect(focused).toEqual(['opener'])
+})
+
+it.each([
+  ['moves it to "Connect database" when the focus is left on the page', [], true, ['opener', 'connect']],
+  ['moves it there too after going to another button of the same row', ['row'], true, ['opener', 'connect']],
+  ['moves it there after leaving the row and coming back', ['outside', 'row'], true, ['opener', 'connect']],
+  ['leaves the focus where it is', [], false, ['opener']],
+  ['leaves the focus alone after it has moved out of the row', ['outside'], true, ['opener']],
+])('after the button that opened the window goes away later, %s', (_, moves, onPage, expected) => {
+  const focused: string[] = []
+  const inRow = {}
+  const row = { querySelector: () => null, contains: (node: unknown) => node === inRow }
+  const opener = { isConnected: true, closest: () => row, focus: () => focused.push('opener') }
+  const connect = { closest: () => null, focus: () => focused.push('connect') }
+  let changed = () => {}
+  let watching = false
+  vi.stubGlobal('MutationObserver', class {
+    constructor(callback: () => void) { changed = () => { if (watching) callback() } }
+    observe() { watching = true }
+    disconnect() { watching = false }
+  })
+  const listeners = new Set<(event: { target: unknown }) => void>()
+  const page = {
+    activeElement: opener as object,
+    body: {},
+    getElementById: (id: string) => id === 'connect-database' ? connect : null,
+    addEventListener: (_: string, listener: () => void) => listeners.add(listener),
+    removeEventListener: (_: string, listener: () => void) => listeners.delete(listener),
+  }
+  vi.stubGlobal('document', page)
+
+  render(addDataSource())
+  open()()
+  // Something else on the page changes first.
+  changed()
+  expect(focused).toEqual(['opener'])
+
+  moves.forEach((to) => listeners.forEach((listener) => listener({ target: to === 'row' ? inRow : {} })))
+  // The new source takes the place of the old one, and its row goes away with the button.
+  opener.isConnected = false
+  page.activeElement = onPage ? page.body : {}
+  changed()
+  changed()
+  expect(focused).toEqual(expected)
+  expect(listeners.size).toBe(0)
+})
+
+it('follows only once the button of a window that is closed again and again', () => {
+  const row = { querySelector: () => null, contains: () => true }
+  const opener = { isConnected: true, closest: () => row, focus: () => {} }
+  const watching = new Set<object>()
+  vi.stubGlobal('MutationObserver', class {
+    observe(target: unknown) { if (target === body) watching.add(this) }
+    disconnect() { watching.delete(this) }
+  })
+  const body = {}
+  const listeners = new Set<() => void>()
+  vi.stubGlobal('document', {
+    activeElement: opener,
+    body,
+    addEventListener: (_: string, listener: () => void) => listeners.add(listener),
+    removeEventListener: (_: string, listener: () => void) => listeners.delete(listener),
+  })
+
+  for (let times = 0; times < 3; times++) {
+    slots.length = 0
+    render(addDataSource())
+    open()()
+  }
+  expect(watching.size).toBe(1)
+  expect(listeners.size).toBe(1)
+})
+
+it.each([
+  ['Add data source', (onClose: () => void) => addDataSource(vi.fn(), onClose), 1],
+  ['LLM settings', (onClose: () => void) => settings(onClose), 1],
+  ['Welcome to Datagentra', () => <SetupWizard onSave={vi.fn()} />, 0],
+])('opens "%s" again when the browser closes it by itself, and asks the page to close it', (_, window, closed) => {
+  const onClose = vi.fn()
+  vi.stubGlobal('document', { querySelectorAll: () => [] })
+  render(window(onClose))
+  const node = { open: false, isConnected: true, showModal: vi.fn() }
+
+  find('dialog')[0].onClose!({ currentTarget: node })
+  expect(node.showModal).toHaveBeenCalledOnce()
+  expect(onClose).toHaveBeenCalledTimes(closed)
+})
+
+it('asks the page once when the browser closes it in spite of "cancel"', () => {
+  const onClose = vi.fn()
+  render(settings(onClose))
+  const { onCancel, onClose: closed } = find('dialog')[0]
+  const node = { open: false, isConnected: true, showModal: vi.fn() }
+
+  // As on a second Back: "cancel" cannot stop it, and "close" comes after.
+  onCancel!({ cancelable: false, target: node, currentTarget: node, preventDefault: vi.fn() })
+  closed!({ currentTarget: node })
+  expect(onClose).toHaveBeenCalledOnce()
+})
+
+it('gives the focus back to the control that had it when it opens the dialog again', () => {
+  render(<SetupWizard onSave={vi.fn()} />)
+  const { onFocus, onClose } = find('dialog')[0]
+  const focused: string[] = []
+  const control = (name: string) => ({ focus: () => { focused.push(name); onFocus!({ target: control(name) }) } })
+  // Opening the dialog puts the focus on its first control.
+  const node = { open: false, isConnected: true, showModal: () => control('first').focus() }
+
+  control('second').focus()
+  onClose!({ currentTarget: node })
+  expect(focused).toEqual(['second', 'first', 'second'])
+})
+
+it.each([
+  ['the page has taken it away', { open: false, isConnected: false }],
+  ['it is open again', { open: true, isConnected: true }],
+])('ignores the notice that the dialog closed when %s', (_, state) => {
+  const onClose = vi.fn()
+  render(settings(onClose))
+  const node = { ...state, showModal: vi.fn() }
+
+  find('dialog')[0].onClose!({ currentTarget: node })
+  expect(node.showModal).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+})
+
+it('announces a failed save of the wizard', async () => {
+  answerModels()
+  const draw = () => render(<SetupWizard onSave={async () => { throw new Error('Disk full.') }} />)
+  draw()
+  // The second card picks Ollama.
+  find('button')[1].onClick!()
+  draw()
+  effects[effects.length - 1]()
+  await vi.waitFor(() => expect(draw()).toContain('llama3:8b'))
+  find('button').find((props) => Array.isArray(props.children) && props.children[0] === 'Use ')!.onClick!()
+  await vi.waitFor(() => expect(draw()).toMatch(/<div role="alert"[^>]*>Disk full\.<\/div>/))
+})
+
+it.each([
+  ['wizard', false, 'Ollama is not running or not reachable'],
+  ['wizard', true, 'Ollama is running — 2 models available'],
+  ['settings', false, 'Ollama not reachable'],
+  ['settings', true, '2 models available'],
+])('announces the state of Ollama in the %s (running: %s)', async (where, running, message) => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ running, models: running ? LOCAL_MODELS : [] })))
+  const draw = () => render(where === 'wizard' ? <SetupWizard onSave={vi.fn()} /> : settings())
+  draw()
+  // The second card of the wizard, and the second choice of the settings, pick Ollama.
+  if (where === 'wizard') find('button')[1].onClick!()
+  else find('button').filter((props) => props['aria-pressed'] !== undefined)[1].onClick!()
+  draw()
+  // The wizard asks from its last part; the settings, from the window itself, which comes first.
+  effects[where === 'wizard' ? effects.length - 1 : 0]()
+  await vi.waitFor(() => expect(draw()).toMatch(new RegExp(`<span role="status"[^>]*>${message}</span>`)))
+})
+
 it.each([
   ['Add data source', (onClose: () => void) => addDataSource(vi.fn(), onClose)],
   ['LLM settings', (onClose: () => void) => settings(onClose)],
 ])('closes "%s" with Escape, and with no other key', (_, window) => {
   const onClose = vi.fn()
+  // No rename is open.
+  vi.stubGlobal('document', { querySelectorAll: () => [] })
   render(window(onClose))
 
   const enter = press('Enter')
@@ -208,6 +378,7 @@ it.each([
   const body = {}
   vi.stubGlobal('document', {
     body,
+    querySelectorAll: () => [],
     addEventListener: (_: string, listener: () => void) => listeners.add(listener),
     removeEventListener: (_: string, listener: () => void) => listeners.delete(listener),
   })
@@ -237,11 +408,11 @@ it('follows a request of the browser to close the dialog, but not the one of a f
   const { onCancel } = find('dialog')[0]
   const node = {}
 
-  onCancel!({ target: {}, currentTarget: node, preventDefault: vi.fn() })
+  onCancel!({ cancelable: true, target: {}, currentTarget: node, preventDefault: vi.fn() })
   expect(onClose).not.toHaveBeenCalled()
 
   const preventDefault = vi.fn()
-  onCancel!({ target: node, currentTarget: node, preventDefault })
+  onCancel!({ cancelable: true, target: node, currentTarget: node, preventDefault })
   expect(preventDefault).toHaveBeenCalledOnce()
   expect(onClose).toHaveBeenCalledOnce()
 })

@@ -72,8 +72,16 @@ export function AddDataSourceModal({
     onClose()
   }
 
+  // Escape from anywhere in the window cancels an open rename before it closes the window.
+  const dismiss = () => {
+    const cancels = [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Cancel rename"]')]
+    if (cancels.length === 0) return close()
+    // One that is already sent cannot be cancelled, and the window waits for it.
+    cancels.find((button) => button.getAttribute('aria-disabled') !== 'true')?.click()
+  }
+
   return (
-    <Modal titleId="add-data-source-title" onClose={applying ? undefined : close} fallbackFocusId="connect-database">
+    <Modal titleId="add-data-source-title" onClose={applying ? undefined : dismiss} fallbackFocusId="connect-database">
       <div className="w-full max-w-lg bg-card border border-border rounded-xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-border">
           <h2 id="add-data-source-title" className="min-w-0 truncate font-semibold text-base tracking-tight">
@@ -600,6 +608,8 @@ function ColumnRow({
 
   // Closes the field without renaming, and gives the focus back to the pencil that opened it.
   const cancelRename = () => {
+    // Once sent, the column is renamed anyway.
+    if (loading) return
     setCancelled(true)
     setEditing(false)
     setDraft(name)
@@ -661,7 +671,7 @@ function ColumnRow({
           <button onClick={commitRename} aria-disabled={loading} title="Confirm rename" aria-label="Confirm rename" className="text-accent hover:text-accent/80 flex-shrink-0">
             {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
           </button>
-          <button onClick={cancelRename} title="Cancel rename" aria-label="Cancel rename" className="text-muted-foreground hover:text-foreground flex-shrink-0">
+          <button onClick={cancelRename} aria-disabled={loading} title="Cancel rename" aria-label="Cancel rename" className="text-muted-foreground hover:text-foreground flex-shrink-0 aria-disabled:opacity-50">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>

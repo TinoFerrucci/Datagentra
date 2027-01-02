@@ -474,7 +474,10 @@ it.each([
 const OLDER = { id: 'older-upload', name: 'ventas.csv' }
 const LEAVE = {
   'the X': () => clicks.get('Close add data source')!(),
-  Escape: () => keys.dialog!(keyEvent('Escape')),
+  Escape: () => {
+    stubPage('')
+    keys.dialog!(keyEvent('Escape'))
+  },
   'another tab': () => clicks.get('PostgreSQL')!(),
 }
 
@@ -719,6 +722,7 @@ it('does not close with Escape while a correction is being applied', async () =>
 
   finish(Response.json({ detail: 'No correction.' }, { status: 422 }))
   await pending
+  vi.stubGlobal('document', { querySelectorAll: () => [] })
   render(undefined, onClose)
   keys.dialog!(keyEvent('Escape'))
   expect(onClose).toHaveBeenCalledOnce()
@@ -871,4 +875,87 @@ it.each([
 
   expect(alertText(render(replaces, undefined, onUpload))).toBe(SEVERAL)
   expect(onUpload).not.toHaveBeenCalled()
+})
+
+// The page as the window reads it: one "Cancel rename" button for each rename on screen.
+// A click reaches the last of them, which is the one that the test keeps.
+function stubPage(html: string) {
+  vi.stubGlobal('document', {
+    querySelectorAll: (selector: string) => {
+      expect(selector).toBe('[aria-label="Cancel rename"]')
+      return [...html.matchAll(/<button[^>]*aria-label="Cancel rename"[^>]*>/g)].map(([tag]) => ({
+        getAttribute: () => tag.includes('aria-disabled="true"') ? 'true' : 'false',
+        click: () => clicks.get('Cancel rename')!(),
+      }))
+    },
+  })
+}
+
+// Uploads a file with the columns a and b, and returns what answers a rename.
+async function uploadTwoColumns() {
+  const server = { finish: (() => {}) as (response: Response) => void, renames: 0, removed: 0 }
+  vi.stubGlobal('fetch', vi.fn(async (url: string, request?: RequestInit) => {
+    const path = new URL(url).pathname
+    if (request?.method === 'DELETE') server.removed++
+    if (path === '/api/upload/rename-column') {
+      server.renames++
+      return new Promise<Response>((resolve) => { server.finish = resolve })
+    }
+    return Response.json(path === '/api/upload'
+      ? { session_id: 'csv-preview', source_type: 'csv', filename: 'data.csv', columns_info: { a: { dtype: 'INT', null_pct: 0 }, b: { dtype: 'INT', null_pct: 0 } }, preview_rows: [] }
+      : { sources: [], active: null })
+  }))
+  vi.useFakeTimers()
+  render()
+  await dropzone.mock.lastCall![0].onDrop([new File(['a,b\n1,2\n'], 'data.csv')])
+  render()
+  return server
+}
+
+it.each(['Escape in the field', 'Escape on its buttons', 'Escape elsewhere in the window', 'Cancel rename'])('does not cancel a rename already sent, on %s', async (way) => {
+  const server = await uploadTwoColumns()
+  clicks.get('Rename column')!()
+  render()
+  editName.current!({ target: { value: 'total' } })
+  render()
+  keys.field!(keyEvent('Enter'))
+  const onClose = vi.fn()
+  const pending = render(undefined, onClose)
+  stubPage(pending)
+
+  const event = keyEvent('Escape')
+  if (way === 'Cancel rename') clicks.get('Cancel rename')!()
+  else if (way === 'Escape in the field') keys.field!(event)
+  else if (way === 'Escape on its buttons') keys.row!(event)
+  else keys.dialog!(event)
+
+  expect(onClose).not.toHaveBeenCalled()
+  expect(server.removed).toBe(0)
+  const after = render()
+  expect(after).toMatch(/<input[^>]*aria-label="New name for b"[^>]*value="total"/)
+  expect(after).toMatch(/<button[^>]*aria-disabled="true"[^>]*aria-label="Cancel rename"/)
+  // The answer arrives before the test ends, so it does not reach the next one.
+  server.finish(Response.json({ detail: 'No such column.' }, { status: 422 }))
+  await vi.waitFor(() => expect(render()).toContain('No such column.'))
+})
+
+it('cancels an open rename, and keeps the window, on Escape elsewhere in it', async () => {
+  const server = await uploadTwoColumns()
+  clicks.get('Rename column')!()
+  const onClose = vi.fn()
+  stubPage(render(undefined, onClose))
+
+  keys.dialog!(keyEvent('Escape'))
+  expect(onClose).not.toHaveBeenCalled()
+  const after = render(undefined, onClose)
+  expect(after).not.toContain('New name for b')
+  expect(after).toContain('Use this source')
+  expect(server.renames).toBe(0)
+  expect(server.removed).toBe(0)
+
+  // With nothing left to cancel, the next one closes the window.
+  stubPage(after)
+  keys.dialog!(keyEvent('Escape'))
+  expect(onClose).toHaveBeenCalledOnce()
+  expect(server.removed).toBe(1)
 })
