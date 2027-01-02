@@ -557,6 +557,8 @@ export function useDatagentra() {
   const [llmInfo, setLlmInfo] = useState<LLMInfo | null>(null)
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null)
   const [generatedSuggestions, setGeneratedSuggestions] = useState<string[] | null>(null)
+  // The upload that could not be removed, and why.
+  const [removeError, setRemoveError] = useState<{ id: string; message: string } | null>(null)
   const suggestions = generatedSuggestions ?? (
     activeSource?.id === 'sqlite_default' ? DEFAULT_SUGGESTIONS : schemaSuggestions(schema)
   )
@@ -713,6 +715,22 @@ export function useDatagentra() {
     }
   }, [fetchSchema, setActiveSource])
 
+  // Forgets a source that the server no longer has without waiting for the reload, which can fail.
+  const forgetSource = useCallback((sessionId: string) => {
+    const wasActive = activeSourceRef.current?.id === sessionId
+    setDataSources((prev) =>
+      prev
+        .filter((s) => s.id !== sessionId)
+        .map((s) => (wasActive ? { ...s, active: s.id === 'sqlite_default' } : s))
+    )
+    let schemaReload: Promise<void> | undefined
+    if (wasActive) {
+      selectSource({ id: 'sqlite_default', type: 'sqlite' })
+      schemaReload = fetchSchema()
+    }
+    return Promise.all([schemaReload, fetchDataSources()])
+  }, [selectSource, fetchSchema, fetchDataSources])
+
   const fetchLLMInfo = useCallback(async () => {
     try {
       const res = await fetch(`${API_URL}/api/llm-info`)
@@ -856,22 +874,12 @@ export function useDatagentra() {
         : {}
       logger.error('Ask failed', { question, error: msg, durationMs: performance.now() - t0 })
       if (err instanceof AskStreamError && err.code === 'source_unavailable' && sessionId && sessionId !== 'sqlite_default') {
-        // The server lost that source (e.g. it restarted). Forget it first, in case reloading fails.
-        const wasActive = activeSourceRef.current?.id === sessionId
-        setDataSources((prev) =>
-          prev
-            .filter((s) => s.id !== sessionId)
-            .map((s) => (wasActive ? { ...s, active: s.id === 'sqlite_default' } : s))
-        )
-        if (wasActive) {
-          selectSource({ id: 'sqlite_default', type: 'sqlite' })
-          fetchSchema()
-        }
-        fetchDataSources()
+        // The server lost that source (e.g. it restarted).
+        forgetSource(sessionId)
       }
       updateReply({ ...errorDetails, type: 'error', content: msg, isStreaming: false, streamingStep: undefined })
     }
-  }, [activeSource, activeConversationId, messages.length, showMessages, openConversation, fetchConversations, fetchDataSources, fetchSchema, selectSource])
+  }, [activeSource, activeConversationId, messages.length, showMessages, openConversation, fetchConversations, forgetSource])
 
   // ---------------------------------------------------------------------------
   // File uploads
@@ -925,6 +933,28 @@ export function useDatagentra() {
     await fetchDataSources()
     await fetchSchema()
   }, [selectSource, fetchDataSources, fetchSchema])
+
+  // Never rejects: it returns why the upload could not be removed, or null.
+  const deleteUpload = useCallback(async (sessionId: string) => {
+    setRemoveError(null)
+    let message = 'Could not reach the server. Try again.'
+    try {
+      const res = await fetch(`${API_URL}/api/upload/${sessionId}`, { method: 'DELETE' })
+      // 404: the server no longer has it (e.g. it restarted).
+      if (res.ok || res.status === 404) {
+        await forgetSource(sessionId)
+        return null
+      }
+      message = `Request failed (${res.status}).`
+      message = (await res.json()).detail || message
+    } catch (err) {
+      logger.error('deleteUpload failed', { sessionId, error: String(err) })
+    }
+    setRemoveError({ id: sessionId, message })
+    return message
+  }, [forgetSource])
+
+  const dismissRemoveError = useCallback(() => setRemoveError(null), [])
 
   const renameColumn = useCallback(async (sessionId: string, oldName: string, newName: string): Promise<UploadResult> => {
     const res = await fetch(`${API_URL}/api/upload/rename-column`, {
@@ -1028,6 +1058,9 @@ export function useDatagentra() {
     uploadFile,
     fixUpload,
     confirmUpload,
+    deleteUpload,
+    removeError,
+    dismissRemoveError,
     renameColumn,
     dropColumn,
     refreshSchema: fetchSchema,

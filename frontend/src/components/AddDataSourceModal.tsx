@@ -29,6 +29,8 @@ interface AddDataSourceModalProps {
   onConfirm: (sessionId: string, replaces?: string) => Promise<void>
   onRenameColumn: (sessionId: string, oldName: string, newName: string) => Promise<UploadResult>
   onDropColumn: (sessionId: string, columnName: string) => Promise<UploadResult>
+  /** Removes a file that was uploaded but is not going to be used. Resolves to why it could not. */
+  onDiscard: (sessionId: string) => Promise<string | null>
   /** The uploaded source that a new CSV file takes the place of. */
   replaces?: { id: string; name: string }
 }
@@ -52,20 +54,33 @@ export function AddDataSourceModal({
   onConfirm,
   onRenameColumn,
   onDropColumn,
+  onDiscard,
   replaces,
 }: AddDataSourceModalProps) {
   const [tab, setTab] = useState<Tab>('local')
   const [applying, setApplying] = useState(false)
+  // The uploaded file that waits in the preview, not yet in use.
+  const [preview, setPreview] = useState<string | null>(null)
+
+  const discardPreview = async () => {
+    if (!preview) return null
+    setPreview(null)
+    return onDiscard(preview)
+  }
+  const close = () => {
+    discardPreview()
+    onClose()
+  }
 
   return (
-    <Modal titleId="add-data-source-title" onClose={applying ? undefined : onClose} fallbackFocusId="connect-database">
+    <Modal titleId="add-data-source-title" onClose={applying ? undefined : close} fallbackFocusId="connect-database">
       <div className="w-full max-w-lg bg-card border border-border rounded-xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-border">
           <h2 id="add-data-source-title" className="min-w-0 truncate font-semibold text-base tracking-tight">
             {replaces ? `Replace ${replaces.name}` : 'Add data source'}
           </h2>
           <button
-            onClick={onClose}
+            onClick={close}
             title="Close"
             aria-label="Close add data source"
             disabled={applying}
@@ -84,7 +99,10 @@ export function AddDataSourceModal({
           ]).map(({ id, icon, label }) => (
             <button
               key={id}
-              onClick={() => setTab(id)}
+              onClick={() => {
+                if (id !== 'local') discardPreview()
+                setTab(id)
+              }}
               disabled={applying}
               className={cn(
                 'flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-t-md border-b-2 -mb-px transition-colors disabled:opacity-50',
@@ -107,6 +125,8 @@ export function AddDataSourceModal({
               onConfirm={onConfirm}
               onRenameColumn={onRenameColumn}
               onDropColumn={onDropColumn}
+              setPreview={setPreview}
+              discardPreview={discardPreview}
               applying={applying}
               setApplying={setApplying}
               replaces={replaces}
@@ -123,7 +143,7 @@ export function AddDataSourceModal({
 // LOCAL TAB
 // ---------------------------------------------------------------------------
 
-type LocalStep = 'drop' | 'uploading' | 'editing' | 'confirming' | 'done'
+type LocalStep = 'drop' | 'uploading' | 'editing' | 'removing' | 'confirming' | 'done'
 
 function LocalTab({
   onUpload,
@@ -131,10 +151,14 @@ function LocalTab({
   onConfirm,
   onRenameColumn,
   onDropColumn,
+  setPreview,
+  discardPreview,
   applying,
   setApplying,
   replaces,
 }: Pick<AddDataSourceModalProps, 'onUpload' | 'onFixUpload' | 'onConfirm' | 'onRenameColumn' | 'onDropColumn' | 'replaces'> & {
+  setPreview: (sessionId: string | null) => void
+  discardPreview: () => Promise<string | null>
   applying: boolean
   setApplying: (applying: boolean) => void
 }) {
@@ -166,6 +190,7 @@ function LocalTab({
         await onConfirm(data.session_id)
         setStep('done')
       } else {
+        setPreview(data.session_id)
         setStep('editing')
       }
     } catch (err) {
@@ -176,7 +201,7 @@ function LocalTab({
       }
       setStep('drop')
     }
-  }, [onUpload, onConfirm])
+  }, [onUpload, onConfirm, setPreview])
 
   const onDrop = useCallback((accepted: File[], rejected: FileRejection[] = []) => {
     if (accepted.length + rejected.length > 1) {
@@ -205,13 +230,33 @@ function LocalTab({
   const handleConfirm = async () => {
     if (!result || applying) return
     setStep('confirming')
+    // While it is activated, closing the window must not remove it.
+    setPreview(null)
     try {
       await onConfirm(result.session_id, replaces?.id)
       setStep('done')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to activate source')
+      setPreview(result.session_id)
       setStep('editing')
     }
+  }
+
+  const handleCancel = async () => {
+    if (!result) return
+    setStep('removing')
+    setError(null)
+    const failure = await discardPreview()
+    if (failure) {
+      // The preview stays, to try again.
+      setError(`Could not remove the file. ${failure}`)
+      setPreview(result.session_id)
+      setStep('editing')
+      return
+    }
+    setStep('drop')
+    setResult(null)
+    setCorrection('')
   }
 
   const handleCorrection = async (event: FormEvent<HTMLFormElement>) => {
@@ -315,7 +360,7 @@ function LocalTab({
     )
   }
 
-  // step === 'editing' | 'confirming'
+  // step === 'editing' | 'removing' | 'confirming'
   const cols = getColumnsInfo()
   const colEntries = Object.entries(cols)
 
@@ -371,7 +416,7 @@ function LocalTab({
 
       {/* Column editor */}
       {isEditable && (
-        <fieldset disabled={applying} className="min-w-0 space-y-1 disabled:opacity-60">
+        <fieldset disabled={applying || step === 'removing'} className="min-w-0 space-y-1 disabled:opacity-60">
           <legend className="text-[10px] font-semibold text-muted-foreground uppercase tracking-[0.08em]">
             Columns ({colEntries.length})
           </legend>
@@ -398,15 +443,15 @@ function LocalTab({
       {/* Actions */}
       <div className="flex gap-2 pt-2">
         <button
-          onClick={() => { setStep('drop'); setResult(null); setError(null); setCorrection('') }}
-          disabled={applying}
+          onClick={handleCancel}
+          disabled={applying || step !== 'editing'}
           className="flex-1 px-4 py-2.5 rounded-lg border border-border text-sm font-medium hover:bg-muted transition-colors disabled:opacity-50"
         >
-          Cancel
+          {step === 'removing' ? 'Removing...' : 'Cancel'}
         </button>
         <button
           onClick={handleConfirm}
-          disabled={applying || step === 'confirming'}
+          disabled={applying || step !== 'editing'}
           className="flex-1 px-4 py-2.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-medium transition-colors active:scale-[0.98] disabled:opacity-50 flex items-center justify-center gap-2"
         >
           {step === 'confirming' ? <Loader2 className="w-4 h-4 animate-spin" /> : null}

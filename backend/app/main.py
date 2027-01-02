@@ -473,6 +473,8 @@ async def ask_stream(request: Request, req: AskRequest):
                 except PermissionError as exc:
                     yield json.dumps({"event": "error", "detail": str(exc)}) + "\n"
                     return
+                except SourceUnavailableError:
+                    raise
                 except Exception as exc:
                     last_error = str(exc)
                     if attempt < MAX_RETRIES:
@@ -780,6 +782,22 @@ async def confirm_upload(req: UploadConfirm):
         dl.delete_session(req.replaces)  # only uploads are sessions: other sources are left alone
 
     return {"status": "ok", "active_source": _active_source}
+
+
+@app.delete("/api/upload/{session_id}")
+async def delete_upload(session_id: str):
+    """Forget an uploaded file and delete its temporary copy."""
+    try:
+        removed = await asyncio.to_thread(dl.remove_upload, session_id)
+    except OSError as exc:
+        logger.warning("Could not delete the copy of an upload | session=%s | error=%s", session_id, exc)
+        raise HTTPException(status_code=409, detail="The file is in use. Wait a moment and try again.") from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="Upload not found.")
+    if _active_source["id"] == session_id:
+        _active_source["id"] = "sqlite_default"
+        _active_source["type"] = "sqlite"
+    return {"status": "ok"}
 
 
 # ------ Schema endpoint ------

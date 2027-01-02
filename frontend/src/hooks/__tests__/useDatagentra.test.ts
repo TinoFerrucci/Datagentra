@@ -68,6 +68,7 @@ let schemaSource: typeof DEFAULT_SOURCE | null
 let tables: Record<string, SchemaTable> | null
 let suggestionResponse: ReturnType<typeof json>
 let askRefusal: Response | null
+let deleteResponse: ReturnType<typeof json>
 let conversationList: { id: string }[]
 // While it is an array, reloads wait in it and then answer what the server had when they were sent.
 let held: (() => void)[] | null
@@ -88,6 +89,7 @@ beforeEach(() => {
   tables = null
   suggestionResponse = json({ questions: MODEL_QUESTIONS })
   askRefusal = null
+  deleteResponse = json({ status: 'ok' })
   conversationList = []
   held = null
   heldPost = null
@@ -120,6 +122,7 @@ beforeEach(() => {
     if (url.endsWith('/api/conversations/A')) response = json({ messages: historyA })
     if (url.endsWith('/api/conversations/B')) response = json({ messages: [{ id: 'b', type: 'user', content: 'Other' }] })
     if (url.endsWith('/api/suggest')) response = suggestionResponse
+    if (init?.method === 'DELETE') response = deleteResponse
     if (!init) {
       if (reloadFailure === 'network') throw new TypeError('Failed to fetch')
       if (reloadFailure === 'http') return json({ detail: 'Server error' }, 500)
@@ -449,6 +452,60 @@ it('keeps a newer selection when the lost source is reported late', async () => 
     { ...DEFAULT_SOURCE, active: false },
     { id: 'postgres_1234', type: 'postgres', active: true },
   ])
+})
+
+it.each([200, 404])('makes E-commerce active, with its schema and suggestions, after removing the active upload (%s)', async (status) => {
+  tables = BOOKINGS
+  await select(CSV_SOURCE.id, CSV_SOURCE.type)
+  expect(render().suggestions).not.toEqual(DEFAULT_QUESTIONS)
+  tables = null
+  serverSource = DEFAULT_SOURCE // what the server does on removal, or after a restart
+  deleteResponse = json({}, status)
+
+  await render().deleteUpload(CSV_SOURCE.id)
+
+  expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/api\/upload\/uploaded-csv$/), { method: 'DELETE' })
+  expect(render().activeSource).toEqual(DEFAULT_SOURCE)
+  expect(render().dataSources).toEqual([{ ...DEFAULT_SOURCE, active: true }])
+  expect(Object.keys(render().schema)).toEqual(['sqlite_default'])
+  expect(render().suggestions).toEqual(DEFAULT_QUESTIONS)
+})
+
+it.each([
+  [409, 'The file is in use.'],
+  ['network', 'Could not reach the server. Try again.'],
+] as const)('keeps the upload and says why when it cannot be removed (%s)', async (failure, message) => {
+  await select(CSV_SOURCE.id, CSV_SOURCE.type)
+  vi.mocked(fetch).mockClear()
+  if (failure === 'network') vi.mocked(fetch).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  else deleteResponse = json({ detail: message }, failure)
+
+  expect(await render().deleteUpload(CSV_SOURCE.id)).toBe(message)
+
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(render().removeError).toEqual({ id: CSV_SOURCE.id, message })
+  expect(render().activeSource).toEqual(CSV_SOURCE)
+  expect(render().dataSources.map((source) => source.id)).toContain(CSV_SOURCE.id)
+
+  serverSource = DEFAULT_SOURCE
+  deleteResponse = json({ status: 'ok' })
+  expect(await render().deleteUpload(CSV_SOURCE.id)).toBeNull()
+  expect(render().removeError).toBeNull()
+})
+
+it.each(['network', 'http'] as const)('forgets the removed upload even if reloading fails (%s)', async (failure) => {
+  tables = BOOKINGS
+  await select(CSV_SOURCE.id, CSV_SOURCE.type)
+  await render().fetchSuggestions()
+  serverSource = DEFAULT_SOURCE
+  reloadFailure = failure
+
+  await render().deleteUpload(CSV_SOURCE.id)
+
+  expect(render().activeSource).toEqual(DEFAULT_SOURCE)
+  expect(render().dataSources).toEqual([{ ...DEFAULT_SOURCE, active: true }])
+  expect(render().schema).toEqual({})
+  expect(render().suggestions).toEqual(DEFAULT_QUESTIONS)
 })
 
 it('keeps the source after any other error', async () => {

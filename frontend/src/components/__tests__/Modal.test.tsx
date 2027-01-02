@@ -93,6 +93,7 @@ function addDataSource(onConnect = vi.fn(), onClose: () => void = () => {}) {
       onConfirm={vi.fn()}
       onRenameColumn={vi.fn()}
       onDropColumn={vi.fn()}
+      onDiscard={vi.fn()}
     />
   )
 }

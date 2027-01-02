@@ -96,6 +96,7 @@ function UploadDialog({ replaces, onClose = () => {}, onUpload }: {
       onConfirm={upload.confirmUpload}
       onRenameColumn={upload.renameColumn}
       onDropColumn={upload.dropColumn}
+      onDiscard={upload.deleteUpload}
     />
   )
 }
@@ -115,7 +116,9 @@ function render(
   return renderToStaticMarkup(<UploadDialog replaces={replaces} onClose={onClose} onUpload={onUpload} />)
 }
 
-afterEach(() => {
+afterEach(async () => {
+  // What a test left running must not write into the state of the next one.
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0)
   slots.length = 0
   dropzone.mockClear()
   vi.useRealTimers()
@@ -439,6 +442,201 @@ it.each(['csv', 'xlsx'])('applies a correction to an uploaded %s and refreshes t
   expect(updated).toContain('Preview (first 2 rows)')
   expect(updated).toContain('>revenue</th>')
   expect(updated).toContain('>20</td>')
+})
+
+it.each([
+  ['a new file', undefined],
+  ['a replacement', { id: 'older-upload', name: 'ventas.csv' }],
+])('removes only the file just uploaded when the preview of %s is cancelled', async (_, replaces) => {
+  const fetchData = vi.fn<(url: string, request?: RequestInit) => Promise<Response>>(async (url) => {
+    const path = new URL(url).pathname
+    if (path === '/api/upload') {
+      return Response.json({
+        session_id: 'just-uploaded', source_type: 'csv', filename: 'nuevo.csv',
+        columns_info: { a: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ a: 1 }],
+      })
+    }
+    return Response.json({ sources: [], active: null })
+  })
+  vi.stubGlobal('fetch', fetchData)
+  vi.useFakeTimers()
+
+  render(replaces)
+  await dropzone.mock.lastCall![0].onDrop([new File(['a\n1\n'], 'nuevo.csv')])
+  render(replaces)
+  await clicks.get('Cancel')!()
+
+  expect(render(replaces)).toContain('browse')
+  const deleted = fetchData.mock.calls.filter(([, request]) => request?.method === 'DELETE')
+  expect(deleted.map(([url]) => new URL(url).pathname)).toEqual(['/api/upload/just-uploaded'])
+})
+
+const OLDER = { id: 'older-upload', name: 'ventas.csv' }
+const LEAVE = {
+  'the X': () => clicks.get('Close add data source')!(),
+  Escape: () => keys.dialog!(keyEvent('Escape')),
+  'another tab': () => clicks.get('PostgreSQL')!(),
+}
+
+// A server that accepts the upload. It returns the paths of the files it was asked to remove.
+function uploadServer(sourceType: string, confirm: () => Response | Promise<Response> = () => (
+  Response.json({ active_source: { id: 'just-uploaded', type: sourceType } })
+), remove: () => Response | Promise<Response> = () => Response.json({ status: 'ok' })) {
+  const removed: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, request?: RequestInit) => {
+    const path = new URL(url).pathname
+    if (request?.method === 'DELETE') {
+      removed.push(path)
+      return remove()
+    }
+    if (path === '/api/upload/confirm') return confirm()
+    if (path === '/api/upload') {
+      return Response.json({
+        session_id: 'just-uploaded', source_type: sourceType, filename: `nuevo.${sourceType}`,
+        columns_info: { a: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ a: 1 }],
+      })
+    }
+    return Response.json({ sources: [], active: null })
+  }))
+  vi.useFakeTimers()
+  return removed
+}
+
+// Uploads a file and renders its preview. It returns what draws the window again.
+async function openPreview(replaces?: typeof OLDER) {
+  const onClose = vi.fn()
+  const draw = () => render(replaces, onClose)
+  draw()
+  await dropzone.mock.lastCall![0].onDrop([new File(['a\n1\n'], 'nuevo.csv')])
+  draw()
+  return { draw, onClose }
+}
+
+it.each([
+  ['csv', 'the X', undefined],
+  ['csv', 'Escape', undefined],
+  ['xlsx', 'the X', undefined],
+  ['xlsx', 'Escape', undefined],
+  ['csv', 'the X', OLDER],
+  ['csv', 'Escape', OLDER],
+  ['csv', 'another tab', undefined],
+] as const)('removes only the new %s file when its preview is left with %s (replacing: %o)', async (sourceType, way, replaces) => {
+  const removed = uploadServer(sourceType)
+  const { onClose } = await openPreview(replaces)
+
+  LEAVE[way]()
+
+  expect(onClose).toHaveBeenCalledTimes(way === 'another tab' ? 0 : 1)
+  expect(removed).toEqual(['/api/upload/just-uploaded'])
+})
+
+it('keeps the preview on its own tab, and asks only once to remove a cancelled file', async () => {
+  const removed = uploadServer('csv')
+  const { draw } = await openPreview()
+  clicks.get('Local')!()
+  draw()
+  expect(removed).toEqual([])
+
+  await clicks.get('Cancel')!()
+  draw()
+  LEAVE['the X']()
+
+  expect(removed).toEqual(['/api/upload/just-uploaded'])
+})
+
+it.each(['the X', 'Escape'] as const)('keeps the file that is being activated, or already is, on %s', async (way) => {
+  let finish: (response: Response) => void = () => {}
+  const removed = uploadServer('csv', () => new Promise<Response>((resolve) => { finish = resolve }))
+  const { draw, onClose } = await openPreview()
+  const pending = clicks.get('Use this source')!()
+  draw()
+  LEAVE[way]()
+
+  finish(Response.json({ active_source: { id: 'just-uploaded', type: 'csv' } }))
+  await pending
+  expect(draw()).toContain('Source activated')
+  LEAVE[way]()
+
+  expect(onClose).toHaveBeenCalledTimes(2)
+  expect(removed).toEqual([])
+})
+
+it('removes the file that could not be activated when the window is closed', async () => {
+  const removed = uploadServer('csv', () => Response.json({}, { status: 500 }))
+  const { draw } = await openPreview()
+  await clicks.get('Use this source')!()
+  expect(draw()).toContain('Confirm failed')
+
+  LEAVE['the X']()
+
+  expect(removed).toEqual(['/api/upload/just-uploaded'])
+})
+
+it.each([
+  ['the server says it is in use', () => Response.json({ detail: 'The file is in use.' }, { status: 409 }), 'The file is in use.'],
+  ['the server cannot be reached', () => Promise.reject(new TypeError('Failed to fetch')), 'Could not reach the server. Try again.'],
+])('keeps the preview and says why when Cancel cannot remove the file because %s', async (_, failure, reason) => {
+  let answer: () => Response | Promise<Response> = failure
+  const removed = uploadServer('csv', undefined, () => answer())
+  const { draw } = await openPreview()
+
+  await clicks.get('Cancel')!()
+
+  const kept = draw()
+  expect(kept).toContain(`Could not remove the file. ${reason}`)
+  expect(kept).toContain('Use this source')
+
+  answer = () => Response.json({ status: 'ok' })
+  await clicks.get('Cancel')!()
+  expect(draw()).toContain('browse')
+  expect(removed).toHaveLength(2)
+})
+
+it.each(['the X', 'Escape', 'another tab'] as const)('does not keep the window from being left on %s when the file cannot be removed', async (way) => {
+  const removed = uploadServer('csv', undefined, () => Response.json({}, { status: 409 }))
+  const { onClose } = await openPreview()
+
+  LEAVE[way]()
+
+  expect(onClose).toHaveBeenCalledTimes(way === 'another tab' ? 0 : 1)
+  expect(removed).toHaveLength(1)
+})
+
+it('does not let the file be used while Cancel removes it', async () => {
+  let finish: (response: Response) => void = () => {}
+  uploadServer('csv', undefined, () => new Promise<Response>((resolve) => { finish = resolve }))
+  const { draw } = await openPreview()
+
+  const pending = clicks.get('Cancel')!()
+
+  const removing = draw()
+  expect(removing).toMatch(/<button[^>]*disabled=""[^>]*>Removing...<\/button>/)
+  expect(removing).toMatch(/<button[^>]*disabled=""[^>]*>Use this source<\/button>/)
+  finish(Response.json({ status: 'ok' }))
+  await pending
+  expect(draw()).toContain('browse')
+})
+
+it('does not let Cancel remove the file while it is being activated', async () => {
+  let finish: (response: Response) => void = () => {}
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url).pathname
+    if (path === '/api/upload/confirm') return new Promise<Response>((resolve) => { finish = resolve })
+    if (path === '/api/upload') {
+      return Response.json({ session_id: 'csv-preview', source_type: 'csv', columns_info: {}, preview_rows: [] })
+    }
+    return Response.json({ sources: [], active: null })
+  }))
+  vi.useFakeTimers()
+
+  render()
+  await dropzone.mock.lastCall![0].onDrop([new File(['a\n1\n'], 'data.csv')])
+  render()
+  const pending = clicks.get('Use this source')!()
+  expect(render()).toMatch(/<button[^>]*disabled=""[^>]*>Cancel<\/button>/)
+
+  finish(Response.json({ active_source: { id: 'csv-preview', type: 'csv' } }))
+  await pending
 })
 
 it('activates SQLite uploads without showing the correction field', async () => {

@@ -202,6 +202,9 @@ export default function App() {
     uploadFile,
     fixUpload,
     confirmUpload,
+    deleteUpload,
+    removeError,
+    dismissRemoveError,
     switchDataSource,
     connectDatabase,
     deleteDatabaseConnection,
@@ -282,6 +285,8 @@ export default function App() {
 
   const activeSourceName =
     dataSources.find((s) => s.id === activeSource?.id)?.name ?? 'E-commerce (default)'
+
+  const notRemoved = dataSources.find((s) => s.id === removeError?.id)
 
   const conversationTitle =
     conversations.find((c) => c.id === activeConversationId)?.title ?? 'Conversation'
@@ -384,7 +389,8 @@ export default function App() {
         </div>
 
         {/* Conversations */}
-        <div className="flex flex-col flex-1 min-h-0">
+        {/* It scrolls when the window is too short even for the least each list takes. */}
+        <div className="flex flex-col flex-1 min-h-0 overflow-y-auto">
           <div className="px-3 pt-3 pb-1.5 flex items-center justify-between flex-shrink-0">
             <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-[0.08em] px-1">
               Conversations
@@ -421,7 +427,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
+          <div className="flex-1 min-h-16 overflow-y-auto px-2 pb-2 space-y-0.5">
             {conversations.length === 0 && (
               <p className="text-[11px] text-muted-foreground px-2 py-2 italic">
                 No conversations yet
@@ -527,58 +533,82 @@ export default function App() {
                 <Plus className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="space-y-0.5">
-              {dataSources.map((source) => confirmingId === source.id ? (
-                <ConfirmDelete
-                  key={source.id}
-                  name={source.name}
-                  onConfirm={() => { setConfirmingId(null); deleteDatabaseConnection(source.id) }}
-                  onCancel={() => cancelDelete(source.id)}
-                  paused={dialogOpen}
-                />
-              ) : (
-                <div
-                  key={source.id}
-                  className="group relative flex items-center"
-                >
-                  <button
-                    onClick={() => switchDataSource(source.id)}
-                    className={cn(
-                      'flex-1 flex items-center gap-2 px-2 py-1.5 rounded-md text-xs font-medium transition-colors text-left min-w-0',
-                      source.active
-                        ? 'bg-accent/10 text-accent'
-                        : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-                    )}
+            {removeError && notRemoved && (
+              <div role="alert" className="flex gap-1.5 items-start mb-1.5 p-2 rounded-md bg-destructive/5 border border-destructive/25 text-[11px] text-destructive">
+                <span className="flex-1 min-w-0 break-words">{`Could not remove ${notRemoved.name}. ${removeError.message}`}</span>
+                <button onClick={dismissRemoveError} title="Dismiss" aria-label="Dismiss error" className="p-0.5 rounded-md hover:bg-destructive/10">
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+            <div className="space-y-0.5 max-h-[min(10rem,25dvh)] overflow-y-auto -mx-1 px-1 py-0.5">
+              {dataSources.map((source) => {
+                const isConnection = source.type === 'postgres' || source.type === 'mysql'
+                const isFile = source.type === 'csv' || source.type === 'xlsx'
+                const removable = source.id !== 'sqlite_default'
+                if (confirmingId === source.id) {
+                  const remove = isConnection ? deleteDatabaseConnection : deleteUpload
+                  return (
+                    <ConfirmDelete
+                      key={source.id}
+                      name={source.name}
+                      onConfirm={() => { setConfirmingId(null); remove(source.id) }}
+                      onCancel={() => cancelDelete(source.id)}
+                      paused={dialogOpen}
+                    />
+                  )
+                }
+                return (
+                  <div
+                    key={source.id}
+                    className="group relative flex items-center"
                   >
-                    <Database className="w-3.5 h-3.5 flex-shrink-0" />
-                    <span className="truncate">{source.name}</span>
-                    {source.active && (
-                      <span className="ml-auto w-1.5 h-1.5 rounded-full bg-accent flex-shrink-0" />
+                    <button
+                      onClick={() => switchDataSource(source.id)}
+                      className={cn(
+                        'flex-1 flex items-center gap-2 px-2 py-1.5 rounded-md text-xs font-medium transition-colors text-left min-w-0',
+                        // Room for the actions while they show, so they cover neither the name nor the dot.
+                        removable && (isFile
+                          ? 'max-md:pr-12 [@media(hover:none)]:pr-12 group-hover:pr-12 group-focus-within:pr-12'
+                          : 'max-md:pr-7 [@media(hover:none)]:pr-7 group-hover:pr-7 group-focus-within:pr-7'),
+                        source.active
+                          ? 'bg-accent/10 text-accent'
+                          : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                      )}
+                    >
+                      <Database className="w-3.5 h-3.5 flex-shrink-0" />
+                      <span className="truncate">{source.name}</span>
+                      {source.active && (
+                        <span className="ml-auto w-1.5 h-1.5 rounded-full bg-accent flex-shrink-0" />
+                      )}
+                    </button>
+                    {removable && (
+                      // Always there on narrow and touch screens, where nothing can be hovered.
+                      <div className="absolute right-1 hidden max-md:flex [@media(hover:none)]:flex group-hover:flex group-focus-within:flex items-center gap-0.5">
+                        {isFile && (
+                          <button
+                            onClick={() => setReplaceSource(source)}
+                            title="Replace with a new CSV"
+                            aria-label={`Replace ${source.name} with a new CSV`}
+                            className="p-1 rounded-md bg-muted text-muted-foreground hover:text-foreground transition-colors"
+                          >
+                            <Upload className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          id={`trash-${source.id}`}
+                          onClick={() => setConfirmingId(source.id)}
+                          title={isConnection ? 'Remove connection' : 'Remove file'}
+                          aria-label="Remove data source"
+                          className="p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
                     )}
-                  </button>
-                  {(source.type === 'csv' || source.type === 'xlsx') && (
-                    <button
-                      onClick={() => setReplaceSource(source)}
-                      title="Replace with a new CSV"
-                      aria-label={`Replace ${source.name} with a new CSV`}
-                      className="absolute right-1 hidden group-hover:flex group-focus-within:flex p-0.5 rounded-md bg-muted text-muted-foreground hover:text-foreground transition-colors"
-                    >
-                      <Upload className="w-3 h-3" />
-                    </button>
-                  )}
-                  {(source.type === 'postgres' || source.type === 'mysql') && (
-                    <button
-                      id={`trash-${source.id}`}
-                      onClick={() => setConfirmingId(source.id)}
-                      title="Remove connection"
-                      aria-label="Remove data source"
-                      className="absolute right-1 hidden group-hover:flex group-focus-within:flex p-0.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  )}
-                </div>
-              ))}
+                  </div>
+                )
+              })}
             </div>
           </div>
         </div>
@@ -793,6 +823,7 @@ export default function App() {
           onConfirm={confirmUpload}
           onRenameColumn={renameColumn}
           onDropColumn={dropColumn}
+          onDiscard={deleteUpload}
         />
       )}
     </div>

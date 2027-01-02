@@ -207,6 +207,7 @@ flowchart LR
 | `POST` | `/api/upload/rename-column` | Rename a column in the upload preview |
 | `POST` | `/api/upload/drop-column` | Drop a column from the upload preview |
 | `POST` | `/api/upload/confirm` | Activate an uploaded file as the current data source |
+| `DELETE` | `/api/upload/{session_id}` | Remove an uploaded file and its temporary copy |
 | `POST` | `/api/database/connect` | Connect to an external PostgreSQL or MySQL database |
 | `GET` | `/api/database/connections` | List active external database connections |
 | `DELETE` | `/api/database/connections/{conn_id}` | Remove an external database connection |
