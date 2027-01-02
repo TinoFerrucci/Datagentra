@@ -2890,6 +2890,7 @@ def test_correction_ignores_an_unknown_format_without_a_day_month_order(cell, da
         "year date, mesa", "a\u00f1o, luego el d\u00eda del mes",
         "year, then the day of that month", "a\u00f1o, luego el d\u00eda de ese mes",
         "Year (date) / Month / Day", "year, then the day of month", "year, then the date of the month",
+        "year, then the date of month", "year, then the date of that month",
         "year, month before the day", "year, month before date", "a\u00f1o, mes antes del d\u00eda",
         "a\u00f1o, mes antes que el d\u00eda", "a\u00f1o, mes primero; d\u00eda despu\u00e9s",
     )],
@@ -2897,6 +2898,41 @@ def test_correction_ignores_an_unknown_format_without_a_day_month_order(cell, da
     *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
         "yymmddHHmmss", "ymdH", "ymdHM",
     )],
+    # A lone 'a' or 'y' in a sentence is an article or a conjunction, not the year.
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "a date with y m d", "It is a date: year then month then day", "a day in 2026, y-m-d",
+        "y, the date is month then day", "a\u00f1o-mes-d\u00eda, y el d\u00eda y el mes sin ceros",
+        "a\u00f1o-mes-d\u00eda, con ceros a la izquierda en el d\u00eda y en el mes",
+        "a\u00f1o, mes y d\u00eda; el mes con dos cifras", "ISO: a\u00f1o, mes y d\u00eda, con ceros en el mes",
+        "AAAA-MM-DD, a\u00f1o, mes y d\u00eda con ceros en mes", "yyyy-MM-dd (a date with month)",
+        "yyyy-MM-dd, a date with a two-digit month", "ISO 8601, a date with the month in digits",
+        "year, update the month and day",
+    )],
+    # A note after the date label can still put the month before the day.
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "year date (M/D)", "yyyy date (M-d)", "year date: m then d", "year date: m then day",
+        "year date: m then date", "year date, month first", "year date, month before day",
+        "year date, month before the day", "year date, month before date", "year date, month - date",
+        "year date, am",
+        "a\u00f1o date, mes antes del d\u00eda", "a\u00f1o date, mes luego d\u00eda", "a\u00f1o date, mes primero",
+    )],
+    # The month in the format can be a directive or a name, even inside a longer word.
+    *[("2026-April-03", date_format, "2026-04-03 00:00:00") for date_format in (
+        "%Y-%b-%d (month name)", "%Y-%B-%d (month name)", "yyyy-LLL-dd (month name)",
+        "yyyy-LLLL-dd (month name)",
+    )],
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "year, luego dia del mes", "year, luego dia de ese mes", "yyyy-M-d (day and month in numeric form)",
+    )],
+    # 'do' in 'do not' is not the day field.
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "year in four digits, do not swap the month and day",
+        "year in four digits (do not assume the month is two digits)",
+        "year, then do not swap the month and day", "y, do not swap the month and day",
+    )],
+    # The month-day note keeps its spaces optional.
+    ("2026-03-04", "A\u00f1o (date) - Mes- D\u00eda", "2026-03-04 00:00:00"),
+    ("2026-03-04", "Year (date) / Month /Day", "2026-03-04 00:00:00"),
 ])
 def test_correction_accepts_a_year_month_day_format_it_does_not_parse(cell, date_format, expected):
     action = {"action": "convert_date", "column": "date", "format": date_format}
@@ -2909,6 +2945,18 @@ def test_correction_does_not_take_a_second_fraction_for_a_compact_date(date_form
     action = {"action": "convert_date", "column": "date", "format": date_format}
     value = _correct(_dates_csv(cell), action)["date"][0]
     assert value.strftime("%Y-%m-%d %H:%M:%S.%f") == "2026-04-04 10:00:00.123456"
+
+
+def test_correction_accepts_a_date_format_at_the_length_limit():
+    action = {"action": "convert_date", "column": "date", "format": "date" + " " * 196}
+    assert str(_correct(_dates_csv("2026-03-04"), action)["date"][0].date()) == "2026-03-04"
+
+
+@pytest.mark.parametrize("date_format", ["a d " * 100, "date " * 50])
+def test_correction_rejects_an_overlong_date_format(date_format):
+    action = {"action": "convert_date", "column": "date", "format": date_format}
+    with pytest.raises(ValidationError, match="date format must be"):
+        _correct(_dates_csv("2026-03-04"), action)
 
 
 @pytest.mark.parametrize("cell", [
@@ -3026,6 +3074,25 @@ def test_correction_checks_an_offset_that_follows_the_date_in_every_cell(cells):
         "a\u00f1o, luego el d\u00eda del mes, luego el mes", "a\u00f1o, luego el d\u00eda de ese mes, luego el mes",
         # 'before' about the time says nothing about the day and the month.
         "year, then the day, then the month before the time", "a\u00f1o, luego d\u00eda, luego mes antes de la hora",
+        # A later note does not undo the day already placed before the month.
+        "a\u00f1o, luego d\u00eda, luego mes - d\u00eda y mes con dos cifras",
+        "year, then the day, then the month - day and month with two digits",
+        "year, then the day, then the month first", "a\u00f1o, luego d\u00eda, luego mes primero",
+        "year, then the day, then the month before day names", "year date, month before days",
+        "year date, month firstly", "year date, month - days", "year date: m then days",
+        # Plurals and compounds still name the year and the month.
+        "years first, then the day, then the month", "los a\u00f1os, luego el d\u00eda, luego el mes",
+        "year, then the day, then the monthname",
+        # Compact fields with a lone 'y' and a time after the month.
+        "yDMTHHmmss", "yDDmTHHmmss", "y__%e__%b", "y--d-LLL", "y._d.LLL", "y -d-LLL", "y- d-LLL",
+        "y -d", "y- d", "y, day, month", "y, then day, month",
+        # Each year, day and month spelling is enough by itself.
+        "%y luego el d\u00eda luego el mes", "aa luego el d\u00eda luego el mes", "j luego el d\u00eda luego el mes",
+        "year, luego %d, luego mes", "year, luego %e, luego mes", "year, luego %d, luego mmm",
+        "year, luego jj, luego mes", "year, luego tt, luego mes", "year, luego dd, luego mes",
+        "year, luego d, luego mes", "year, luego d\u00eda, luego mm", "year, luego d\u00eda, luego mmmm",
+        "year, luego d\u00eda, luego %m", "year, luego do, luego mes", "y, do, month",
+        "year, then the do, then the month",
     )],
 ])
 def test_correction_rejects_an_unknown_format_with_the_day_after_the_year(cell, date_format):
@@ -3097,6 +3164,11 @@ def test_correction_converts_a_column_with_spaced_four_digit_offsets():
     ("2026-03-04", "A\u00f1o (date) - Mes - D\u00eda"),
     ("2026-03-04", "year-M-D, date in a comma separated file"),
     ("2026-03-04", "year, then the day of the month"),
+    ("2026-03-04", "year date (M/D)"),
+    ("2026-03-04", "a date with y m d"),
+    ("2026-03-04", "%Y-%b-%d (month name)"),
+    ("2026-03-04", "year in four digits, do not swap the month and day"),
+    ("2026-03-04", "a\u00f1o, mes y d\u00eda; el mes con dos cifras"),
 ])
 def test_correction_fills_a_date_whatever_the_unknown_format(value, date_format):
     session_id = load_csv(_dates_csv("2026-01-02", None), "dates.csv")["session_id"]
@@ -3111,6 +3183,7 @@ def test_correction_fills_a_date_whatever_the_unknown_format(value, date_format)
 @pytest.mark.parametrize("date_format", [
     "%Y, then the day, then the month", "%Y luego %d luego %m", "YY, then the day, then the month",
     "uuuu, luego d\u00eda, luego mes", "jjjj luego gg luego mm", "y, luego d\u00eda, luego mes",
+    "year, then the day, then the month first", "years first, then the day, then the month",
 ])
 def test_correction_rejects_a_day_after_the_year_format_when_filling(date_format):
     session_id = load_csv(_dates_csv("2026-01-02", None), "dates.csv")["session_id"]
