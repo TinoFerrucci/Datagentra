@@ -1802,6 +1802,10 @@ def test_correction_runs_none_of_two_different_actions(read_edited_table, respon
     f'{{"example": {_DROP_A},}}\n```json\n{_DROP_B}\n```',
     f'[{_DROP_A}, {{"description": "example"}}]\n```json\n{_DROP_B}\n```',
     f'{{"note": "a }} brace", "example": {_DROP_A},}}\n{_DROP_B}',
+    *(f'```Result: {_DROP_A}{code}```\n{_DROP_B}' for code in (
+        ' [ "action"]', " = [1]", ' + "x"', " = f(x)", " = rows[0]",
+        " | x ", " | x\t", " | x\r\n", " | x;", " && x", " || drop", " >= x",
+    )),
 ])
 def test_correction_reads_the_whole_object_that_answers(read_edited_table, response):
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
@@ -3071,6 +3075,11 @@ def test_correction_fills_a_date_whatever_the_unknown_format(value, date_format)
     f'{{"x": [[1], 2,], "example": {_DROP_A}}}',
     f'Not\t{_DROP_A}',
     f'**Not** {_DROP_A}',
+    *(f'For instance {_DROP_A}\n```{opening}\nhere\n{_DROP_B}\n```' for opening in (
+        "¡Aquí va la buena!", "¿Usamos esta otra?", "Use this one instead:", "Shall we use this?",
+        "Well, this works.", "This works, then.", "Follow-up fix here.", "The follow-up.", "# note\njson: the fix",
+    )),
+    f'{{"reason": "Unsure"}}\n```json: the fix\n{_DROP_B}\n```',
 ])
 def test_correction_runs_nothing_that_another_part_may_contradict(read_edited_table, response):
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
@@ -3096,7 +3105,12 @@ _ROWS = '[\n  {"a": 1},\n  {"a": 2}\n]'
           ("json (before)", "[" * 100_000),
       )),
     f'{_DROP_B}\n```json (again)\n{_DROP_B}\n```',
-    *(f'{_DROP_B}\n{label}\n```json\n{_DROP_A}\n```' for label in ("Example only\t:", "Example\t:", "Don’t run:")),
+    f'{_DROP_B}\n```json — schema\n{{"properties": {{"action": {{"type": "string"}}}}}}\n```',
+    *(f'{_DROP_B}\n{label}\n```json\n{_DROP_A}\n```' for label in (
+        "Example only\t:", "Example\t:", "Example only :", "Example :", "Don’t run:",
+    )),
+    f'{_DROP_B}\n```json\n{{"note": 1,}}\n```',
+    f'{_DROP_B}\n```json\n{{ rows\n```',
     f'Example:\t{_DROP_A}\n{_DROP_B}',
     *(f'```Result: {_DROP_B}{note}```' for note in (
         " <- drops b", " <br>", " [applied]", " => drops b", " => done", " | drops column b", " = drop of b",
@@ -3112,6 +3126,45 @@ def test_correction_applies_the_action_with_harmless_text_around(read_edited_tab
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
 
     with patch("app.llm_provider._llm_instance", _mock_llm(response)):
+        apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("opening", ["json = fix", "json — the fix", "json | final answer", "(the fix):", "(final answer) -"])
+@pytest.mark.parametrize("order", [
+    '{"action": "drop", "column": "b",}',
+    '{"action": "drop", // the fix\n"column": "b"}',
+    f'{{"fix": {_DROP_B}}}',
+    f'[{_DROP_B},\n]',
+    f'[{_DROP_B}, // the fix\n]',
+    f'[{_DROP_B} // the fix, for b\n]',
+])
+def test_correction_runs_nothing_when_an_unread_block_hides_the_action(read_edited_table, opening, order):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(f"{_DROP_A}\n```{opening}\n{order}\n```")):
+        with pytest.raises(ValidationError, match="Could not interpret"):
+            apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+@pytest.mark.parametrize("content", [
+    '[{"action": "login"}, {"action": "logout"}]',
+    '[{"action": "login"}, {"action": "logout"}]\n// two rows',
+    '[{"action": "login"}, {"action": "logout"},]',
+    '[{"action": "login"}, ...]',
+    '[{"action": "login"}, // then more\n{"action": "logout"}]',
+    '[{"action": "login"}, {"tags": [1, 2]},]',
+    '[{"action": "login"}, {"action": "logout"},]\nTwo rows, as listed]',
+    '{"rows": [{"action": "login"}, {"action": "logout"}]}',
+])
+@pytest.mark.parametrize("opening", ["json (rows)", "json = fix"])
+def test_correction_applies_the_action_beside_rows_with_an_action_column(read_edited_table, opening, content):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(f"{_DROP_B}\n```{opening}\n{content}\n```")):
         apply_correction(session_id, "Drop b")
 
     assert read_edited_table(session_id) == [{"a": 1}]

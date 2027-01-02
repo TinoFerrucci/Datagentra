@@ -148,11 +148,11 @@ _DENIAL_BEFORE = re.compile(r"(?<!\bwhy )(?<!\bor )\b(?:not|never)[ \t*:]*+\Z", 
 # "[applied]", "= drop of b" or "| drops column b" are not taken for code.
 _CODE_SUFFIX = re.compile(
     r"[\[(]|\.\w|[ \t]*+(?:\[[ \t]*+[\"'\d:-]|"
-    r"(?!(?:=>|<-|<[A-Za-z][^>\n]*>))(?:"
+    r"(?!(?:=>|<[A-Za-z][^>\n]*>))(?:"
     r"[|&^%=<>+!]{2}[^\n]*+"
     r"|[|&^%=<>+][ \t]*+(?:"
     r"\{[^\n]*+|\[[^\n]*+|\"[^\"\n]*+"
-    r"|[\w.]++[.(\[][^\n]*+"
+    r"|[\w.]++[(\[][^\n]*+"
     r"|\d[\w.]*+[^\n]*+"
     r"|[\w.]++[ \t\r;]*+(?:\n|\Z)"
     r")))"
@@ -160,6 +160,10 @@ _CODE_SUFFIX = re.compile(
 # Where an object or a list of them starts; a lone "[" in prose is not one.
 _JSON_CONTAINER_START = re.compile(r"\{|\[(?=\s*+[\[{])")
 _JSON_STRING_OR_BRACKET = re.compile(r'"(?:[^"\\\n]|\\.)*+"|[{}\[\]]')
+# The same, plus comments and the commas that another item follows, in JSON that may not decode.
+_JSON_LIST_TOKEN = re.compile(
+    _JSON_STRING_OR_BRACKET.pattern + r"|//[^\n]*+|,(?=(?:\s|//[^\n]*+)*+(?![\s\]]|//))"
+)
 # A brace, a quoted key and a colon: an object, even if it is cut short.
 _OBJECT_MEMBER = re.compile(r'\{\s*+"(?:[^"\\\n]|\\.)*+"\s*+:')
 
@@ -207,6 +211,44 @@ def _json_objects(text: str, key: str) -> list[dict] | None:
     return objects
 
 
+def _without_rows_and_examples(text: str) -> str:
+    """The text without what is not run: labelled examples and lists of several items, which are data."""
+    decoder = json.JSONDecoder()
+    kept = []
+    copied = position = 0
+    while start := _JSON_CONTAINER_START.search(text, position):
+        try:
+            value, position = decoder.raw_decode(text, start.start())
+        except (ValueError, RecursionError):
+            position = _closing_position(text, start.start())
+            if position is None:
+                break
+            continue
+        label = text[:start.start()].rstrip().rpartition("\n")[2]
+        if _NOT_TO_RUN_LABEL.fullmatch(label):
+            kept.append(text[copied:start.start()])
+            copied = position
+    text = "".join([*kept, text[copied:]])
+
+    # Lists are told by their brackets and commas, as one with a mistake in it cannot be decoded.
+    opened = []
+    lists = []
+    for token in _JSON_LIST_TOKEN.finditer(text):
+        if token[0] in ("{", "["):
+            opened.append([token.start(), token[0], False])
+        elif token[0] == "," and opened:
+            opened[-1][2] = True
+        elif token[0] in ("}", "]") and opened:
+            start, bracket, several = opened.pop()
+            if bracket == "[" and several:
+                while lists and lists[-1][0] > start:
+                    lists.pop()
+                lists.append((start, token.end()))
+    ends = [0, *(end for _, end in lists)]
+    starts = [*(start for start, _ in lists), len(text)]
+    return "".join(text[end:start] for end, start in zip(ends, starts, strict=True))
+
+
 def _whole_float_as_int(text: str) -> int | float:
     number = float(text)
     return int(number) if number.is_integer() else number
@@ -248,9 +290,14 @@ def _extract_json_object(raw: str, key: str) -> dict | None:
                 "",
             )
             if _NOTED_OPENING.match(opening) and not re.search(r"\b" + _DENIAL_WORD, opening, re.IGNORECASE):
-                if (found := _json_objects(block, key)) is not None:
-                    unread += [value for value in found if key in value]
-                elif f'"{key}"' in block:
+                if (found := _json_objects(block, key)) is None:
+                    if f'"{key}"' in block:
+                        return None
+                elif marked := [value for value in found if key in value]:
+                    unread += marked
+                # The field is written but no object that was read has it: badly formed or nested.
+                # An object as its value is a schema, not an answer.
+                elif re.search(rf'"{key}"\s*+:\s*+(?![\s{{])', _without_rows_and_examples(block)):
                     return None
             continue
         try:
