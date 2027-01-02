@@ -407,6 +407,21 @@ def test_csv_ambiguous_header_preserves_short_first_row():
         b"dato,unidad; nivel,m; nota\n1,5 W m^2/(m K); 2,0\n2,5 W m^2/(m K); 3,0\n",
         b"dato,unidad; nivel,m; nota\n1,5 A m^2/V; 2,0\n2,5 A m^2/V; 3,0\n",
         b"dato,unidad; nivel,m; nota\n1,5 A h /100km; 2,0\n2,5 A h /100km; 3,0\n",
+        # After a mass or a volume, the term may be long.
+        b"dato,unidad; nivel,m; nota\n1,5 mg sodio /100 gramos; 2,0\n2,5 mg sodio /100 gramos; 3,0\n",
+        b"dato,unidad; nivel,m; nota\n1,5 g fibra /100 gramos; 2,0\n2,5 g fibra /100 gramos; 3,0\n",
+        "dato,unidad; nivel,m; nota\n1,5 kg CO₂e /100 millas; 2,0\n2,5 kg CO₂e /100 millas; 3,0\n".encode(),
+        "dato,unidad; nivel,m; nota\n1,5 µg sodio /100 gramos; 2,0\n2,5 µg sodio /100 gramos; 3,0\n".encode(),
+        "dato,unidad; nivel,m; nota\n1,5 μg sodio /100 gramos; 2,0\n2,5 μg sodio /100 gramos; 3,0\n".encode(),
+        b"dato,unidad; nivel,m; nota\n1,5 ml etanol /100 gramos; 2,0\n2,5 ml etanol /100 gramos; 3,0\n",
+        b"dato,unidad; nivel,m; nota\n1,5 l etanol /100 millas; 2,0\n2,5 l etanol /100 millas; 3,0\n",
+        b"dato,unidad; nivel,m; nota\n1,5 L etanol /100 millas; 2,0\n2,5 L etanol /100 millas; 3,0\n",
+        # A short term may follow a parenthesis or a dot.
+        b"dato,unidad; nivel,m; nota\n1,5 Pa (m^3/mol); 2,0\n2,5 Pa (m^3/mol); 3,0\n",
+        "dato,unidad; nivel,m; nota\n1,5 kg N·m^2/s; 2,0\n2,5 kg N·m^2/s; 3,0\n".encode(),
+        # 'A' is still the ampere before several words or a capitalized unit.
+        b"dato,unidad; nivel,m; nota\n1,5 A h de carga /100 km; 2,0\n2,5 A h de carga /100 km; 3,0\n",
+        b"dato,unidad; nivel,m; nota\n1,5 A V^2/Hz; 2,0\n2,5 A V^2/Hz; 3,0\n",
         # Each form of exponent counts on its own: only the first row can be a decimal comma.
         b"masa,g; alto,cm; precio\n1,25E+08; 2,0\n2,5,x\n",
         b"masa,g; alto,cm; precio\n1,25e-10; 2,0\n2,5,x\n",
@@ -2404,6 +2419,20 @@ def test_query_during_a_rewrite_sees_the_previous_table(csv_session):
         ("id,detalle; nota; ref,total\n1,12 ref P^3/Norte; ok,5\n2,14 ref P^3/Norte; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         ("id,detalle; nota; ref,total\n1,12 Ver tabla /100 casos; ok,5\n2,14 Ver tabla /100 casos; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         ("id,detalle; nota; ref,total\n1,12 Ref lote /100 casos; ok,5\n2,14 Ref lote /100 casos; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        # After a short word, only a short term is a unit, before /100 or a power.
+        ("id,detalle; nota; ref,total\n1,12 ver tabla /100 casos; ok,5\n2,14 ver tabla /100 casos; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 ud vendidas /100 clientes; ok,5\n2,14 ud vendidas /100 clientes; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 REF LOTE /100 casos; ok,5\n2,14 REF LOTE /100 casos; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 ud tabla^2/s; ok,5\n2,14 ud tabla^2/s; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        # 'ref' is not a unit, whatever follows the slash.
+        ("id,detalle; nota; ref,total\n1,12 ref P^3/Sur; ok,5\n2,14 ref P^3/Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 ref P^3/Este; ok,5\n2,14 ref P^3/Este; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        # A capital 'A' is a preposition before several words or a capitalized term.
+        ("id,detalle; nota; ref,total\n1,12 A la venta /100 ud; ok,5\n2,14 A la venta /100 ud; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 A P^3/s; ok,5\n2,14 A P^3/s; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 A las ventas /100 ud; ok,5\n2,14 A las ventas /100 ud; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 A los clientes /100 ud; ok,5\n2,14 A los clientes /100 ud; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
+        ("id,detalle; nota; ref,total\n1,12 A LA venta /100 ud; ok,5\n2,14 A LA venta /100 ud; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         # A power after a slash needs a second slash; 'm/s^2 Norte' is prose, not a unit.
         ("id,detalle; nota; ref,total\n1,12 m/s^2 Norte; ok,5\n2,14 m/s^2 Sur; no,6\n", None, ["id", "detalle; nota; ref", "total"], 2),
         # Nor does a power without a slash, a space before a bare /100, or a long first word.
