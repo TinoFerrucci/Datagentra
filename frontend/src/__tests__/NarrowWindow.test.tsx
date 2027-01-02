@@ -6,11 +6,14 @@ type Props = {
   onClick?: (e: { detail?: number; stopPropagation: () => void }) => void
   onDoubleClick?: () => void
   autoFocus?: boolean
-  onPointerDownCapture?: () => void
+  onPointerDownCapture?: (e: { pointerType: string }) => void
+  onPointerLeave?: () => void
   onFocusCapture?: () => void
   inert?: string
   className?: string
   'aria-label'?: string
+  'aria-expanded'?: boolean
+  children?: unknown
 }
 
 const { slots, cursor, elements, effects, hook } = vi.hoisted(() => ({
@@ -22,6 +25,7 @@ const { slots, cursor, elements, effects, hook } = vi.hoisted(() => ({
     conversations: [{ id: 'c1', title: 'Ventas' }, { id: 'c2', title: 'Costes' }],
     dataSources: [{ id: 'csv', type: 'csv', name: 'ventas', active: false }],
     activeConversationId: null as string | null,
+    messages: [] as unknown[],
     setupStatus: null as { configured: boolean } | null,
     loadConversation: vi.fn(),
     createConversation: vi.fn(),
@@ -73,17 +77,19 @@ const OPEN_PANEL = 'Open schema and SQL'
 
 // The width of the window, and who listens for it to cross a limit.
 let width = 1280
-let touch = true
 const resizes = new Set<() => void>()
 const keys = new Set<(e: { key: string }) => void>()
 const focused: string[] = []
 let cleanups: (void | (() => void))[] = []
 
-function render() {
+// Without `passive` the effects wait, as in a browser that fires a due timer after React
+// has changed the page and before it runs them.
+function render({ passive = true } = {}) {
   cursor.index = 0
   elements.length = 0
   effects.length = 0
   const html = renderToStaticMarkup(<App />)
+  if (!passive) return html
   cleanups.forEach((cleanup) => cleanup?.())
   cleanups = effects.map((effect) => effect())
   return html
@@ -121,9 +127,9 @@ function resize(to: number) {
 
 beforeEach(() => {
   slots.length = 0
-  touch = true
   hook.activeConversationId = null
   hook.setupStatus = null
+  hook.messages = []
   vi.clearAllMocks()
   resizes.clear()
   keys.clear()
@@ -134,7 +140,6 @@ beforeEach(() => {
     addEventListener: () => {},
     removeEventListener: () => {},
     matchMedia: (query: string) => {
-      if (query === '(pointer: coarse)') return { matches: touch }
       const limit = Number(/^not all and \(min-width: (\d+)px\)$/.exec(query)![1])
       return {
         get matches() { return width < limit },
@@ -319,14 +324,14 @@ it.each([
 const row = (nth = 0) => props().filter((p) => p.onDoubleClick)[nth]
 
 // A press inside the sidebar reaches the sidebar first, as it does in React.
-function tapInSidebar(target: Props, detail = 1) {
-  sidebar().onPointerDownCapture!()
+function tapInSidebar(target: Props, detail = 1, pointerType = 'touch') {
+  sidebar().onPointerDownCapture!({ pointerType })
   target.onClick?.({ detail, stopPropagation: () => {} })
 }
 
 // A click with the mouse or a finger, where detail counts the clicks in a row.
-function tapRow(detail: number, nth = 0) {
-  tapInSidebar(row(nth), detail)
+function tapRow(detail: number, nth = 0, pointerType = 'touch') {
+  tapInSidebar(row(nth), detail, pointerType)
   vi.advanceTimersByTime(100)
   return render()
 }
@@ -337,17 +342,16 @@ const edited = () => elements
   .map((e) => (e.props as { value: string }).value)
 
 it.each([
-  [360, 'a finger', true, 100],
-  [640, 'a finger', true, 100],
-  [360, 'a slow mouse', false, 600],
-])('renames with a double click at %i px with %s', (at, _, finger, pause) => {
-  touch = finger
+  [360, 'a finger', 'touch', 100],
+  [640, 'a pen', 'pen', 100],
+  [360, 'a slow mouse', 'mouse', 600],
+])('renames with a double click at %i px with %s', (at, _, pointer, pause) => {
   open(at)
   click(OPEN_SIDEBAR)
-  tapRow(1)
+  tapRow(1, 0, pointer)
   vi.advanceTimersByTime(pause - 100)
   render()
-  tapRow(2)
+  tapRow(2, 0, pointer)
   row().onDoubleClick!()
   vi.runAllTimers()
   render()
@@ -389,15 +393,126 @@ it('drops the close of a first row when another one is double clicked', () => {
   expect(classes(sidebar())).not.toContain('max-md:hidden')
 })
 
-it('leaves the sidebar open after a click with a mouse', () => {
-  touch = false
+function leaveSidebar() {
+  sidebar().onPointerLeave?.()
+  vi.runAllTimers()
+  return render()
+}
+
+it('closes the sidebar after a click with a mouse only once the pointer leaves it', () => {
   open(360)
   click(OPEN_SIDEBAR)
-  tapRow(1)
-  vi.runAllTimers()
+  tapRow(1, 0, 'mouse')
+  vi.advanceTimersByTime(1000)
   render()
   expect(hook.loadConversation).toHaveBeenCalledWith('c1')
   expect(classes(sidebar())).not.toContain('max-md:hidden')
+
+  leaveSidebar()
+  expect(classes(sidebar())).toContain('max-md:hidden')
+  expect(focused).toEqual(['open-sidebar'])
+})
+
+it.each([
+  ['nothing was chosen', () => {}],
+  ['the pencil was used after the choice', () => {
+    tapRow(1, 0, 'mouse')
+    tapInSidebar(find('Rename conversation')!, 1, 'mouse')
+  }],
+  ['the keyboard moved the focus after the choice', () => {
+    tapRow(1, 0, 'mouse')
+    sidebar().onFocusCapture!()
+  }],
+  ['the sidebar was closed and opened again after the choice', () => {
+    tapRow(1, 0, 'mouse')
+    keys.forEach((listener) => listener({ key: 'Escape' }))
+    render()
+    find(OPEN_SIDEBAR)!.onClick!({ stopPropagation: () => {} })
+  }],
+  ['the window was widened and narrowed again after the choice', () => {
+    tapRow(1, 0, 'mouse')
+    resize(1280)
+    resize(360)
+    find(OPEN_SIDEBAR)!.onClick!({ stopPropagation: () => {} })
+  }],
+])('keeps the sidebar when the pointer leaves it and %s', (_, use) => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  use()
+  render()
+  leaveSidebar()
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+})
+
+it('closes the sidebar after a click with a mouse that stays on the row', () => {
+  open(640)
+  click(OPEN_SIDEBAR)
+  tapRow(1, 0, 'mouse')
+  vi.advanceTimersByTime(4899)
+  render()
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+  vi.advanceTimersByTime(1)
+  render()
+  expect(classes(sidebar())).toContain('max-md:hidden')
+  expect(tag('main').inert).toBeUndefined()
+})
+
+it.each(['touch', 'mouse'])('keeps the sidebar when the delay of a %s choice ends just as the wizard appears', (pointer) => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  tapRow(1, 0, pointer)
+  hook.setupStatus = { configured: false }
+  render({ passive: false })
+  vi.runAllTimers()
+  render()
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+  expect(focused).not.toContain('open-sidebar')
+})
+
+it('does not close at once when a finger leaves the sidebar, as it does after each tap', () => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  tapRow(1)
+  sidebar().onPointerLeave!()
+  render()
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+})
+
+it.each(['touch', 'mouse'])('keeps the sidebar under a setup wizard that arrives after a choice by %s', (pointer) => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  tapRow(1, 0, pointer)
+  hook.setupStatus = { configured: false }
+  render()
+  leaveSidebar()
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+  expect(focused).not.toContain('open-sidebar')
+})
+
+// A touch screen reader can activate a row with no press and no change of focus.
+it('restarts the delay when a row is activated again without a press', () => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  row().onClick!({ detail: 1, stopPropagation: () => {} })
+  vi.advanceTimersByTime(400)
+  render()
+  row(1).onClick!({ detail: 1, stopPropagation: () => {} })
+  vi.advanceTimersByTime(400)
+  render()
+  expect(classes(sidebar())).not.toContain('max-md:hidden')
+  vi.advanceTimersByTime(100)
+  render()
+  expect(classes(sidebar())).toContain('max-md:hidden')
+})
+
+it('does not take the mouse of an earlier press for an activation without one', () => {
+  open(360)
+  click(OPEN_SIDEBAR)
+  tapRow(1, 0, 'mouse')
+  row().onClick!({ detail: 1, stopPropagation: () => {} })
+  vi.advanceTimersByTime(500)
+  render()
+  expect(classes(sidebar())).toContain('max-md:hidden')
 })
 
 it('keeps the sidebar and asks about the other row when its trash icon is used right after a click', () => {
@@ -428,7 +543,7 @@ it.each([
 })
 
 it.each([
-  ['a press that ends after the delay starts', () => sidebar().onPointerDownCapture!()],
+  ['a press that ends after the delay starts', () => sidebar().onPointerDownCapture!({ pointerType: 'touch' })],
   ['the keyboard moves the focus', () => sidebar().onFocusCapture!()],
 ])('keeps the sidebar open when %s right after a click on a row', (_, use) => {
   open(360)
@@ -531,4 +646,33 @@ it('forgets a pending deletion when narrowing the window hides the sidebar', () 
   click('Delete conversation')
   expect(resize(800)).toContain('Delete?')
   expect(resize(640)).not.toContain('Delete?')
+})
+
+it('says whether the schema and SQL panel is expanded', () => {
+  open(360)
+  expect(find(OPEN_PANEL)!['aria-expanded']).toBe(false)
+  click(OPEN_PANEL)
+  expect(find(OPEN_PANEL)!['aria-expanded']).toBe(true)
+  click('Collapse panel')
+  expect(find(OPEN_PANEL)!['aria-expanded']).toBe(false)
+})
+
+it('shows the queries of the conversation in the SQL tab of the panel', () => {
+  hook.activeConversationId = 'c1'
+  hook.messages = [{
+    id: 'm1',
+    type: 'agent',
+    content: '',
+    response: { queries: [{ title: 'Ventas por mes', sql: 'SELECT month FROM sales' }] },
+  }]
+  open(360)
+  // The chat shows the queries too, so only the panel is read.
+  const inPanel = (html: string) => html.split('id="right-panel"')[1]
+  expect(inPanel(click(OPEN_PANEL))).not.toContain('SELECT month FROM sales')
+  // The tab has its icon first and then its name.
+  const tab = props().find((p) => p.onClick && Array.isArray(p.children) && p.children[1] === 'SQL')!
+  tab.onClick!({ stopPropagation: () => {} })
+  const shown = inPanel(render())
+  expect(shown).toContain('Ventas por mes')
+  expect(shown).toContain('SELECT month FROM sales')
 })

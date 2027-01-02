@@ -90,6 +90,15 @@ it('does not move a cut onto the label of another name', () => {
   expect(new Set(names.map((name) => format(name, { location: 'tick' }))).size).toBe(3)
 })
 
+it('keeps the usual cut, and the whole name in the tooltip, when no cut tells two names apart', () => {
+  // They differ only in the middle, too far from both ends for a label of 13 letters.
+  const names = ['Annual report for region North, final version', 'Annual report for region South, final version']
+  const format = draw(360, names).yAxis[0].valueFormatter
+  expect(names.map((name) => format(name, { location: 'tick' })))
+    .toEqual(['Annua…version', 'Annua…version'])
+  expect(names.map((name) => format(name, { location: 'tooltip' }))).toEqual(names)
+})
+
 it('cuts only the end of a long name on a desktop axis', () => {
   const name = 'TechVision Apex 15 Pro with a very long name'
   const format = draw(1280, [name]).yAxis[0].valueFormatter

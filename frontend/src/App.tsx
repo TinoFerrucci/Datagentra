@@ -36,12 +36,12 @@ type RightPanel = 'schema' | 'sql'
 const BELOW_MD = 'not all and (min-width: 768px)'
 const BELOW_LG = 'not all and (min-width: 1024px)'
 
-// A finger is the main pointer.
-const TOUCH = '(pointer: coarse)'
-
 // Time for the second tap of a double tap. A mouse has no such limit here, because the
-// system lets its double click be slower and a page cannot read by how much.
+// system lets its double click be slower and a page cannot read by how much. So after a
+// click with a mouse the sidebar closes when the pointer leaves it, and if it stays there,
+// after the slowest double click that Windows can be set to.
 const DOUBLE_TAP_MS = 500
+const SLOWEST_DOUBLE_CLICK_MS = 5000
 
 import type { ChatMessage } from './hooks/useDatagentra'
 
@@ -192,6 +192,11 @@ export default function App() {
   const editInputRef = useRef<HTMLInputElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const closeTimer = useRef<ReturnType<typeof setTimeout>>()
+  const closeOnLeave = useRef(false)
+  // What pressed last in the sidebar: 'mouse' (also a touchpad), 'touch' or 'pen'.
+  const pointer = useRef('')
+  // A ref, because a delayed close holds the values of the render that scheduled it.
+  const dialogOpenRef = useRef(false)
 
   const {
     messages,
@@ -240,6 +245,7 @@ export default function App() {
     const lg = window.matchMedia(BELOW_LG)
     const onMd = () => {
       clearTimeout(closeTimer.current)
+      closeOnLeave.current = false
       setSidebarOpen(false)
       // A hidden confirmation must not stay waiting for Escape.
       if (md.matches) setConfirmingId(null)
@@ -259,9 +265,15 @@ export default function App() {
   // After the next render, because the element may be hidden or inert until then.
   const focusSoon = (id: string) => setTimeout(() => document.getElementById(id)?.focus(), 0)
 
-  const closeSidebar = () => {
+  const cancelClose = () => {
     clearTimeout(closeTimer.current)
-    if (!sidebarOpen) return
+    closeOnLeave.current = false
+  }
+
+  const closeSidebar = () => {
+    cancelClose()
+    // A dialog can show up by itself, as the setup wizard does, with a close still pending.
+    if (!sidebarOpen || dialogOpenRef.current) return
     setSidebarOpen(false)
     setConfirmingId(null)
     focusSoon('open-sidebar')
@@ -281,6 +293,7 @@ export default function App() {
   // What an overlay covers takes no focus and no clicks.
   const inertIf = (covered: boolean) => (covered ? { inert: '' } : {})
   const dialogOpen = showSettings || showDBConnect || replaceSource !== null || (setupStatus !== null && !setupStatus.configured)
+  dialogOpenRef.current = dialogOpen
 
   useEffect(() => {
     if (!overlayOpen) return
@@ -340,10 +353,15 @@ export default function App() {
   // Closing at once would hide the row before the second click of a double click, which renames.
   const chooseConversation = (id: string, clicks: number) => {
     loadConversation(id)
+    // A screen reader can activate a row again with no press that calls off the last close.
+    cancelClose()
+    const mouse = pointer.current === 'mouse'
+    pointer.current = ''
     // No clicks: the row was activated with the keyboard.
     if (!clicks) closeSidebar()
-    else if (clicks === 1 && sidebarOpen && window.matchMedia(TOUCH).matches) {
-      closeTimer.current = setTimeout(closeSidebar, DOUBLE_TAP_MS)
+    else if (clicks === 1 && sidebarOpen) {
+      closeOnLeave.current = mouse
+      closeTimer.current = setTimeout(closeSidebar, mouse ? SLOWEST_DOUBLE_CLICK_MS : DOUBLE_TAP_MS)
     }
   }
 
@@ -371,10 +389,14 @@ export default function App() {
       <aside
         id="sidebar"
         {...inertIf(panelOverChat)}
-        // Any other use of the sidebar calls off the delayed close, as soon as it starts: a press
+        // Any other use of the sidebar calls off the pending close, as soon as it starts: a press
         // may be released after the delay, and the keyboard moves the focus without a click.
-        onPointerDownCapture={() => clearTimeout(closeTimer.current)}
-        onFocusCapture={() => clearTimeout(closeTimer.current)}
+        onPointerDownCapture={(e) => {
+          cancelClose()
+          pointer.current = e.pointerType
+        }}
+        onFocusCapture={cancelClose}
+        onPointerLeave={() => { if (closeOnLeave.current) closeSidebar() }}
         className={cn(
           'w-60 border-r border-border flex flex-col bg-card flex-shrink-0',
           sidebarOpen ? 'max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:shadow-xl' : 'max-md:hidden'
