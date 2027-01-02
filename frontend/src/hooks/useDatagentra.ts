@@ -69,15 +69,16 @@ export interface ChatMessage {
   dbError?: string
   failedSql?: string
   timestamp: Date
+  stopped?: boolean
   isStreaming?: boolean
   streamingStep?: string
 }
 
-interface LocalExchange {
+export interface LocalExchange {
   index: number
   historyLength: number
   user: ChatMessage
-  reply?: ChatMessage
+  reply: ChatMessage
 }
 
 export interface Conversation {
@@ -427,6 +428,7 @@ export async function consumeAskStream(
           },
           event.conversation_id,
         )
+        return
       } else if (event.event === 'error') {
         throw new AskStreamError(event.detail, event.db_error, event.sql, event.code)
       }
@@ -450,13 +452,12 @@ function apiMessageToChat(m: Record<string, unknown>): ChatMessage {
 
 // The server assigns new IDs and saves concurrent answers in completion order.
 // Match each pair only once, excluding history seen before the ask.
-function reconcileExchanges(history: ChatMessage[], local: LocalExchange[]) {
+export function reconcileExchanges(history: ChatMessage[], local: LocalExchange[]) {
   const usedQuestions = new Set<number>()
   const usedAnswers = new Set<number>()
   const remaining = new Set(local)
   const savedQuestions: number[] = []
-  const finished = (exchange: LocalExchange) =>
-    exchange.reply !== undefined && exchange.reply.type !== 'error' && !exchange.reply.isStreaming
+  const finished = ({ reply }: LocalExchange) => reply.type !== 'error' && !reply.isStreaming
   // A saved question owns the first free answer before the next free question.
   const answerForQuestion = (questionIndex: number) => {
     for (let j = questionIndex + 1; j < history.length; j++) {
@@ -471,13 +472,14 @@ function reconcileExchanges(history: ChatMessage[], local: LocalExchange[]) {
   const ordered = [...local].sort((a, b) => Number(finished(b)) - Number(finished(a)))
   for (const exchange of ordered) {
     const { user, reply, historyLength } = exchange
-    if (reply?.type === 'error') continue
+    // The server never saves a failed or stopped answer.
+    if (reply.type === 'error' || reply.stopped) continue
     if (finished(exchange)) {
       let questionIndex = -1
       let answerIndex = -1
       for (let j = historyLength; j < history.length && questionIndex < 0; j++) {
         const answer = history[j]
-        if (answer.type !== 'agent' || usedAnswers.has(j) || answer.content !== reply!.content) continue
+        if (answer.type !== 'agent' || usedAnswers.has(j) || answer.content !== reply.content) continue
         for (let i = j - 1; i >= historyLength; i--) {
           const question = history[i]
           if (question.type !== 'user' || usedQuestions.has(i) || question.content !== user.content) continue
@@ -525,7 +527,7 @@ function reconcileExchanges(history: ChatMessage[], local: LocalExchange[]) {
   const stayed = local.filter((exchange) => remaining.has(exchange))
   for (const exchange of stayed) {
     // The next search must still reach a hidden question, whose answer comes later.
-    if (exchange.reply?.type !== 'error') exchange.historyLength = hidden.get(exchange.user.content) ?? history.length
+    if (exchange.reply.type !== 'error') exchange.historyLength = hidden.get(exchange.user.content) ?? history.length
   }
   return stayed
 }
@@ -547,8 +549,14 @@ function schemaSuggestions(schema: Record<string, SchemaTable>): string[] {
 // ---------------------------------------------------------------------------
 
 export function useDatagentra() {
+  const activeAsk = useRef<{
+    controller: AbortController
+    convId: string | null
+    updateReply: (patch: Partial<ChatMessage>) => void
+  } | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
-  const [isLoading, setIsLoading] = useState(false)
+  const [answering, setAnswering] = useState<{ convId: string | null } | null>(null)
+  const [deletingIds, setDeletingIds] = useState<string[]>([])
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null)
   const [dataSources, setDataSources] = useState<DataSource[]>([])
@@ -559,6 +567,9 @@ export function useDatagentra() {
   const [generatedSuggestions, setGeneratedSuggestions] = useState<string[] | null>(null)
   // The upload that could not be removed, and why.
   const [removeError, setRemoveError] = useState<{ id: string; message: string } | null>(null)
+  // The chat sends nothing while an answer runs, and can stop it from any conversation.
+  const isLoading = answering !== null
+  const isDeleting = activeConversationId !== null && deletingIds.includes(activeConversationId)
   const suggestions = generatedSuggestions ?? (
     activeSource?.id === 'sqlite_default' ? DEFAULT_SUGGESTIONS : schemaSuggestions(schema)
   )
@@ -588,10 +599,9 @@ export function useDatagentra() {
     const messages = [...visible.current.history]
     const local = exchanges.current.get(id) ?? []
     for (const { index, user, reply } of local) {
-      messages.splice(index, 0, user, ...(reply ? [reply] : []))
+      messages.splice(index, 0, user, reply)
     }
     setMessages(messages)
-    setIsLoading(local.some(exchange => !exchange.reply))
   }, [])
 
   const openConversation = useCallback((id: string | null, history: ChatMessage[]) => {
@@ -632,6 +642,8 @@ export function useDatagentra() {
   }, [openConversation])
 
   const deleteConversation = useCallback(async (convId: string) => {
+    if (activeAsk.current?.convId === convId) return
+    setDeletingIds((prev) => [...prev, convId])
     try {
       await fetch(`${API_URL}/api/conversations/${convId}`, { method: 'DELETE' })
       setConversations((prev) => prev.filter((c) => c.id !== convId))
@@ -640,6 +652,8 @@ export function useDatagentra() {
       logger.info('Conversation deleted', { convId })
     } catch (err) {
       logger.error('deleteConversation failed', { convId, error: String(err) })
+    } finally {
+      setDeletingIds((prev) => prev.filter((id) => id !== convId))
     }
   }, [openConversation])
 
@@ -802,7 +816,20 @@ export function useDatagentra() {
   // Ask
   // ---------------------------------------------------------------------------
 
+  const stop = useCallback(() => {
+    if (!activeAsk.current) return
+    const { controller, updateReply } = activeAsk.current
+    activeAsk.current = null
+    controller.abort()
+    updateReply({ stopped: true, isStreaming: false, streamingStep: undefined })
+    setAnswering(null)
+  }, [])
+
   const ask = useCallback(async (question: string) => {
+    if (isDeleting) return
+    const controller = new AbortController()
+    // Older navigation requests must not replace the question, even after Stop.
+    navigation.current++
     const userMsg: ChatMessage = {
       id: crypto.randomUUID(),
       type: 'user',
@@ -814,20 +841,24 @@ export function useDatagentra() {
       index: messages.length,
       historyLength: visible.current.history.length,
       user: userMsg,
+      reply: {
+        id: crypto.randomUUID(),
+        type: 'agent',
+        content: '',
+        isStreaming: true,
+        streamingStep: 'Planning query...',
+        timestamp: new Date(),
+      },
     }
-    const local = exchanges.current.get(origin) ?? []
-    local.push(exchange)
-    exchanges.current.set(origin, local)
-    showMessages(origin)
-
     const updateReply = (patch: Partial<ChatMessage>) => {
-      const previous = exchange.reply ?? {
-        id: crypto.randomUUID(), type: 'agent', content: '', timestamp: new Date(),
-      }
-      exchange.reply = { ...previous, ...patch }
+      exchange.reply = { ...exchange.reply, ...patch }
       showMessages(origin)
-      return exchange.reply
     }
+    activeAsk.current = { controller, convId: origin, updateReply }
+    exchanges.current.set(origin, [...(exchanges.current.get(origin) ?? []), exchange])
+    showMessages(origin)
+    setAnswering({ convId: origin })
+
     const t0 = performance.now()
     logger.info('Ask started', { question, convId: activeConversationId, source: activeSource?.id })
 
@@ -843,6 +874,7 @@ export function useDatagentra() {
       }
 
       const res = await fetch(`${API_URL}/api/ask/stream`, {
+        signal: controller.signal,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -850,17 +882,17 @@ export function useDatagentra() {
 
       if (!res.ok) throw new Error(await responseError(res))
 
-      // Connection established — replace spinner with streaming agent message
-      updateReply({ isStreaming: true, streamingStep: 'Planning query...' })
-
+      if (controller.signal.aborted) return
       await consumeAskStream(
         res.body!,
         (patch, convId) => {
-          const reply = updateReply(patch)
+          if (controller.signal.aborted) return
+          updateReply(patch)
           if (convId !== undefined) {
             if (origin === null && visible.current.id === null) {
+              exchanges.current.set(convId, exchanges.current.get(null)!)
               exchanges.current.delete(null)
-              openConversation(convId, [userMsg, reply])
+              openConversation(convId, [])
             }
             fetchConversations()
           }
@@ -868,6 +900,7 @@ export function useDatagentra() {
         { question, t0 },
       )
     } catch (err) {
+      if (controller.signal.aborted) return
       const msg = err instanceof Error ? err.message : 'Something went wrong'
       const errorDetails = err instanceof AskStreamError
         ? { dbError: err.dbError, failedSql: err.failedSql }
@@ -878,8 +911,13 @@ export function useDatagentra() {
         forgetSource(sessionId)
       }
       updateReply({ ...errorDetails, type: 'error', content: msg, isStreaming: false, streamingStep: undefined })
+    } finally {
+      if (activeAsk.current?.controller === controller) {
+        activeAsk.current = null
+        setAnswering(null)
+      }
     }
-  }, [activeSource, activeConversationId, messages.length, showMessages, openConversation, fetchConversations, forgetSource])
+  }, [activeSource, activeConversationId, isDeleting, messages.length, showMessages, openConversation, fetchConversations, forgetSource])
 
   // ---------------------------------------------------------------------------
   // File uploads
@@ -1040,7 +1078,10 @@ export function useDatagentra() {
     // messages
     messages,
     isLoading,
+    answeringConversationId: answering?.convId ?? null,
+    isDeleting,
     ask,
+    stop,
     // conversations
     conversations,
     activeConversationId,

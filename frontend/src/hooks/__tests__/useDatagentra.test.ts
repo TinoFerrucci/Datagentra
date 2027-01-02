@@ -78,6 +78,7 @@ const json = (data: unknown, status = 200) => ({ ok: status === 200, status, jso
 
 beforeEach(() => {
   slots.length = 0
+  effects.length = 0
   serverSource = DEFAULT_SOURCE
   askBodies = []
   streamEvent = { event: 'error', detail: 'Failed.' }
@@ -525,6 +526,13 @@ function emit(event: Record<string, unknown>) {
 const done = { event: 'done', conversation_id: 'A', question: 'Count?', summary: 'Four' }
 const failure = { event: 'error', detail: 'Invalid query', sql: 'SELECT missing', db_error: 'Missing column' }
 
+async function finish(asking: Promise<void>, event: Record<string, unknown>) {
+  await flush()
+  emit(event)
+  stream!.close()
+  await asking
+}
+
 it('keeps a failed query and its SQL only in the originating conversation', async () => {
   await render().loadConversation('A')
   const asking = render().ask('Count?')
@@ -558,21 +566,21 @@ it.each(['existing', 'new'])('resumes progress after switching to a %s conversat
   expect(render().messages).toMatchObject([{ content: 'Count?' }, { content: 'Four', isStreaming: false }])
 })
 
-it('keeps the spinner and delayed placeholder out of a new conversation', async () => {
+it('keeps the delayed placeholder out of a new conversation', async () => {
   await render().loadConversation('A')
   let release!: () => void
   streamReady = new Promise(resolve => { release = resolve })
   const asking = render().ask('Count?')
   expect(render().isLoading).toBe(true)
   await render().createConversation()
-  expect(render().isLoading).toBe(false)
+  expect(render().isLoading).toBe(true)
   release()
   await flush()
   expect(render().messages).toEqual([])
   emit(done)
   stream!.close()
   await asking
-  expect(render().activeConversationId).toBe('C')
+  expect(render()).toMatchObject({ activeConversationId: 'C', isLoading: false })
   expect(render().messages).toEqual([])
   await render().loadConversation('A')
   expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four'])
@@ -597,11 +605,14 @@ it('matches only newly saved messages when the same question is asked again', as
 it('discards a late error after deletion', async () => {
   await render().loadConversation('A')
   const asking = render().ask('Count?')
+  await flush()
+  render().stop()
   await render().deleteConversation('A')
   await render().createConversation()
-  emit(failure)
-  stream!.close()
-  await asking
+  await finish(asking, failure)
+  expect(render().messages).toEqual([])
+  // Nothing of it is left in memory: opening it again only shows what the server has.
+  await render().loadConversation('A')
   expect(render().messages).toEqual([])
 })
 
@@ -660,6 +671,7 @@ it('does not open the latest conversation when its initial load arrives after a 
   historyA = [{ id: 'old', type: 'user', content: 'Old' }]
   const pending: (() => void)[] = []
   held = pending
+  render()
   effects.forEach((effect) => effect())
   await vi.waitFor(() => expect(pending).toHaveLength(4))
 
@@ -716,6 +728,25 @@ it('keeps the unfinished exchange when an identical second answer is saved first
   expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Five', 'Count?', 'Four'])
 })
 
+it('keeps an unfinished exchange when the same question was already answered and saved', async () => {
+  await render().loadConversation('A')
+  await finish(render().ask('Count?'), done)
+  const second = render().ask('Count?')
+  await flush()
+  emit({ event: 'summary_chunk', chunk: 'Fiv' })
+  await flush()
+  await render().loadConversation('B')
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Fiv'])
+
+  await finish(second, { ...done, summary: 'Five' })
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Five'])
+})
+
 it('keeps a failed unfinished exchange when an identical second answer is saved first', async () => {
   await render().loadConversation('A')
   const first = render().ask('Count?')
@@ -737,6 +768,24 @@ it('keeps a failed unfinished exchange when an identical second answer is saved 
   emit(failure)
   stream!.close()
   await first
+  expect(render().messages).toMatchObject([
+    { type: 'user', content: 'Count?' },
+    { type: 'error', content: failure.detail, failedSql: failure.sql, dbError: failure.db_error },
+    { type: 'user', content: 'Count?' },
+    { type: 'agent', content: 'Four' },
+  ])
+})
+
+it.each(['this', 'another'])('keeps a failed exchange when an identical question is answered from %s window', async (window) => {
+  await render().loadConversation('A')
+  await finish(render().ask('Count?'), failure)
+  if (window === 'this') await finish(render().ask('Count?'), done)
+  await render().loadConversation('B')
+  historyA = [
+    { id: '1', type: 'user', content: 'Count?' },
+    { id: '2', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
   expect(render().messages).toMatchObject([
     { type: 'user', content: 'Count?' },
     { type: 'error', content: failure.detail, failedSql: failure.sql, dbError: failure.db_error },
@@ -789,6 +838,19 @@ it('pairs two identical local exchanges with at most one saved pair each', async
   historyA = [
     { id: '1', type: 'user', content: 'Count?' },
     { id: '2', type: 'agent', content: 'Four' },
+  ]
+  await render().loadConversation('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Four'])
+})
+
+it.each([1, 2])('pairs two identical local exchanges with at most one saved answer each (saved questions: %i)', async (questions) => {
+  await render().loadConversation('A')
+  await finish(render().ask('Count?'), done)
+  await finish(render().ask('Count?'), done)
+
+  historyA = [
+    ...Array.from({ length: questions }, (_, i) => ({ id: `q${i}`, type: 'user', content: 'Count?' })),
+    { id: 'a', type: 'agent', content: 'Four' },
   ]
   await render().loadConversation('A')
   expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four', 'Count?', 'Four'])
@@ -1062,4 +1124,214 @@ it('does not duplicate identical questions that were both pending on a reload', 
   historyA = [...historyA, { id: '4', type: 'agent', content: 'Five' }]
   await render().loadConversation('A')
   expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Count?', 'Four', 'Five'])
+})
+
+it.each([true, false])('stops an ask before headers: %s, then accepts another question', async (beforeHeaders) => {
+  let signal: AbortSignal
+  vi.mocked(fetch).mockImplementationOnce(async (_, init) => {
+    signal = init!.signal!
+    if (beforeHeaders) {
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason))
+      })
+    }
+    return new Response(new ReadableStream({
+      start(controller) {
+        const events = [
+          { event: 'sql', sql: 'SELECT 7' },
+          { event: 'data', columns: ['n'], rows: [[7]] },
+          { event: 'summary_chunk', chunk: 'Seven' },
+        ]
+        controller.enqueue(new TextEncoder().encode(events.map(event => JSON.stringify(event) + '\n').join('')))
+        signal.addEventListener('abort', () => controller.error(signal.reason))
+      },
+    }))
+  })
+
+  const pending = render().ask('First')
+  if (!beforeHeaders) await vi.waitFor(() => expect(render().messages[1]?.content).toBe('Seven'))
+  expect(render().isLoading).toBe(true)
+  render().stop()
+  expect(signal!.aborted).toBe(true)
+  await pending
+  expect(render().isLoading).toBe(false)
+  expect(render().messages).toHaveLength(2)
+  const stopped = render().messages[1]
+  expect(stopped).toMatchObject({ type: 'agent', stopped: true, isStreaming: false, streamingStep: undefined })
+  if (!beforeHeaders) {
+    expect(stopped.content).toBe('Seven')
+    expect(stopped.response).toMatchObject({ sql: 'SELECT 7', columns: ['n'], rows: [[7]] })
+  }
+
+  streamEvent = { event: 'done', summary: 'Complete', conversation_id: 'saved' }
+  await render().ask('Second')
+  expect(render().messages[3]?.content).toBe('Complete')
+  expect(render().activeConversationId).toBe('saved')
+  expect(render().isLoading).toBe(false)
+})
+
+it('ignores a late response when a new ask has already started', async () => {
+  let finish!: (response: Response) => void
+  vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve }))
+  const first = render().ask('First')
+  render().stop()
+  let release!: () => void
+  streamReady = new Promise((resolve) => { release = resolve })
+  const second = render().ask('Second')
+  finish(new Response('{"event":"done","conversation_id":"old","summary":"Late"}\n'))
+  await first
+  expect(render().isLoading).toBe(true)
+  expect(render().activeConversationId).toBeNull()
+  expect(render().messages[1]).toMatchObject({ stopped: true, content: '' })
+  release()
+  await second
+  expect(render().messages[3]).toMatchObject({ type: 'error', content: 'Failed.', isStreaming: false })
+  expect(render().isLoading).toBe(false)
+})
+
+it.each(['stop', 'stop from B', 'error', 'done'])('lets other conversations open during an answer and shows it on return (%s)', async (end) => {
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  await render().loadConversation('B')
+  expect(render()).toMatchObject({ activeConversationId: 'B', isLoading: true, answeringConversationId: 'A' })
+  await render().deleteConversation('A')
+  expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'DELETE')).toEqual([])
+  await render().loadConversation('A')
+  expect(render().isLoading).toBe(true)
+  expect(render().messages).toMatchObject([{ content: 'Count?' }, { isStreaming: true }])
+
+  if (end === 'stop') render().stop()
+  await render().loadConversation('B')
+  if (end === 'stop from B') render().stop()
+  await finish(asking, end === 'done' ? done : failure)
+  expect(render()).toMatchObject({ activeConversationId: 'B', messages: [{ content: 'Other' }], isLoading: false, answeringConversationId: null })
+
+  // A question in another conversation does not hide how this one ended.
+  await finish(render().ask('Question in B'), failure)
+  if (end === 'done') {
+    historyA = [{ id: '1', type: 'user', content: 'Count?' }, { id: '2', type: 'agent', content: 'Four' }]
+  }
+  await render().loadConversation('A')
+  expect(render().messages).toHaveLength(2)
+  expect(render().messages[0]?.content).toBe('Count?')
+  expect(render().messages[1]).toMatchObject({
+    stop: { type: 'agent', stopped: true, isStreaming: false },
+    'stop from B': { type: 'agent', stopped: true, isStreaming: false },
+    error: { type: 'error', content: failure.detail, isStreaming: false },
+    done: { type: 'agent', content: 'Four' },
+  }[end]!)
+})
+
+it.each(['new', 'existing'])('can stop the answer of an unsaved chat from a %s conversation', async (destination) => {
+  let release!: () => void
+  streamReady = new Promise(resolve => { release = resolve })
+  const asking = render().ask('Count?')
+  const signal = vi.mocked(fetch).mock.calls[0][1]!.signal!
+  if (destination === 'new') await render().createConversation()
+  else await render().loadConversation('B')
+  const before = render().messages
+  expect(render().isLoading).toBe(true)
+
+  render().stop()
+  expect(signal.aborted).toBe(true)
+  release()
+  await asking
+  expect(render()).toMatchObject({ isLoading: false, messages: before })
+  await finish(render().ask('Total?'), done)
+  expect(askBodies).toHaveLength(2)
+  expect(render().messages.slice(before.length).map(m => m.content)).toEqual(['Total?', 'Four'])
+})
+
+it('returns to the conversation being answered even if another one is still loading', async () => {
+  await render().loadConversation('A')
+  const asking = render().ask('Count?')
+  held = []
+  const slow = held
+  const loadingB = render().loadConversation('B')
+  held = null
+  await render().loadConversation('A')
+  slow.forEach(release => release())
+  await loadingB
+  await finish(asking, done)
+  expect(render().activeConversationId).toBe('A')
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four'])
+})
+
+it('keeps every unsaved answer in its place when the conversation is opened again', async () => {
+  await render().loadConversation('A')
+  const stopped = render().ask('Stopped')
+  await flush()
+  emit({ event: 'sql', sql: 'SELECT 7' })
+  await flush()
+  render().stop()
+  await finish(stopped, done)
+  await finish(render().ask('Wrong'), failure)
+  await finish(render().ask('Count?'), done)
+  const shown = [
+    { content: 'Stopped' }, { stopped: true, response: { sql: 'SELECT 7' } },
+    { content: 'Wrong' }, { type: 'error', content: failure.detail },
+    { content: 'Count?' }, { type: 'agent', content: 'Four' },
+  ]
+  expect(render().messages).toMatchObject(shown)
+
+  historyA = [{ id: '1', type: 'user', content: 'Count?' }, { id: '2', type: 'agent', content: 'Four' }]
+  await render().loadConversation('B')
+  await render().loadConversation('A')
+  expect(render().messages).toMatchObject(shown)
+  // The same question again: its saved answer must not take the place of the stopped one, even with the same text.
+  const again = render().ask('Count?')
+  await flush()
+  emit({ event: 'summary_chunk', chunk: 'Five' })
+  await flush()
+  render().stop()
+  await finish(again, done)
+  historyA = [...historyA, { id: '3', type: 'user', content: 'Count?' }, { id: '4', type: 'agent', content: 'Five' }]
+  await finish(render().ask('Count?'), { ...done, summary: 'Five' })
+  await render().loadConversation('A')
+  expect(render().messages).toMatchObject([
+    ...shown, { content: 'Count?' }, { stopped: true }, { content: 'Count?' }, { content: 'Five' },
+  ])
+})
+
+it.each([true, false])('does not start a question in a conversation that is being deleted (deleted: %s)', async (works) => {
+  await render().loadConversation('A')
+  let settle!: () => void
+  vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve, reject) => {
+    settle = () => works ? resolve(new Response('{}')) : reject(new TypeError('Failed to fetch'))
+  }))
+  const deleting = render().deleteConversation('A')
+  expect(render().isDeleting).toBe(true)
+  await render().ask('Too late')
+  expect(askBodies).toEqual([])
+  expect(render()).toMatchObject({ messages: [], answeringConversationId: null })
+  settle()
+  await deleting
+  expect(render()).toMatchObject({ isDeleting: false, activeConversationId: works ? null : 'A' })
+  if (works) return
+  await finish(render().ask('Count?'), done)
+  expect(render().messages.map(m => m.content)).toEqual(['Count?', 'Four'])
+})
+
+it.each([['A', 'B'], ['B', 'A']])('closes a deleted conversation only if it is the open one (from %s to %s)', async (from, to) => {
+  await render().loadConversation(from)
+  let settle!: (response: Response) => void
+  vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => { settle = resolve }))
+  const deleting = render().deleteConversation('A')
+  await render().loadConversation(to)
+  if (to === 'B') await finish(render().ask('Question in B'), failure)
+  settle(new Response('{}'))
+  await deleting
+  expect(render().activeConversationId).toBe(to === 'B' ? 'B' : null)
+  expect(render().messages.map(m => m.content)).toEqual(to === 'B' ? ['Other', 'Question in B', failure.detail] : [])
+})
+
+it('ignores an earlier conversation load that returns after Stop', async () => {
+  let finish!: (response: Response) => void
+  vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve }))
+  const loading = render().loadConversation('B')
+  const pending = render().ask('First')
+  render().stop()
+  finish(new Response(JSON.stringify({ messages: [] })))
+  await Promise.all([loading, pending])
+  expect(render().messages[1]?.stopped).toBe(true)
 })

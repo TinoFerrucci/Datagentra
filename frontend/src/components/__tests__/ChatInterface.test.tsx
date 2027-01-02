@@ -11,6 +11,11 @@ import {
   type QueryResult,
 } from '@/hooks/useDatagentra'
 
+const composer = vi.hoisted(() => ({
+  draft: '',
+  keyDown: undefined as ((event: { key: string; preventDefault: () => void }) => void) | undefined,
+}))
+
 const { queryKeys, clicks } = vi.hoisted(() => ({
   queryKeys: [] as (string | null)[],
   clicks: new Map<string, () => void>(),
@@ -31,7 +36,11 @@ vi.mock('react', async (importOriginal) => {
   return {
     ...react,
     useState: (initial: unknown) => {
-      if (!hooks.active) return react.useState(initial)
+      if (!hooks.active) {
+        return initial === ''
+          ? [composer.draft, (value: string) => { composer.draft = value }]
+          : react.useState(initial)
+      }
       const index = slot(() => (typeof initial === 'function' ? initial() : initial))
       return [hooks.slots[index], (next: unknown) => {
         hooks.slots[index] = typeof next === 'function' ? next(hooks.slots[index]) : next
@@ -61,9 +70,10 @@ vi.mock('react/jsx-dev-runtime', async () => {
   return {
     ...runtime,
     jsxDEV: (...args: unknown[]) => {
+      const props = args[1] as { onKeyDown?: typeof composer.keyDown; onClick?: () => void; 'aria-label'?: string }
+      if (args[0] === 'textarea') composer.keyDown = props.onKeyDown
       const element = runtime.jsxDEV(...args)
       if (element.props.query?.query_index !== undefined) queryKeys.push(element.key)
-      const props = args[1] as { onClick?: () => void; 'aria-label'?: string }
       if (args[0] === 'button' && props.onClick && props['aria-label']) clicks.set(props['aria-label'], props.onClick)
       return element
     },
@@ -95,12 +105,14 @@ vi.mock('@/components/SyntaxHighlighter', () => ({
   ),
 }))
 
-function renderChat(messages: ChatMessage[], suggestions: string[] = []) {
+function renderChat(messages: ChatMessage[], suggestions: string[] = [], isLoading = false, onAsk = vi.fn(), onStop = vi.fn(), isDeleting = false) {
   return renderToStaticMarkup(
     <ChatInterface
       messages={messages}
-      isLoading={false}
-      onAsk={() => {}}
+      isLoading={isLoading}
+      isDeleting={isDeleting}
+      onAsk={onAsk}
+      onStop={onStop}
       onNew={() => {}}
       llmInfo={null}
       activeSourceName="Test"
@@ -972,7 +984,9 @@ function mountChat(initial: ChatMessage[]) {
       tree = ChatInterface({
         messages,
         isLoading: false,
+        isDeleting: false,
         onAsk: () => {},
+        onStop: () => {},
         onNew: () => {},
         llmInfo: null,
         activeSourceName: 'Test',
@@ -1173,6 +1187,22 @@ it.each([
 
   expect(chat.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth' })
   expect(chat.jumpButton()).toBeUndefined()
+})
+
+it('goes to the end when a question is sent, and keeps the position of a person who went up when it is stopped', () => {
+  const chat = mountChat(answer('One'))
+  const pending = { ...chatMessage('a2', 'agent', ''), isStreaming: true }
+  const sent = [...answer('One'), chatMessage('q2', 'user')]
+
+  chat.scrollTo(600)
+  chat.render([...sent, pending])
+  expect(chat.scrollIntoView).toHaveBeenCalledOnce()
+
+  chat.wheel(-100)
+  chat.scrollTo(400)
+  chat.render([...sent, { ...pending, isStreaming: false, stopped: true }])
+  expect(chat.scrollIntoView).toHaveBeenCalledOnce()
+  expect(chat.jumpButton()).toBeDefined()
 })
 
 it('watches the size of the messages and of the room they have', () => {
@@ -1784,4 +1814,63 @@ it('stops listening for columns when the chat goes away', () => {
   chat.insert('tax')
 
   expect(chat.composer()).toBe('total_amount')
+})
+
+it('replaces Send with Stop and keeps the draft until the next submission', () => {
+  const ask = vi.fn()
+  const stop = vi.fn()
+  const enter = { key: 'Enter', preventDefault: vi.fn() }
+  const message: ChatMessage = { id: 'a', type: 'agent', content: 'Partial', timestamp: new Date(), isStreaming: true, response: baseSingleResponse }
+  // A click captured here works even on a disabled button, so check the attribute too.
+  const enabledStop = /<button(?![^>]*disabled="")[^>]*>Stop<\/button>/
+  composer.draft = ''
+  expect(renderChat([message], [], true, ask, stop)).toMatch(enabledStop)
+  composer.draft = 'Next question'
+  const busy = renderChat([message], [], true, ask, stop)
+  expect(busy).toMatch(enabledStop)
+  expect(busy).not.toMatch(/<button[^>]*disabled=""[^>]*title="New conversation"/)
+  expect(busy).not.toContain('Send message')
+  expect(busy).not.toContain('Analyzing query...')
+  expect(busy).not.toContain('Still answering in another conversation.')
+  composer.keyDown!(enter)
+  expect(ask).not.toHaveBeenCalled()
+  clicks.get('Stop')!()
+  expect(stop).toHaveBeenCalledOnce()
+
+  const idle = renderChat([{ ...message, isStreaming: false, stopped: true }], [], false, ask, stop)
+  expect(idle).toContain('Partial')
+  expect(idle).toContain('SQL used')
+  expect(idle).toContain('Raw data · 2 rows')
+  expect(idle).toContain('Response stopped and not saved.')
+  expect(idle).not.toContain('animate-spin')
+  expect(idle).toContain('Send message')
+  expect(idle).toContain('Next question')
+  composer.keyDown!(enter)
+  expect(ask).toHaveBeenCalledWith('Next question')
+})
+
+it('offers Stop and keeps the draft while another conversation is being answered', () => {
+  const ask = vi.fn()
+  const stop = vi.fn()
+  composer.draft = 'Next question'
+  const html = renderChat([chatMessage('a1', 'agent')], [], true, ask, stop)
+  expect(html).toContain('Still answering in another conversation.')
+  expect(html).toMatch(/<button(?![^>]*disabled="")[^>]*>Stop<\/button>/)
+  composer.keyDown!({ key: 'Enter', preventDefault: vi.fn() })
+  expect(ask).not.toHaveBeenCalled()
+  expect(composer.draft).toBe('Next question')
+  clicks.get('Stop')!()
+  expect(stop).toHaveBeenCalledOnce()
+})
+
+it('keeps the draft and says why while its conversation is being deleted', () => {
+  const ask = vi.fn()
+  composer.draft = 'Next question'
+  const html = renderChat([], [], false, ask, vi.fn(), true)
+  expect(html).toContain('Deleting this conversation...')
+  expect(html).not.toContain('>Stop</button>')
+  expect(html).toMatch(/<button[^>]*disabled=""[^>]*title="Send"/)
+  composer.keyDown!({ key: 'Enter', preventDefault: vi.fn() })
+  expect(ask).not.toHaveBeenCalled()
+  expect(composer.draft).toBe('Next question')
 })

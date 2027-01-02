@@ -9,6 +9,7 @@ type Props = {
   value?: string
   id?: string
   autoFocus?: boolean
+  disabled?: boolean
   'aria-label'?: string
 }
 
@@ -27,6 +28,7 @@ const { slots, cursor, elements, effects, hook } = vi.hoisted(() => ({
       { id: 'db', type: 'sqlite', name: 'stock.db', active: false },
       { id: 'sqlite_default', type: 'sqlite', name: 'E-commerce (default)', active: true },
     ],
+    answeringConversationId: null as string | null,
     deleteConversation: vi.fn(),
     deleteDatabaseConnection: vi.fn(),
     deleteUpload: vi.fn(),
@@ -217,6 +219,17 @@ it('keeps room for a conversation in a very short window, and scrolls the rest o
   const html = render()
   expect(html).toContain('class="flex flex-col flex-1 min-h-0 overflow-y-auto"')
   expect(html).toContain('class="flex-1 min-h-16 overflow-y-auto px-2 pb-2 space-y-0.5"')
+})
+
+it('cannot confirm the deletion of a conversation while it is being answered', () => {
+  click('Delete conversation')
+  expect(all('Confirm delete')[0].disabled).toBe(false)
+  hook.answeringConversationId = 'c1'
+  render()
+  expect(all('Confirm delete')[0].disabled).toBe(true)
+  hook.answeringConversationId = null
+  render()
+  expect(all('Confirm delete')[0].disabled).toBe(false)
 })
 
 it('asks in only one row at a time', () => {

@@ -123,8 +123,9 @@ export function SqlHistoryPanel({ messages }: { messages: ChatMessage[] }) {
 }
 
 // Takes the place of a sidebar row until the deletion is confirmed or cancelled.
-function ConfirmDelete({ name, onConfirm, onCancel, paused }: {
+function ConfirmDelete({ name, disabled, onConfirm, onCancel, paused }: {
   name: string
+  disabled?: boolean
   onConfirm: () => void
   onCancel: () => void
   paused: boolean
@@ -147,7 +148,12 @@ function ConfirmDelete({ name, onConfirm, onCancel, paused }: {
     >
       <div className="flex items-center gap-2">
         <span className="flex-1 text-foreground">Delete?</span>
-        <button onClick={onConfirm} aria-label="Confirm delete" className="font-medium text-destructive hover:text-destructive/80">
+        <button
+          onClick={onConfirm}
+          disabled={disabled}
+          aria-label="Confirm delete"
+          className="font-medium text-destructive hover:text-destructive/80 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
           Delete
         </button>
         {/* Last on the first line, where the trash icon was, so a double click or a repeated Enter cancels */}
@@ -186,7 +192,10 @@ export default function App() {
   const {
     messages,
     isLoading,
+    answeringConversationId,
+    isDeleting,
     ask,
+    stop,
     conversations,
     activeConversationId,
     loadConversation,
@@ -475,6 +484,7 @@ export default function App() {
                 ) : confirmingId === conv.id ? (
                   <ConfirmDelete
                     name={conv.title}
+                    disabled={conv.id === answeringConversationId}
                     onConfirm={() => { setConfirmingId(null); deleteConversation(conv.id) }}
                     onCancel={() => cancelDelete(conv.id)}
                     paused={dialogOpen}
@@ -505,9 +515,10 @@ export default function App() {
                     <button
                       id={`trash-${conv.id}`}
                       onClick={(e) => { e.stopPropagation(); setConfirmingId(conv.id) }}
+                      disabled={conv.id === answeringConversationId}
                       title="Delete"
                       aria-label="Delete conversation"
-                      className="p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
+                      className="disabled:opacity-50 disabled:cursor-not-allowed p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -681,7 +692,9 @@ export default function App() {
           <ChatInterface
             messages={messages}
             isLoading={isLoading}
+            isDeleting={isDeleting}
             onAsk={ask}
+            onStop={stop}
             onNew={newConversation}
             llmInfo={llmInfo}
             activeSourceName={activeSourceName}
