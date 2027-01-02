@@ -161,8 +161,10 @@ _CODE_SUFFIX = re.compile(
 _JSON_CONTAINER_START = re.compile(r"\{|\[(?=\s*+[\[{])")
 _JSON_STRING_OR_BRACKET = re.compile(r'"(?:[^"\\\n]|\\.)*+"|[{}\[\]]')
 # The same, plus comments and the commas that another item follows, in JSON that may not decode.
+# An unclosed "/*" runs to the end, so that many of them are not each searched to the end.
+_JSON_COMMENT = r"(?://|#)[^\n]*+|/\*(?s:.*?)(?:\*/|\Z)"
 _JSON_LIST_TOKEN = re.compile(
-    _JSON_STRING_OR_BRACKET.pattern + r"|//[^\n]*+|,(?=(?:\s|//[^\n]*+)*+(?![\s\]]|//))"
+    rf"{_JSON_STRING_OR_BRACKET.pattern}|{_JSON_COMMENT}|,(?!(?:\s|{_JSON_COMMENT})*+\])"
 )
 # A brace, a quoted key and a colon: an object, even if it is cut short.
 _OBJECT_MEMBER = re.compile(r'\{\s*+"(?:[^"\\\n]|\\.)*+"\s*+:')
@@ -297,7 +299,7 @@ def _extract_json_object(raw: str, key: str) -> dict | None:
                     unread += marked
                 # The field is written but no object that was read has it: badly formed or nested.
                 # An object as its value is a schema, not an answer.
-                elif re.search(rf'"{key}"\s*+:\s*+(?![\s{{])', _without_rows_and_examples(block)):
+                elif re.search(rf'"{key}"\s*+:\s*+(?!\{{)', _without_rows_and_examples(block)):
                     return None
             continue
         try:
