@@ -7,6 +7,7 @@ const { screen, drawn } = vi.hoisted(() => ({
   drawn: [] as {
     yAxis: { width: number; valueFormatter: (v: string, context: { location: string }) => string }[]
     margin: { right: number }
+    xAxis: { valueFormatter: (v: string, context: { location: string }) => string }[]
   }[],
 }))
 
@@ -60,5 +61,44 @@ it('tells apart on a phone axis the names that start alike', () => {
 it.each([360, 1280])('shows the whole name in the tooltip at %i px', (at) => {
   const name = 'TechVision Apex 15 Pro with a very long name'
   const format = draw(at, [name]).yAxis[0].valueFormatter
+  expect(format(name, { location: 'tooltip' })).toBe(name)
+})
+
+it.each([
+  ['dates', ['2022-11-25 00:00:00', '2022-06-01 00:00:00', '2022-06-15 00:00:00']],
+  ['emails', ['amanda.adams@example.com', 'amanda.clark@example.com']],
+])('tells apart on a phone axis the %s that share both ends', (_, names) => {
+  const format = draw(360, names).yAxis[0].valueFormatter
+  const labels = names.map((name) => format(name, { location: 'tick' }))
+  expect(new Set(labels).size).toBe(names.length)
+  labels.forEach((label) => expect(label.length).toBeLessThanOrEqual(13))
+})
+
+it('keeps the usual cut of the names that it already tells apart', () => {
+  const years = ['2022-12-30 03:05:00', '2023-11-30 03:05:00']
+  const dates = ['2022-11-25 00:00:00', '2022-06-01 00:00:00']
+  const format = draw(360, [...dates, ...years]).yAxis[0].valueFormatter
+  expect(years.map((name) => format(name, { location: 'tick' })))
+    .toEqual(['2022-…3:05:00', '2023-…3:05:00'])
+  expect(new Set(dates.map((name) => format(name, { location: 'tick' }))).size).toBe(2)
+})
+
+it('does not move a cut onto the label of another name', () => {
+  // The first move that would tell the dates apart gives the label that the last name already has.
+  const names = ['2022-11-25 00:00:00', '2022-06-01 00:00:00', '2022-1…:00:00']
+  const format = draw(360, names).yAxis[0].valueFormatter
+  expect(new Set(names.map((name) => format(name, { location: 'tick' }))).size).toBe(3)
+})
+
+it('cuts only the end of a long name on a desktop axis', () => {
+  const name = 'TechVision Apex 15 Pro with a very long name'
+  const format = draw(1280, [name]).yAxis[0].valueFormatter
+  expect(format(name, { location: 'tick' })).toBe('TechVision Apex 15 Pro with…')
+})
+
+it('shortens a long name on a vertical axis, but not in its tooltip', () => {
+  const name = 'Noise Cancelling Pro'
+  const format = draw(1280, ['A', 'B', name]).xAxis[0].valueFormatter
+  expect(format(name, { location: 'tick' })).toBe('Noise Cancellin…')
   expect(format(name, { location: 'tooltip' })).toBe(name)
 })

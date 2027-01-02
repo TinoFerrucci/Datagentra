@@ -22,11 +22,40 @@ function truncate(s: string, max: number) {
   return s.length > max ? s.slice(0, max - 1) + '…' : s
 }
 
-// Keeps both ends, because names of one family often differ only in the last words.
-function truncateMiddle(s: string, max: number) {
+function cutMiddle(s: string, max: number, head: number) {
   if (s.length <= max) return s
-  const head = Math.floor((max - 1) / 2) - 1
-  return s.slice(0, head) + '…' + s.slice(head + 1 - max).trimStart()
+  return s.slice(0, head) + '…' + s.slice(s.length - (max - head - 1)).trimStart()
+}
+
+// Keeps both ends, because names of one family often differ only in the last words. Dates
+// or emails can differ elsewhere: only the names that would read the same move their cut,
+// and only to labels that no other name has.
+function middleLabels(names: string[], max: number) {
+  const unique = [...new Set(names)]
+  const usual = Math.floor((max - 1) / 2) - 1
+  const labels = new Map(unique.map((name) => [name, cutMiddle(name, max, usual)]))
+  const alike = new Map<string, string[]>()
+  labels.forEach((label, name) => alike.set(label, [...(alike.get(label) ?? []), name]))
+  const taken = new Set(alike.keys())
+  // First the cuts that keep more of the start, as a year or a first name, nearest first.
+  const heads = Array.from({ length: max - 1 }, (_, i) => i + 1)
+    .sort((a, b) => Number(a < usual) - Number(b < usual) || Math.abs(a - usual) - Math.abs(b - usual))
+  alike.forEach((group) => {
+    if (group.length === 1) return
+    const moves = heads.map((head) => {
+      const cuts = group.map((name) => cutMiddle(name, max, head))
+      const times = new Map<string, number>()
+      cuts.forEach((cut) => times.set(cut, (times.get(cut) ?? 0) + 1))
+      return { cuts, times }
+    })
+    group.forEach((name, i) => {
+      const move = moves.find(({ cuts, times }) => times.get(cuts[i]) === 1 && !taken.has(cuts[i]))
+      if (!move) return
+      labels.set(name, move.cuts[i])
+      taken.add(move.cuts[i])
+    })
+  })
+  return labels
 }
 
 export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps) {
@@ -62,6 +91,9 @@ export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps)
 
     const longestLabel = sorted.reduce((m, d) => Math.max(m, String(d[xKey] ?? '').length), 0)
     const yAxisWidth = Math.min(Math.max(longestLabel * 7, 80), phone ? 100 : 200)
+    // At most 13 on a phone, or the chart would cut the end again to fit the column.
+    const max = Math.min(Math.floor(yAxisWidth / 7), phone ? 13 : Infinity)
+    const phoneLabels = middleLabels(sorted.map((d) => String(d[xKey] ?? '')), max)
     const barH = 36
     const chartHeight = Math.max(280, sorted.length * barH + 60)
 
@@ -79,9 +111,7 @@ export function BarChartComponent({ columns, rows, chartConfig }: BarChartProps)
               valueFormatter: (v: string, context) => {
                 const name = String(v ?? '')
                 if (context.location !== 'tick') return name
-                const max = Math.floor(yAxisWidth / 7)
-                // At most 13 on a phone, or the chart would cut the end again to fit the column.
-                return phone ? truncateMiddle(name, Math.min(max, 13)) : truncate(name, max)
+                return phone ? phoneLabels.get(name) ?? name : truncate(name, max)
               },
             }]}
             xAxis={[{ valueFormatter: fmtVal }]}

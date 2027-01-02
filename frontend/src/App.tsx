@@ -36,8 +36,12 @@ type RightPanel = 'schema' | 'sql'
 const BELOW_MD = 'not all and (min-width: 768px)'
 const BELOW_LG = 'not all and (min-width: 1024px)'
 
-// The longest pause between the clicks of a double click, by default in Windows.
-const DOUBLE_CLICK_MS = 500
+// A finger is the main pointer.
+const TOUCH = '(pointer: coarse)'
+
+// Time for the second tap of a double tap. A mouse has no such limit here, because the
+// system lets its double click be slower and a page cannot read by how much.
+const DOUBLE_TAP_MS = 500
 
 import type { ChatMessage } from './hooks/useDatagentra'
 
@@ -233,6 +237,7 @@ export default function App() {
     const md = window.matchMedia(BELOW_MD)
     const lg = window.matchMedia(BELOW_LG)
     const onMd = () => {
+      clearTimeout(closeTimer.current)
       setSidebarOpen(false)
       // A hidden confirmation must not stay waiting for Escape.
       if (md.matches) setConfirmingId(null)
@@ -253,6 +258,7 @@ export default function App() {
   const focusSoon = (id: string) => setTimeout(() => document.getElementById(id)?.focus(), 0)
 
   const closeSidebar = () => {
+    clearTimeout(closeTimer.current)
     if (!sidebarOpen) return
     setSidebarOpen(false)
     setConfirmingId(null)
@@ -331,16 +337,16 @@ export default function App() {
 
   // Closing at once would hide the row before the second click of a double click, which renames.
   const chooseConversation = (id: string, clicks: number) => {
-    clearTimeout(closeTimer.current)
     loadConversation(id)
     // No clicks: the row was activated with the keyboard.
     if (!clicks) closeSidebar()
-    else if (clicks === 1 && sidebarOpen) closeTimer.current = setTimeout(closeSidebar, DOUBLE_CLICK_MS)
+    else if (clicks === 1 && sidebarOpen && window.matchMedia(TOUCH).matches) {
+      closeTimer.current = setTimeout(closeSidebar, DOUBLE_TAP_MS)
+    }
   }
 
   // Inline rename helpers
   const startEdit = (conv: Conversation) => {
-    clearTimeout(closeTimer.current)
     setEditingConvId(conv.id)
     setEditingTitle(conv.title)
     setTimeout(() => editInputRef.current?.select(), 0)
@@ -363,6 +369,10 @@ export default function App() {
       <aside
         id="sidebar"
         {...inertIf(panelOverChat)}
+        // Any other use of the sidebar calls off the delayed close, as soon as it starts: a press
+        // may be released after the delay, and the keyboard moves the focus without a click.
+        onPointerDownCapture={() => clearTimeout(closeTimer.current)}
+        onFocusCapture={() => clearTimeout(closeTimer.current)}
         className={cn(
           'w-60 border-r border-border flex flex-col bg-card flex-shrink-0',
           sidebarOpen ? 'max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:shadow-xl' : 'max-md:hidden'
