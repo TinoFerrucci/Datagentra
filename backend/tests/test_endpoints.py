@@ -2526,7 +2526,7 @@ def test_upload_rejects_an_xls_with_an_unreadable_cell_format(client, monkeypatc
             original = sheet.cell_xf_index
 
             def cell_xf_index(row, column):
-                if (row, column) == (1, 0):
+                if (row, column) == (2, 0):
                     raise IndexError("broken format")
                 return original(row, column)
 
@@ -2538,7 +2538,9 @@ def test_upload_rejects_an_xls_with_an_unreadable_cell_format(client, monkeypatc
     upload = client.post("/api/upload", files={"file": ("shifts.xls", _XLS_SHIFTS)})
 
     assert upload.status_code == 422, upload.text
-    assert "format" in upload.json()["detail"].lower()
+    assert upload.json()["detail"] == (
+        "Could not parse Excel file: Could not read .xls formats to distinguish durations from dates."
+    )
     assert data_loader._sessions == {}
 
 
