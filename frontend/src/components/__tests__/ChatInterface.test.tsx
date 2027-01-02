@@ -1387,6 +1387,36 @@ it('restores the scroll that measuring the composer clamped from the end', () =>
   expect(chat.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth' })
 })
 
+it('offers the button after a short move up from the end without a recognised gesture', () => {
+  const chat = mountChat(answer('One'))
+
+  chat.scrollTo(1460)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).not.toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeDefined()
+})
+
+it('keeps following on the scroll reported after a new line of the composer was measured', () => {
+  const chat = mountChat(answer('One'))
+  chat.scrollTo(1500)
+  const composer = {
+    style: {} as Record<string, string>,
+    get scrollHeight() {
+      chat.view.scrollTop = 1460
+      return 72
+    },
+  }
+
+  chat.textarea()!.props.onInput({ currentTarget: composer })
+  chat.view.clientHeight = 460 // the taller composer leaves less room for the messages
+  chat.scrollTo(chat.view.scrollTop)
+  chat.render(answer('One two'))
+
+  expect(chat.scrollIntoView).toHaveBeenCalled()
+  expect(chat.jumpButton()).toBeUndefined()
+})
+
 // A node inside a box of a message that is this far down, by default one with its own scroll.
 const inside = (chat: ReturnType<typeof mountChat>, scrollTop: number, box: object = {}) => ({
   scrollTop: 0,

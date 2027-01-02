@@ -17,11 +17,6 @@ export function shouldFollow(
 ): boolean {
   const end = ({ scrollHeight, clientHeight }: ViewPosition) => scrollHeight - clientHeight
   if (end(next) - next.scrollTop <= NEAR_BOTTOM_PX) return true
-  // A temporary size change can make the view taller and clamp its scroll, which the
-  // browser may report after the view is back to its old size and the end is the same or larger.
-  const clamped = previous.scrollTop - next.scrollTop
-  const wasAtEnd = end(previous) - previous.scrollTop <= NEAR_BOTTOM_PX
-  if (following && wasAtEnd && clamped > 0 && clamped < NEAR_BOTTOM_PX * 2 && end(next) >= end(previous)) return true
   // The app only scrolls down, and the browser does not anchor the view while it follows,
   // so on its own the view only goes up when its end does.
   return following && (next.scrollTop >= previous.scrollTop || end(next) < end(previous))
