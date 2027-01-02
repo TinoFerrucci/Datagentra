@@ -2855,6 +2855,18 @@ def test_correction_ignores_an_unknown_format_without_a_day_month_order(cell, da
         "year, then the month, then the day of that month", "year, month and date; not day/month",
         "a\u00f1o, mes y d\u00eda del mes", "yyyy, mm, day of the month", "year mediante mes",
         "year, today's month", "year, dated by month", "yyyy-mm-dd at midnight", "yyyy-mm-dd (dia dd mm)",
+        "yyyy-M-d (date, month first)", "YYYY-M-D date, month before day", "year date, month first",
+        "A\u00f1o (date) - Mes - D\u00eda", "year-M-D, date in a comma separated file",
+        "year, then the day of the month", "year date, comma separated", "year date in summer",
+        "year date, mesa", "a\u00f1o, luego el d\u00eda del mes",
+        "year, then the day of that month", "a\u00f1o, luego el d\u00eda de ese mes",
+        "Year (date) / Month / Day", "year, then the day of month", "year, then the date of the month",
+        "year, month before the day", "year, month before date", "a\u00f1o, mes antes del d\u00eda",
+        "a\u00f1o, mes antes que el d\u00eda", "a\u00f1o, mes primero; d\u00eda despu\u00e9s",
+    )],
+    # Repeated time letters touch the date, and the time may be shorter than hours, minutes and seconds.
+    *[("2026-03-04", date_format, "2026-03-04 00:00:00") for date_format in (
+        "yymmddHHmmss", "ymdH", "ymdHM",
     )],
 ])
 def test_correction_accepts_a_year_month_day_format_it_does_not_parse(cell, date_format, expected):
@@ -2970,6 +2982,21 @@ def test_correction_checks_an_offset_that_follows_the_date_in_every_cell(cells):
         "a\u00f1o, luego d\u00eda, luego mes", "Year, then the day, then the month",
         "a\u00f1o seguido del d\u00eda y el mes", "AAAA-GG-MM", "year then the day then month", "year/date/month",
         "yyyy, day, mm", "anio, dia, mes", "yyyy luego date luego mm",
+        "%Y, then the day, then the month", "%Y luego %d luego %m", "YY, then the day, then the month",
+        "uuuu, luego d\u00eda, luego mes", "jjjj luego gg luego mm", "y, luego d\u00eda, luego mes",
+        "y-Do-MMMM", "Y-%e-%m", "y/day/month", "y.%e.%m",
+        # A later day, or 'of the' about something else, does not tell the order.
+        "year, then the day, then the month of the date", "Year, then the day and then the month. Date only.",
+        "a\u00f1o, luego d\u00eda, luego mes (formato de fecha, sin d\u00eda de la semana)",
+        "y-Do-MMMM date", "y/day/month date", "a\u00f1o, luego d\u00eda y n\u00famero del mes",
+        "year, then the day, then the months", "a\u00f1o, luego d\u00eda, luego meses",
+        # A lone 'y' joined to the day, whatever stands for the month.
+        "y-d-LLL", "y-Do-LLLL", "y/day", "y.%e", "y_d_LLL",
+        # 'day of the month' is the day, and the month may still follow it.
+        "year, then the day of the month, then the month", "year, then the date of the month, then the month",
+        "a\u00f1o, luego el d\u00eda del mes, luego el mes", "a\u00f1o, luego el d\u00eda de ese mes, luego el mes",
+        # 'before' about the time says nothing about the day and the month.
+        "year, then the day, then the month before the time", "a\u00f1o, luego d\u00eda, luego mes antes de la hora",
     )],
 ])
 def test_correction_rejects_an_unknown_format_with_the_day_after_the_year(cell, date_format):
@@ -3013,6 +3040,8 @@ def test_correction_rejects_an_unknown_format_if_any_date_could_be_swapped(cells
 @pytest.mark.parametrize(("cell", "date_format"), [
     ("2026-03-04", "fecha a la antigua"),
     ("2026-03-04", "fecha y hora"),
+    ("2026-03-04", "formato de la ciudad"),
+    ("2026-03-04", "hora de Madrid"),
     ("Wed.2026-03-04", "fecha de la planilla"),
     ("Thu.2026-03-04", "fecha de la planilla"),
 ])
@@ -3033,6 +3062,12 @@ def test_correction_converts_a_column_with_spaced_four_digit_offsets():
     ("2026-04-03", "%F"),
     ("2026-04-03", "date"),
     ("2026-04-03", "RFC 3339"),
+    ("2026-03-04", "yyyy-M-d (date, month first)"),
+    ("2026-03-04", "YYYY-M-D date, month before day"),
+    ("2026-03-04", "year date, month first"),
+    ("2026-03-04", "A\u00f1o (date) - Mes - D\u00eda"),
+    ("2026-03-04", "year-M-D, date in a comma separated file"),
+    ("2026-03-04", "year, then the day of the month"),
 ])
 def test_correction_fills_a_date_whatever_the_unknown_format(value, date_format):
     session_id = load_csv(_dates_csv("2026-01-02", None), "dates.csv")["session_id"]
@@ -3042,6 +3077,20 @@ def test_correction_fills_a_date_whatever_the_unknown_format(value, date_format)
     with patch("app.llm_provider._llm_instance", _mock_llm(json.dumps(fill))):
         result = apply_correction(session_id, "Fill the empty date")
     assert str(result["preview_rows"][1]["date"].date()) == value
+
+
+@pytest.mark.parametrize("date_format", [
+    "%Y, then the day, then the month", "%Y luego %d luego %m", "YY, then the day, then the month",
+    "uuuu, luego d\u00eda, luego mes", "jjjj luego gg luego mm", "y, luego d\u00eda, luego mes",
+])
+def test_correction_rejects_a_day_after_the_year_format_when_filling(date_format):
+    session_id = load_csv(_dates_csv("2026-01-02", None), "dates.csv")["session_id"]
+    with patch("app.llm_provider._llm_instance", _mock_llm('{"action":"convert_date","column":"date"}')):
+        apply_correction(session_id, "Convert date")
+    fill = {"action": "fillna", "column": "date", "value": "2026-03-04", "format": date_format}
+    with patch("app.llm_provider._llm_instance", _mock_llm(json.dumps(fill))):
+        with pytest.raises(ValidationError, match="unambiguous date"):
+            apply_correction(session_id, "Fill the empty date")
 
 
 @pytest.mark.parametrize("response", [
