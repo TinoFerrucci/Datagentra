@@ -3,16 +3,39 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 from unittest.mock import patch
 
-import pandas as pd
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+
+# The process that hands out the tests loads this file too, and the workers wait for it.
+# What is slow to import (pandas, FastAPI, SQLAlchemy, the app) is imported in the fixtures.
 
 # app.main reads these when it is imported. TestClient sends "testserver" as its Host.
 os.environ["ALLOWED_HOSTS"] = "testserver"
 os.environ["ALLOWED_ORIGINS"] = "http://192.168.1.20:5173"
+
+
+def pytest_collection_modifyitems(items):
+    # It starts the app several times, one after another. Last, the other workers would wait for it.
+    items.sort(key=lambda item: item.path.name != "test_setup_persistence.py")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def own_log_files(tmp_path_factory):
+    """Each worker writes its own logs: two processes cannot rotate the same file."""
+    from app import logger
+
+    folder = tmp_path_factory.mktemp("logs")
+    handlers = (logger._backend_fh, logger._frontend_fh)
+    for handler in handlers:
+        handler.close()
+        # It opens this one when it writes the next line.
+        handler.baseFilename = str(folder / os.path.basename(handler.baseFilename))
+    yield
+    for handler in handlers:
+        handler.close()
+
 
 # ---------------------------------------------------------------------------
 # SQLite in-memory test database
@@ -21,16 +44,30 @@ os.environ["ALLOWED_ORIGINS"] = "http://192.168.1.20:5173"
 TEST_DB_URL = "sqlite:///:memory:"
 
 
-@pytest.fixture(autouse=True)
-def isolated_conversation_history(tmp_path, monkeypatch):
+@pytest.fixture(scope="session")
+def empty_conversation_history(tmp_path_factory):
     from app import conversations
 
-    monkeypatch.setattr(conversations, "_CONV_DB_PATH", tmp_path / "conversations.db")
-    conversations.init_db()
+    path = tmp_path_factory.mktemp("history") / "conversations.db"
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(conversations, "_CONV_DB_PATH", path)
+        conversations.init_db()
+    return path
+
+
+@pytest.fixture(autouse=True)
+def isolated_conversation_history(tmp_path, monkeypatch, empty_conversation_history):
+    from app import conversations
+
+    # Every test has its own file. Copying an empty one is ten times faster than creating the tables again.
+    path = tmp_path / "conversations.db"
+    shutil.copyfile(empty_conversation_history, path)
+    monkeypatch.setattr(conversations, "_CONV_DB_PATH", path)
 
 
 @pytest.fixture(scope="session")
 def test_engine():
+    from sqlalchemy import create_engine, text
     from sqlalchemy.pool import StaticPool
     engine = create_engine(TEST_DB_URL, connect_args={"check_same_thread": False}, poolclass=StaticPool)
     with engine.connect() as conn:
@@ -98,6 +135,8 @@ def patch_llm(mock_llm):
 
 @pytest.fixture(scope="session")
 def test_app(test_engine):
+    from fastapi.testclient import TestClient
+
     # Patch the engines before importing main
     with patch("app.database.readonly_engine", test_engine), \
          patch("app.database.readwrite_engine", test_engine):
@@ -112,6 +151,8 @@ def test_app(test_engine):
 
 @pytest.fixture
 def simple_csv_bytes():
+    import pandas as pd
+
     df = pd.DataFrame({
         "product": ["A", "B", "C"],
         "price": [10.0, 20.0, 30.0],
@@ -126,6 +167,8 @@ def simple_csv_bytes():
 @pytest.fixture
 def wide_csv_bytes():
     """CSV with > 30 columns."""
+    import pandas as pd
+
     cols = {f"col_{i}": range(3) for i in range(35)}
     df = pd.DataFrame(cols)
     buf = io.BytesIO()
