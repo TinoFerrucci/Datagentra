@@ -3188,6 +3188,16 @@ def test_correction_applies_the_action_with_harmless_text_around(read_edited_tab
     f'[{_DROP_B},\n]',
     f'[{_DROP_B}, // the fix\n]',
     f'[{_DROP_B} // the fix, for b\n]',
+    f'[{_DROP_B},\n] # nota',
+    f'[{_DROP_B}, # nota\n]',
+    f'[{_DROP_B}, /* nota */\n]',
+    f'[{_DROP_B}, /* nota\nmore */]',
+    f'[{_DROP_B} # the fix, for b\n]',
+    f'[{_DROP_B} /* the fix, for b */]',
+    f'[{_DROP_B} /* the fix, for b ]',
+    f'{{"fix": {_DROP_B}, "why": "x"}}',
+    f'[{{"fix": {_DROP_B}}}]',
+    '{"action" : "drop", "column": "b",}',
 ])
 def test_correction_runs_nothing_when_an_unread_block_hides_the_action(read_edited_table, opening, order):
     session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
@@ -3197,6 +3207,16 @@ def test_correction_runs_nothing_when_an_unread_block_hides_the_action(read_edit
             apply_correction(session_id, "Drop b")
 
     assert read_edited_table(session_id) == [{"a": 1, "b": 2}]
+
+
+@pytest.mark.parametrize("opening", ["json = fix", "json — the fix"])
+def test_correction_applies_the_action_repeated_in_an_unread_block(read_edited_table, opening):
+    session_id = load_csv(b"a,b\n1,2\n", "editable.csv")["session_id"]
+
+    with patch("app.llm_provider._llm_instance", _mock_llm(f"{_DROP_B}\n```{opening}\n{_DROP_B}\n```")):
+        apply_correction(session_id, "Drop b")
+
+    assert read_edited_table(session_id) == [{"a": 1}]
 
 
 @pytest.mark.parametrize("content", [
