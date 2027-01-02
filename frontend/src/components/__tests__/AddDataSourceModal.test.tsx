@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import { AddDataSourceModal } from '@/components/AddDataSourceModal'
-import { useDatagentra } from '@/hooks/useDatagentra'
+import { CsvSeparatorQuestion, useDatagentra } from '@/hooks/useDatagentra'
 
 type KeyEvent = { key: string; preventDefault: () => void; stopPropagation: () => void }
 
@@ -14,7 +14,7 @@ const { slots, cursor, dropzone, clicks, editName, correction, keys } = vi.hoist
   },
   slots: [] as unknown[],
   cursor: { index: 0 },
-  dropzone: vi.fn<(options: { onDrop: (files: File[]) => Promise<void> }) => void>(),
+  dropzone: vi.fn<(options: { onDrop: (files: File[], rejected?: { file: File }[]) => Promise<void> }) => void>(),
   clicks: new Map<string, () => Promise<void>>(),
   editName: { current: undefined as ((event: { target: { value: string } }) => void) | undefined },
   correction: {
@@ -79,7 +79,11 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   }
 })
 
-function UploadDialog({ replaces, onClose = () => {} }: { replaces?: { id: string; name: string }; onClose?: () => void }) {
+function UploadDialog({ replaces, onClose = () => {}, onUpload }: {
+  replaces?: { id: string; name: string }
+  onClose?: () => void
+  onUpload?: ReturnType<typeof useDatagentra>['uploadFile']
+}) {
   const upload = useDatagentra()
   return (
     <AddDataSourceModal
@@ -87,7 +91,7 @@ function UploadDialog({ replaces, onClose = () => {} }: { replaces?: { id: strin
       onClose={onClose}
       onConnect={upload.connectDatabase}
       onSwitchSource={upload.switchDataSource}
-      onUpload={upload.uploadFile}
+      onUpload={onUpload ?? upload.uploadFile}
       onFixUpload={upload.fixUpload}
       onConfirm={upload.confirmUpload}
       onRenameColumn={upload.renameColumn}
@@ -96,7 +100,11 @@ function UploadDialog({ replaces, onClose = () => {} }: { replaces?: { id: strin
   )
 }
 
-function render(replaces?: { id: string; name: string }, onClose?: () => void) {
+function render(
+  replaces?: { id: string; name: string },
+  onClose?: () => void,
+  onUpload?: ReturnType<typeof useDatagentra>['uploadFile'],
+) {
   cursor.index = 0
   keys.row = undefined
   keys.field = undefined
@@ -104,7 +112,7 @@ function render(replaces?: { id: string; name: string }, onClose?: () => void) {
   editName.current = undefined
   correction.change = undefined
   correction.submit = undefined
-  return renderToStaticMarkup(<UploadDialog replaces={replaces} onClose={onClose} />)
+  return renderToStaticMarkup(<UploadDialog replaces={replaces} onClose={onClose} onUpload={onUpload} />)
 }
 
 afterEach(() => {
@@ -588,4 +596,81 @@ it.each(['Escape', 'Cancel rename', 'Enter with the same name'])('gives the focu
   expect(pencils(render())).toEqual([false, true])
   // The key is used up: the pencil has the focus by then, and Enter would press it and reopen the field.
   expect(event.preventDefault).toHaveBeenCalledTimes(way === 'Enter with the same name' ? 1 : 0)
+})
+
+const OLD_SOURCE = { id: 'old-source', name: 'ventas.csv' }
+const SEVERAL = 'Several files were dropped. Drop only one at a time.'
+
+function alertText(markup: string) {
+  return markup.match(/role="alert"[^>]*>.*?<span[^>]*>([^<]*)<\/span>/)?.[1].replace(/&#x27;/g, "'")
+}
+
+it.each(['notes.txt', 'data.tsv', 'sheet.ods', 'data.json'])('says which types work when %s is rejected', async (name) => {
+  const onUpload = vi.fn()
+
+  render(undefined, undefined, onUpload)
+  await dropzone.mock.lastCall![0].onDrop([], [{ file: new File(['x'], name) }])
+
+  expect(alertText(render(undefined, undefined, onUpload))).toBe(`${name} can't be used. Drop a .csv, .xlsx, .xls or .db file.`)
+  expect(onUpload).not.toHaveBeenCalled()
+})
+
+it.each(['book.xlsx', 'notes.txt'])('says only a CSV can replace a source when %s is rejected', async (name) => {
+  const onUpload = vi.fn()
+
+  render(OLD_SOURCE, undefined, onUpload)
+  await dropzone.mock.lastCall![0].onDrop([], [{ file: new File(['x'], name) }])
+
+  expect(alertText(render(OLD_SOURCE, undefined, onUpload))).toBe(`${name} can't be used. Only a .csv file can replace a source.`)
+  expect(onUpload).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['adding', undefined],
+  ['replacing', OLD_SOURCE],
+])('asks for a single file when several are dropped while %s', async (_mode, replaces) => {
+  const onUpload = vi.fn()
+
+  render(replaces, undefined, onUpload)
+  await dropzone.mock.lastCall![0].onDrop([], [{ file: new File(['x'], 'a.csv') }, { file: new File(['x'], 'b.csv') }])
+
+  expect(alertText(render(replaces, undefined, onUpload))).toBe(SEVERAL)
+  expect(onUpload).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['editing view', 'Use this source', () => Promise.resolve({
+    session_id: 'csv-preview', source_type: 'csv', filename: 'data.csv',
+    table_count: 1, schema_analysis: {}, columns_info: { a: { dtype: 'INT', null_pct: 0 } }, preview_rows: [],
+  })],
+  ['separator question', QUESTION, () => Promise.reject(new CsvSeparatorQuestion('Ambiguous CSV separator.', []))],
+])('uploads the valid file dropped next and leaves the rejection message out of the %s', async (_view, shown, answer) => {
+  const file = new File(['a\n1\n'], 'data.csv')
+  const onUpload = vi.fn(answer)
+  vi.useFakeTimers()
+
+  render(undefined, undefined, onUpload)
+  await dropzone.mock.lastCall![0].onDrop([], [{ file: new File(['x'], 'notes.txt') }])
+  expect(alertText(render(undefined, undefined, onUpload))).toContain('notes.txt')
+  await dropzone.mock.lastCall![0].onDrop([file], [])
+
+  const next = render(undefined, undefined, onUpload)
+  expect(next).toContain(shown)
+  expect(next).not.toContain('notes.txt')
+  expect(onUpload).toHaveBeenCalledOnce()
+  expect(onUpload).toHaveBeenCalledWith(file, undefined)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each([
+  ['adding', undefined],
+  ['replacing', OLD_SOURCE],
+])('uploads nothing when a CSV and an unsupported file are dropped together while %s', async (_mode, replaces) => {
+  const onUpload = vi.fn()
+
+  render(replaces, undefined, onUpload)
+  await dropzone.mock.lastCall![0].onDrop([new File(['a\n1\n'], 'data.csv')], [{ file: new File(['x'], 'notes.txt') }])
+
+  expect(alertText(render(replaces, undefined, onUpload))).toBe(SEVERAL)
+  expect(onUpload).not.toHaveBeenCalled()
 })
