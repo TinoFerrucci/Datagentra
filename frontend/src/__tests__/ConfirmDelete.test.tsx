@@ -232,6 +232,13 @@ it('cannot confirm the deletion of a conversation while it is being answered', (
   expect(all('Confirm delete')[0].disabled).toBe(false)
 })
 
+it('scrolls the list of sources, and shows the trash icon with the focus and on touch screens', () => {
+  const html = render()
+  expect(html).toContain('class="space-y-0.5 max-h-[min(10rem,25dvh)] overflow-y-auto -mx-1 px-1 py-0.5"')
+  const actions = html.match(/<div class="([^"]*)"><button id="trash-pg"/)![1].split(' ')
+  expect(actions).toEqual(expect.arrayContaining(['group-focus-within:flex', '[@media(hover:none)]:flex', 'max-md:flex']))
+})
+
 it('asks in only one row at a time', () => {
   click('Delete conversation')
   click('Delete conversation')

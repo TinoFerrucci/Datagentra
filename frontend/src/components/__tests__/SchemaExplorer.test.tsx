@@ -169,3 +169,17 @@ it('uses Escape to clear the text, and leaves it to the panel when there is none
   field().onKeyDown!({ key: 'Escape', stopPropagation })
   expect(stopPropagation).toHaveBeenCalledOnce()
 })
+
+it('says the schema did not load, and offers to try again', () => {
+  const onRetry = vi.fn()
+  elements.length = 0
+  cursor.index = 0
+  slots.length = 0
+
+  const html = renderToStaticMarkup(<SchemaExplorer schema={{}} failed onRetry={onRetry} />)
+
+  expect(html).toContain('Could not load the schema.')
+  const retry = elements.map((element) => element.props as Handlers).find((props) => props.children === 'Try again')!
+  retry.onClick!()
+  expect(onRetry).toHaveBeenCalledOnce()
+})

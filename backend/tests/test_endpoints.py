@@ -12,6 +12,7 @@ import threading
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import date
 from datetime import time as clock_time
 from unittest.mock import MagicMock, patch
@@ -1210,6 +1211,93 @@ def test_removing_an_upload_forgets_it_and_its_temporary_copy(client, monkeypatc
     assert not copy.exists()
     assert original.exists()
     assert client.delete(f"/api/upload/{source_id}").status_code == 404
+
+
+@pytest.mark.parametrize("in_use", ["another upload", "a connection"])
+def test_removing_an_inactive_upload_keeps_the_selection(client, monkeypatch, test_engine, in_use):
+    from app import main
+
+    monkeypatch.setattr(main, "_active_source", {"id": "sqlite_default", "type": "sqlite"})
+    removed = client.post("/api/upload", files={"file": ("old.csv", b"a,b\n1,2\n")}).json()["session_id"]
+    if in_use == "another upload":
+        selected = client.post("/api/upload", files={"file": ("new.csv", b"a,b\n1,2\n")}).json()["session_id"]
+        active = {"id": selected, "type": "csv"}
+    else:
+        selected = "postgres_1234abcd"
+        _register_test_connection(monkeypatch, test_engine, selected, "postgres")
+        active = {"id": selected, "type": "postgres"}
+    assert client.put("/api/datasource", json={"source_id": selected}).status_code == 200
+
+    assert client.delete(f"/api/upload/{removed}").status_code == 200
+
+    assert client.get("/api/datasource").json()["active"] == active
+
+
+def test_removing_a_wal_upload_while_it_is_read_leaves_no_files(monkeypatch, tmp_path):
+    from app import data_loader
+
+    original = tmp_path / "original.db"
+    with closing(sqlite3.connect(original)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE t (a)")
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(folder))
+    source_id = data_loader.load_sqlite(original.read_bytes(), "wal.db")["session_id"]
+
+    with data_loader.get_engine_for_session(source_id).connect() as conn:
+        conn.execute(text("SELECT a FROM t")).all()
+        try:
+            data_loader.remove_upload(source_id)
+        except PermissionError:
+            pytest.skip("Windows does not delete a file that is open")
+
+    assert not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("removed_while", ["waiting to write the copy", "reading the schema"])
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream", "/api/schema", "/api/suggest"])
+def test_a_csv_removed_while_its_source_is_opened_is_reported_as_unavailable(
+    client, ask_model, monkeypatch, tmp_path, path, removed_while,
+):
+    from app import conversations, data_loader, main
+
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(main, "_active_source", {"id": "sqlite_default", "type": "sqlite"})
+    source_id = client.post("/api/upload", files={"file": ("ventas.csv", b"a,b\n1,2\n")}).json()["session_id"]
+    assert client.put("/api/datasource", json={"source_id": source_id}).status_code == 200
+
+    if removed_while == "waiting to write the copy":
+        class RemovedWhileWaiting:
+            def __enter__(self):
+                data_loader.delete_session(source_id)
+
+            def __exit__(self, *args):
+                return None
+
+        data_loader.get_session(source_id)["persist_lock"] = RemovedWhileWaiting()
+    else:
+        open_upload = data_loader.get_engine_for_session
+
+        def removed_once_open(session_id):
+            engine = open_upload(session_id)
+            data_loader.remove_upload(session_id)
+            return engine
+
+        monkeypatch.setattr(data_loader, "get_engine_for_session", removed_once_open)
+
+    if path.startswith("/api/ask"):
+        response = client.post(path, json={"question": "List", "session_id": source_id})
+    else:
+        response = client.get(path)
+
+    if path == "/api/ask/stream":
+        events = [json.loads(line) for line in response.text.splitlines()]
+        assert [(event["event"], event.get("code")) for event in events] == [("error", "source_unavailable")]
+    else:
+        assert response.status_code == 404, response.text
+    ask_model.invoke.assert_not_called()
+    assert conversations.list_conversations() == []
 
 
 @pytest.mark.parametrize("source_id", ["unknown", "sqlite_default", "postgres_1234abcd"])

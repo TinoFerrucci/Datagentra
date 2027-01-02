@@ -661,7 +661,13 @@ async def suggest_questions(request: Request):
         engine = readonly_engine
     else:
         from app.data_loader import get_engine_for_session
-        engine = await asyncio.to_thread(get_engine_for_session, source_id) or readonly_engine
+        uploaded = dl.get_session(source_id) is not None
+        engine = await asyncio.to_thread(get_engine_for_session, source_id)
+        if engine is None:
+            # An upload removed meanwhile must not get the questions of another database.
+            if uploaded:
+                raise HTTPException(status_code=404, detail="Session engine not found.")
+            engine = readonly_engine
 
     try:
         ddl = await asyncio.to_thread(get_schema_ddl, engine)
@@ -705,6 +711,8 @@ Questions:"""
         return {"questions": questions}
     except HTTPException:
         raise
+    except SourceUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         if detail := _friendly_llm_error(exc):
             raise HTTPException(status_code=_LLM_STATUS[detail], detail=detail) from exc
@@ -881,6 +889,8 @@ async def get_schema():
         }
     except HTTPException:
         raise
+    except SourceUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

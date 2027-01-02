@@ -79,7 +79,9 @@ def remove_upload(session_id: str) -> bool:
     # The same lock as the writer of the copy, so it is not deleted halfway through.
     with session.setdefault("persist_lock", threading.Lock()):
         # First the file: if it cannot be deleted, the upload stays and can be removed later.
-        (Path(gettempdir()) / f"datagentra_{session_id}.db").unlink(missing_ok=True)
+        # Then what SQLite leaves next to a WAL database that is deleted while it is being read.
+        for suffix in ("", "-wal", "-shm"):
+            (Path(gettempdir()) / f"datagentra_{session_id}.db{suffix}").unlink(missing_ok=True)
         delete_session(session_id)
     return True
 
@@ -1471,7 +1473,12 @@ def get_engine_for_session(session_id: str):
         return None
 
     if session["source_type"] in ("csv", "xlsx"):
-        db_url = persist_csv_session(session_id)
+        try:
+            db_url = persist_csv_session(session_id)
+        except ValidationError:
+            if get_session(session_id) is None:  # removed while this waited to write the copy
+                return None
+            raise
         if db_url.startswith("sqlite:///"):
             db_path = db_url.replace("sqlite:///", "")
             return _upload_engine(db_path)
