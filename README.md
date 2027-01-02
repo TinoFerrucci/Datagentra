@@ -245,6 +245,8 @@ uv run pytest -m "not integration"
 uv run ruff check app tests
 ```
 
+The tests run in four processes. Add `-n 0` to run them in one, for example to debug a single test.
+
 **Frontend** (from `frontend/`):
 
 ```bash
