@@ -6,6 +6,9 @@ import type { SchemaTable, SchemaColumn } from '@/hooks/useDatagentra'
 interface SchemaExplorerProps {
   schema: Record<string, SchemaTable>
   onColumnClick?: (text: string) => void
+  /** Whether the schema could not be loaded. */
+  failed?: boolean
+  onRetry?: () => void
 }
 
 // ── Type helpers ──────────────────────────────────────────────────────────────
@@ -99,7 +102,7 @@ function RelationsPanel({ relations }: { relations: Relation[] }) {
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function SchemaExplorer({ schema, onColumnClick }: SchemaExplorerProps) {
+export function SchemaExplorer({ schema, onColumnClick, failed, onRetry }: SchemaExplorerProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [search, setSearch] = useState('')
   // Tables opened or closed during a search, apart from `expanded` so that clearing restores it.
@@ -112,6 +115,20 @@ export function SchemaExplorer({ schema, onColumnClick }: SchemaExplorerProps) {
   }
 
   const tables = Object.entries(schema)
+
+  if (tables.length === 0 && failed) {
+    return (
+      <div className="px-4 py-6 text-center text-sm text-muted-foreground space-y-3">
+        <p role="alert">Could not load the schema.</p>
+        <button
+          onClick={onRetry}
+          className="px-3 py-1.5 rounded-lg border border-border text-xs font-medium hover:bg-muted transition-colors"
+        >
+          Try again
+        </button>
+      </div>
+    )
+  }
 
   if (tables.length === 0) {
     return <div className="px-4 py-6 text-center text-sm text-muted-foreground">No schema available</div>

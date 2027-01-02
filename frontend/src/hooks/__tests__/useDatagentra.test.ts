@@ -509,6 +509,26 @@ it.each(['network', 'http'] as const)('forgets the removed upload even if reload
   expect(render().suggestions).toEqual(DEFAULT_QUESTIONS)
 })
 
+it.each([1, 2])('asks again for the schema of E-commerce when it fails %s time(s) after removing the active upload', async (failures) => {
+  await select(CSV_SOURCE.id, CSV_SOURCE.type)
+  serverSource = DEFAULT_SOURCE
+  const server = vi.mocked(fetch).getMockImplementation()!
+  let left = failures
+  vi.mocked(fetch).mockImplementation(async (url, request) => (
+    String(url).endsWith('/api/schema') && left-- > 0 ? json({}, 500) as Response : server(url, request)
+  ))
+
+  await render().deleteUpload(CSV_SOURCE.id)
+
+  // One failure is retried; after two, the panel offers to try again.
+  expect(render().schemaFailed).toBe(failures === 2)
+  expect(Object.keys(render().schema)).toEqual(failures === 2 ? [] : ['sqlite_default'])
+
+  await render().refreshSchema()
+  expect(render().schemaFailed).toBe(false)
+  expect(Object.keys(render().schema)).toEqual(['sqlite_default'])
+})
+
 it('keeps the source after any other error', async () => {
   await select('uploaded-db', 'sqlite')
   vi.mocked(fetch).mockClear()

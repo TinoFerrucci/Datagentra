@@ -209,6 +209,8 @@ export default function App() {
     dataSources,
     activeSource,
     schema,
+    schemaFailed,
+    refreshSchema,
     llmInfo,
     setupStatus,
     saveSetup,
@@ -800,6 +802,8 @@ export default function App() {
                 // A new source starts with an empty search.
                 key={activeSource?.id}
                 schema={schema}
+                failed={schemaFailed}
+                onRetry={refreshSchema}
                 onColumnClick={(text) => {
                   window.dispatchEvent(new CustomEvent('insert-text', { detail: text }))
                 }}

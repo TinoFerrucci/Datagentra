@@ -141,6 +141,9 @@ export class CsvSeparatorQuestion extends Error {
   }
 }
 
+/** The server answered that it did not activate the upload. Any other failure leaves that unknown. */
+export class ConfirmRejected extends Error {}
+
 export interface SchemaColumn {
   name: string
   type: string
@@ -562,6 +565,7 @@ export function useDatagentra() {
   const [dataSources, setDataSources] = useState<DataSource[]>([])
   const [activeSource, setActiveSourceState] = useState<{ id: string; type: string } | null>(null)
   const [schema, setSchema] = useState<Record<string, SchemaTable>>({})
+  const [schemaFailed, setSchemaFailed] = useState(false)
   const [llmInfo, setLlmInfo] = useState<LLMInfo | null>(null)
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null)
   const [generatedSuggestions, setGeneratedSuggestions] = useState<string[] | null>(null)
@@ -681,6 +685,12 @@ export function useDatagentra() {
   const schemaRequest = useRef(0)
   const suggestionsRequest = useRef(0)
   const activeSourceRef = useRef<{ id: string; type: string } | null>(null)
+  const schemaFailedRef = useRef(false)
+
+  const markSchemaFailed = useCallback((failed: boolean) => {
+    schemaFailedRef.current = failed
+    setSchemaFailed(failed)
+  }, [])
 
   const setActiveSource = useCallback((source: { id: string; type: string } | null) => {
     const changed = source?.id !== activeSourceRef.current?.id
@@ -688,12 +698,13 @@ export function useDatagentra() {
       schemaRequest.current++
       suggestionsRequest.current++
       setSchema({})
+      markSchemaFailed(false)
       setGeneratedSuggestions(null)
     }
     activeSourceRef.current = source
     setActiveSourceState(source)
     return changed
-  }, [])
+  }, [markSchemaFailed])
 
   const selectSource = useCallback((source: { id: string; type: string }) => {
     sourcesRequest.current++
@@ -704,16 +715,18 @@ export function useDatagentra() {
     const sourceId = activeSourceRef.current?.id
     if (!sourceId) return
     const request = ++schemaRequest.current
+    markSchemaFailed(false)
     try {
       const res = await fetch(`${API_URL}/api/schema`)
-      if (!res.ok) return
+      if (!res.ok) throw new Error(`Request failed (${res.status})`)
       const data: { source_id: string; tables?: Record<string, SchemaTable> } = await res.json()
       if (request !== schemaRequest.current || data.source_id !== sourceId) return
       setSchema(data.tables || {})
-    } catch {
-      // ignore
+    } catch (err) {
+      logger.error('fetchSchema failed', { error: String(err) })
+      if (request === schemaRequest.current) markSchemaFailed(true)
     }
-  }, [])
+  }, [markSchemaFailed])
 
   const fetchDataSources = useCallback(async () => {
     const request = ++sourcesRequest.current
@@ -742,7 +755,10 @@ export function useDatagentra() {
       selectSource({ id: 'sqlite_default', type: 'sqlite' })
       schemaReload = fetchSchema()
     }
-    return Promise.all([schemaReload, fetchDataSources()])
+    // One more try if the schema did not load, once the sources have been read again.
+    return Promise.all([schemaReload, fetchDataSources()]).then(() => {
+      if (wasActive && schemaFailedRef.current) return fetchSchema()
+    })
   }, [selectSource, fetchSchema, fetchDataSources])
 
   const fetchLLMInfo = useCallback(async () => {
@@ -960,13 +976,20 @@ export function useDatagentra() {
   }, [])
 
   const confirmUpload = useCallback(async (sessionId: string, replaces?: string) => {
-    const res = await fetch(`${API_URL}/api/upload/confirm`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source_id: sessionId, replaces }),
-    })
-    if (!res.ok) throw new Error('Confirm failed')
-    const data = await res.json()
+    let data
+    try {
+      const res = await fetch(`${API_URL}/api/upload/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_id: sessionId, replaces }),
+      })
+      if (!res.ok) throw new ConfirmRejected('Confirm failed')
+      data = await res.json()
+    } catch (err) {
+      // With no answer, the list of sources may already tell what happened.
+      if (!(err instanceof ConfirmRejected)) await fetchDataSources()
+      throw err
+    }
     selectSource(data.active_source)
     await fetchDataSources()
     await fetchSchema()
@@ -1095,6 +1118,7 @@ export function useDatagentra() {
     switchDataSource,
     // schema & llm
     schema,
+    schemaFailed,
     llmInfo,
     uploadFile,
     fixUpload,

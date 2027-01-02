@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import type { FormEvent, KeyboardEvent } from 'react'
 import { useDropzone } from 'react-dropzone'
 import type { FileRejection } from 'react-dropzone'
@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Modal } from '@/components/Modal'
-import { CsvSeparatorQuestion } from '@/hooks/useDatagentra'
+import { ConfirmRejected, CsvSeparatorQuestion } from '@/hooks/useDatagentra'
 import type { CsvSeparatorOption, CsvUploadOptions, ExternalConnection, UploadResult } from '@/hooks/useDatagentra'
 
 interface AddDataSourceModalProps {
@@ -60,15 +60,27 @@ export function AddDataSourceModal({
   const [tab, setTab] = useState<Tab>('local')
   const [applying, setApplying] = useState(false)
   // The uploaded file that waits in the preview, not yet in use.
-  const [preview, setPreview] = useState<string | null>(null)
+  const preview = useRef<string | null>(null)
+  // Goes up each time the local tab is left: what answers after that is not in its preview.
+  const visit = useRef(0)
 
+  const setPreview = useCallback((sessionId: string | null) => { preview.current = sessionId }, [])
+  const watchVisit = useCallback(() => {
+    const started = visit.current
+    return () => visit.current === started
+  }, [])
   const discardPreview = async () => {
-    if (!preview) return null
-    setPreview(null)
-    return onDiscard(preview)
+    const sessionId = preview.current
+    if (!sessionId) return null
+    preview.current = null
+    return onDiscard(sessionId)
+  }
+  const leaveLocalTab = () => {
+    visit.current++
+    discardPreview()
   }
   const close = () => {
-    discardPreview()
+    leaveLocalTab()
     onClose()
   }
 
@@ -100,7 +112,7 @@ export function AddDataSourceModal({
             <button
               key={id}
               onClick={() => {
-                if (id !== 'local') discardPreview()
+                if (id !== 'local') leaveLocalTab()
                 setTab(id)
               }}
               disabled={applying}
@@ -127,6 +139,8 @@ export function AddDataSourceModal({
               onDropColumn={onDropColumn}
               setPreview={setPreview}
               discardPreview={discardPreview}
+              watchVisit={watchVisit}
+              onDiscard={onDiscard}
               applying={applying}
               setApplying={setApplying}
               replaces={replaces}
@@ -153,12 +167,16 @@ function LocalTab({
   onDropColumn,
   setPreview,
   discardPreview,
+  watchVisit,
+  onDiscard,
   applying,
   setApplying,
   replaces,
-}: Pick<AddDataSourceModalProps, 'onUpload' | 'onFixUpload' | 'onConfirm' | 'onRenameColumn' | 'onDropColumn' | 'replaces'> & {
+}: Pick<AddDataSourceModalProps, 'onUpload' | 'onFixUpload' | 'onConfirm' | 'onRenameColumn' | 'onDropColumn' | 'onDiscard' | 'replaces'> & {
   setPreview: (sessionId: string | null) => void
   discardPreview: () => Promise<string | null>
+  /** Tells, when called later, whether the tab has not been left since. */
+  watchVisit: () => () => boolean
   applying: boolean
   setApplying: (applying: boolean) => void
 }) {
@@ -179,9 +197,15 @@ function LocalTab({
     // A chosen separator keeps the question until it loads the file.
     if (!options) setQuestion(null)
     setProgress(20)
+    const stillHere = watchVisit()
     try {
       const fakeProgress = setInterval(() => setProgress((p) => Math.min(p + 15, 85)), 300)
       const data = await onUpload(file, options).finally(() => clearInterval(fakeProgress))
+      // Its preview will never show. A SQLite file has none: it is activated either way.
+      if (!stillHere() && data.source_type !== 'sqlite') {
+        onDiscard(data.session_id)
+        return
+      }
       setProgress(100)
       setResult(data)
       setQuestion(null)
@@ -201,7 +225,7 @@ function LocalTab({
       }
       setStep('drop')
     }
-  }, [onUpload, onConfirm, setPreview])
+  }, [onUpload, onConfirm, onDiscard, setPreview, watchVisit])
 
   const onDrop = useCallback((accepted: File[], rejected: FileRejection[] = []) => {
     if (accepted.length + rejected.length > 1) {
@@ -232,12 +256,20 @@ function LocalTab({
     setStep('confirming')
     // While it is activated, closing the window must not remove it.
     setPreview(null)
+    setError(null)
+    const stillHere = watchVisit()
     try {
       await onConfirm(result.session_id, replaces?.id)
       setStep('done')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to activate source')
-      setPreview(result.session_id)
+      if (!stillHere()) return
+      if (err instanceof ConfirmRejected) {
+        setError(err.message)
+        setPreview(result.session_id)
+      } else {
+        // With no answer the server may be using the file already, so leaving must not remove it.
+        setError('The server did not answer, so the file may already be in use. Try again. Cancel keeps it in Data sources.')
+      }
       setStep('editing')
     }
   }
@@ -246,7 +278,9 @@ function LocalTab({
     if (!result) return
     setStep('removing')
     setError(null)
+    const stillHere = watchVisit()
     const failure = await discardPreview()
+    if (!stillHere()) return
     if (failure) {
       // The preview stays, to try again.
       setError(`Could not remove the file. ${failure}`)
@@ -444,7 +478,8 @@ function LocalTab({
       <div className="flex gap-2 pt-2">
         <button
           onClick={handleCancel}
-          disabled={applying || step !== 'editing'}
+          // A column edit that ends late would bring this file back over the next one.
+          disabled={applying || pendingColumnEdits > 0 || step !== 'editing'}
           className="flex-1 px-4 py-2.5 rounded-lg border border-border text-sm font-medium hover:bg-muted transition-colors disabled:opacity-50"
         >
           {step === 'removing' ? 'Removing...' : 'Cancel'}

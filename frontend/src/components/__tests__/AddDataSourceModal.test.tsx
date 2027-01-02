@@ -12,7 +12,7 @@ const { slots, cursor, dropzone, clicks, editName, correction, keys } = vi.hoist
     row: undefined as ((event: KeyEvent) => void) | undefined,
     field: undefined as ((event: KeyEvent) => void) | undefined,
   },
-  slots: [] as unknown[],
+  slots: [] as { value: unknown }[],
   cursor: { index: 0 },
   dropzone: vi.fn<(options: { onDrop: (files: File[], rejected?: { file: File }[]) => Promise<void> }) => void>(),
   clicks: new Map<string, () => Promise<void>>(),
@@ -29,10 +29,17 @@ vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
   useState: (initial: unknown) => {
     const index = cursor.index++
-    if (index === slots.length) slots.push(initial)
-    return [slots[index], (next: unknown) => {
-      slots[index] = typeof next === 'function' ? next(slots[index]) : next
+    if (index === slots.length) slots.push({ value: initial })
+    const slot = slots[index]
+    return [slot.value, (next: unknown) => {
+      slot.value = typeof next === 'function' ? next(slot.value) : next
     }]
+  },
+  // A ref keeps its object from one render to the next, as in React.
+  useRef: (initial: unknown) => {
+    const index = cursor.index++
+    if (index === slots.length) slots.push({ value: { current: initial } })
+    return slots[index].value
   },
 }))
 
@@ -871,4 +878,127 @@ it.each([
 
   expect(alertText(render(replaces, undefined, onUpload))).toBe(SEVERAL)
   expect(onUpload).not.toHaveBeenCalled()
+})
+
+// A server that gives each upload the next id, and holds the first answer to the named request.
+function holdingServer(held?: 'upload' | 'confirm' | 'remove') {
+  const removed: string[] = []
+  const holding = { release: undefined as ((response: Response) => void) | undefined }
+  let uploads = 0
+  vi.stubGlobal('fetch', vi.fn(async (url: string, request?: RequestInit) => {
+    const path = new URL(url).pathname
+    const kind = request?.method === 'DELETE' ? 'remove' : path === '/api/upload' ? 'upload' : path === '/api/upload/confirm' ? 'confirm' : null
+    if (kind === 'remove') removed.push(path.split('/').pop()!)
+    const answer = kind === 'upload'
+      ? Response.json({
+        session_id: `file-${++uploads}`, source_type: 'csv', filename: `file-${uploads}.csv`,
+        columns_info: { a: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ a: 1 }],
+      })
+      : Response.json({ sources: [], active: null })
+    if (kind && kind === held && !holding.release) {
+      return new Promise<Response>((resolve) => { holding.release = resolve })
+    }
+    return answer
+  }))
+  vi.useFakeTimers()
+  return { removed, holding }
+}
+
+const drop = () => dropzone.mock.lastCall![0].onDrop([new File(['a\n1\n'], 'nuevo.csv')])
+
+// Leaves the local tab and comes back: React gives the new tab its own state.
+function reopenLocalTab(tabStart: number, draw: () => string) {
+  clicks.get('PostgreSQL')!()
+  slots.splice(tabStart)
+  draw()
+  clicks.get('Local')!()
+  slots.splice(tabStart)
+  draw()
+}
+
+const firstCellOfTab = () => slots.findIndex((slot) => slot.value === 'drop')
+
+const uploaded = (id: string) => Response.json({
+  session_id: id, source_type: 'csv', filename: `${id}.csv`,
+  columns_info: { a: { dtype: 'INT', null_pct: 0 } }, preview_rows: [{ a: 1 }],
+})
+
+it.each(['Cancel', 'the X', 'Escape', 'another tab'] as const)('discards the file on screen with %s after an upload from a tab that was left answers late', async (way) => {
+  const { removed, holding } = holdingServer('upload')
+  const draw = () => render()
+  draw()
+  const tabStart = firstCellOfTab()
+  const first = drop()
+  draw()
+  reopenLocalTab(tabStart, draw)
+  await drop()
+  draw()
+
+  holding.release!(uploaded('file-late'))
+  await first
+  expect(draw()).toContain('file-2.csv')
+  // The late file has no preview to show it, so it does not stay in the list.
+  expect(removed).toEqual(['file-late'])
+
+  await (way === 'Cancel' ? clicks.get('Cancel')! : LEAVE[way])()
+  expect(removed).toEqual(['file-late', 'file-2'])
+})
+
+it.each([
+  ['Cancel', 'remove', Response.json({ detail: 'The file is in use.' }, { status: 409 }), ['file-1', 'file-2']],
+  ['Use this source', 'confirm', Response.json({}, { status: 500 }), ['file-2']],
+] as const)('keeps discarding the file on screen when "%s" on an earlier one fails late', async (button, held, failure, expected) => {
+  const { removed, holding } = holdingServer(held)
+  const draw = () => render()
+  draw()
+  const tabStart = firstCellOfTab()
+  await drop()
+  draw()
+  const first = clicks.get(button)!()
+  draw()
+  reopenLocalTab(tabStart, draw)
+  await drop()
+  draw()
+
+  holding.release!(failure)
+  await first
+  expect(draw()).toContain('file-2.csv')
+  await clicks.get('Cancel')!()
+
+  expect(removed).toEqual(expected)
+  expect(draw()).toContain('browse')
+})
+
+it.each(['Cancel', 'the X', 'Escape', 'another tab'] as const)('does not remove a file that may be in use, after a lost answer, with %s', async (way) => {
+  const removed = uploadServer('csv', () => Promise.reject(new TypeError('Failed to fetch')))
+  const { draw } = await openPreview(way === 'another tab' ? undefined : OLDER)
+
+  await clicks.get(way === 'another tab' ? 'Use this source' : 'Replace source')!()
+
+  expect(draw()).toContain('the file may already be in use')
+  // The list is read again, to show what the server did.
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => new URL(url as string).pathname === '/api/datasource')).toBe(true)
+  await (way === 'Cancel' ? clicks.get('Cancel')! : LEAVE[way])()
+  expect(removed).toEqual([])
+})
+
+it('does not let Cancel bring in the next file while a column edit is pending', async () => {
+  let finish: (response: Response) => void = () => {}
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url).pathname
+    if (path === '/api/upload/drop-column') return new Promise<Response>((resolve) => { finish = resolve })
+    return path === '/api/upload' ? uploaded('file-1') : Response.json({ sources: [], active: null })
+  }))
+  vi.useFakeTimers()
+  const disabledCancel = /<button[^>]*disabled=""[^>]*>Cancel<\/button>/
+
+  render()
+  await drop()
+  expect(render()).not.toMatch(disabledCancel)
+  const pending = clicks.get('Delete column')!()
+  expect(render()).toMatch(disabledCancel)
+
+  finish(uploaded('file-1'))
+  await pending
+  expect(render()).not.toMatch(disabledCancel)
 })
