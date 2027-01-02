@@ -31,8 +31,8 @@ it.each([
 it.each([
   ['the end stayed in place', { scrollHeight: 2000, clientHeight: 500 }],
   ['the end grew with a new line', { scrollHeight: 2040, clientHeight: 500 }],
-])('keeps following when measuring the composer clamped the view up and %s', (_case, size) => {
-  expect(shouldFollow(true, view(1500), { scrollTop: 1460, ...size })).toBe(true)
+])('leaves on a short move up from the end when %s', (_case, size) => {
+  expect(shouldFollow(true, view(1500), { scrollTop: 1460, ...size })).toBe(false)
 })
 
 it.each<[string, Parameters<typeof asksToGoUp>[0], boolean]>([
