@@ -1,6 +1,7 @@
 import { useState, useCallback } from 'react'
 import type { FormEvent, KeyboardEvent } from 'react'
 import { useDropzone } from 'react-dropzone'
+import type { FileRejection } from 'react-dropzone'
 import {
   X, Database, Loader2, CheckCircle2, AlertCircle,
   Upload, FileSpreadsheet, Trash2, Pencil, Check,
@@ -177,9 +178,16 @@ function LocalTab({
     }
   }, [onUpload, onConfirm])
 
-  const onDrop = useCallback((accepted: File[]) => {
-    if (accepted[0]) return upload(accepted[0])
-  }, [upload])
+  const onDrop = useCallback((accepted: File[], rejected: FileRejection[] = []) => {
+    if (accepted.length + rejected.length > 1) {
+      setError('Several files were dropped. Drop only one at a time.')
+    } else if (accepted[0]) {
+      return upload(accepted[0])
+    } else if (rejected[0]) {
+      const help = replaces ? 'Only a .csv file can replace a source.' : 'Drop a .csv, .xlsx, .xls or .db file.'
+      setError(`${rejected[0].file.name} can't be used. ${help}`)
+    }
+  }, [upload, replaces])
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
@@ -277,7 +285,7 @@ function LocalTab({
         {error && (
           <div role="alert" className="flex gap-2 items-start p-3 rounded-lg bg-destructive/5 border border-destructive/25 text-sm text-destructive">
             <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-            <span>{error}</span>
+            <span className="min-w-0 break-words">{error}</span>
           </div>
         )}
       </div>
