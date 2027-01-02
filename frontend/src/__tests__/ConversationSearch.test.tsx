@@ -149,6 +149,7 @@ it('ignores the Cyrillic stress accent and reads ё as е, but not ѓ or ќ as �
     { id: 'both', title: 'Ё\u0301лка' },
     { id: 'short', title: 'мо\u0301й' },
     { id: 'mk', title: 'ѓ ќ' },
+    { id: 'mkUpper', title: 'Ѓорѓи Ќ' },
   ]
   expect(titles(search('отчет'))).toEqual(['Отчёт о расчётах'])
   expect(titles(search('отчёт'))).toEqual(['Отчёт о расчётах'])
