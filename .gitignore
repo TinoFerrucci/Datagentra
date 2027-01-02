@@ -224,6 +224,8 @@ backend/.env
 db/conversations.db
 db/conversations.db-shm
 db/conversations.db-wal
+# LLM choice saved from the page with Docker (has the API key)
+db/llm.env
 # SQLite runtime journals and stray test databases
 *.db-shm
 *.db-wal

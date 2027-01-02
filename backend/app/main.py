@@ -934,14 +934,14 @@ async def get_setup_status():
 
 @app.post("/api/setup")
 async def save_setup(req: SetupRequest):
-    """Persist LLM configuration to .env and reload the singleton."""
+    """Persist LLM configuration to LLM_SETTINGS_PATH, or .env without it, and reload the singleton."""
     from pathlib import Path
 
     from dotenv import set_key
 
     from app.llm_provider import reset_llm
 
-    env_path = str(Path(__file__).parent.parent / ".env")
+    env_path = os.getenv("LLM_SETTINGS_PATH") or str(Path(__file__).parent.parent / ".env")
 
     set_key(env_path, "LLM_PROVIDER", req.provider)
     os.environ["LLM_PROVIDER"] = req.provider

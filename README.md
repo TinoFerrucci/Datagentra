@@ -113,6 +113,8 @@ Docker Compose runs `db-init` (seeds `db/datagentra.db` if missing), `backend` o
 
 **Using host Ollama with Docker:** set `OLLAMA_BASE_URL=http://host.docker.internal:11434` in `backend/.env` and ensure Ollama listens on all interfaces on the host (e.g. `OLLAMA_HOST=0.0.0.0`).
 
+**Changing the model with Docker:** what you choose in the wizard or in Settings is saved in `db/llm.env`, API key included, and from then on it wins over `LLM_PROVIDER`, `OPENAI_API_KEY`, `OPENAI_MODEL`, and `OLLAMA_MODEL` in `backend/.env`. To go back to `backend/.env`, delete `db/llm.env` and run `docker compose up -d --force-recreate backend`.
+
 ### Access from another machine
 
 By default only this machine can use Datagentra: Docker publishes both ports on `127.0.0.1`, the frontend started by `setup.sh` listens only there, and the backend rejects any request whose `Origin` or `Host` is not local.
@@ -143,6 +145,7 @@ Without Docker, set the same two variables in `backend/.env`, add `--host 0.0.0.
 | `OPENAI_MODEL` | `backend/.env` | `gpt-4o-mini` | OpenAI model used for planning, SQL, summaries, and charts. |
 | `OLLAMA_BASE_URL` | `backend/.env` | `http://localhost:11434` | Ollama server URL. |
 | `OLLAMA_MODEL` | `backend/.env` | `qwen2.5:7b` | Local Ollama model name. |
+| `LLM_SETTINGS_PATH` | `docker-compose.yml` | — | File where the page saves the LLM choice, which wins over the environment. Without it, the choice is saved in `backend/.env`. |
 | `MAX_UPLOAD_SIZE_MB` | `backend/.env` | `50` | Maximum allowed file upload size in MB. |
 | `MAX_ROWS` | `backend/.env` | `500` | Maximum rows returned by a query for non-extensive plans. |
 | `MAX_QUERIES` | `backend/.env` | `5` | Maximum queries per question, excluding SQL corrections. Invalid values or values below 1 default to 5. |
@@ -195,7 +198,7 @@ flowchart LR
 | `PUT` | `/api/datasource` | Switch the active data source |
 | `GET` | `/api/llm-info` | Active LLM provider and model |
 | `GET` | `/api/setup/status` | Check whether the LLM provider is configured |
-| `POST` | `/api/setup` | Persist provider, model, and API key to `backend/.env` |
+| `POST` | `/api/setup` | Persist provider, model, and API key to `backend/.env` (`db/llm.env` with Docker) |
 | `GET` | `/api/openai/models/current` | List OpenAI GPT models using the stored key |
 | `POST` | `/api/openai/models` | Validate an OpenAI API key and list available GPT models |
 | `GET` | `/api/ollama/models` | List models available in the local Ollama instance |
