@@ -29,6 +29,7 @@ from pandas.tseries.api import guess_datetime_format
 from sqlalchemy import create_engine
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.pool import NullPool
 
 from app.logger import get_logger
 
@@ -68,6 +69,19 @@ def set_session(session_id: str, data: dict) -> None:
 
 def delete_session(session_id: str) -> None:
     _sessions.pop(session_id, None)
+
+
+def remove_upload(session_id: str) -> bool:
+    """Delete the temporary copy of an upload and forget it. False if there is no such upload."""
+    session = get_session(session_id)
+    if session is None:
+        return False
+    # The same lock as the writer of the copy, so it is not deleted halfway through.
+    with session.setdefault("persist_lock", threading.Lock()):
+        # First the file: if it cannot be deleted, the upload stays and can be removed later.
+        (Path(gettempdir()) / f"datagentra_{session_id}.db").unlink(missing_ok=True)
+        delete_session(session_id)
+    return True
 
 
 def list_sessions() -> list[str]:
@@ -1368,6 +1382,9 @@ def persist_csv_session(session_id: str) -> str:
 
     # One writer per session: callers can be in different threads.
     with session.setdefault("persist_lock", threading.Lock()):
+        # It can be removed while this waits: its copy must not come back.
+        if get_session(session_id) is not session:
+            raise ValidationError(f"Session '{session_id}' not found.")
         df: pd.DataFrame = session["df"]
         # Changes assign a new DataFrame (never edit it in place), so identity tells if the file is current.
         if session.get("persisted_df") is df and tmp_path.exists():
@@ -1390,10 +1407,26 @@ def persist_csv_session(session_id: str) -> str:
     return db_url
 
 
-def get_engine_for_session(session_id: str):
-    """Return a SQLAlchemy engine for the given session (CSV or SQLite)."""
+def _upload_engine(db_path: str):
+    """A read-only engine over the temporary copy of an upload."""
+    from app.agent import SourceUnavailableError
     from app.database import _make_readonly_engine
 
+    def connect() -> sqlite3.Connection:
+        # mode=rw never creates the file: a question still running must not bring back a removed copy.
+        try:
+            return sqlite3.connect(f"{Path(db_path).as_uri()}?mode=rw", uri=True, check_same_thread=False)
+        except sqlite3.OperationalError as exc:
+            if Path(db_path).exists():
+                raise
+            raise SourceUnavailableError("This data source is no longer available. Upload it again.") from exc
+
+    # No pool: a connection left open would stop Windows from deleting the file.
+    return _make_readonly_engine(f"sqlite:///{db_path}", poolclass=NullPool, creator=connect)
+
+
+def get_engine_for_session(session_id: str):
+    """Return a SQLAlchemy engine for the given session (CSV or SQLite)."""
     session = get_session(session_id)
     if session is None:
         return None
@@ -1402,10 +1435,10 @@ def get_engine_for_session(session_id: str):
         db_url = persist_csv_session(session_id)
         if db_url.startswith("sqlite:///"):
             db_path = db_url.replace("sqlite:///", "")
-            return _make_readonly_engine(f"sqlite:///{db_path}")
+            return _upload_engine(db_path)
     elif session["source_type"] == "sqlite":
         db_path = session.get("db_path")
         if db_path:
-            return _make_readonly_engine(f"sqlite:///{db_path}")
+            return _upload_engine(db_path)
 
     return None

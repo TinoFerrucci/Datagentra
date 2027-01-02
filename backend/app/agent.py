@@ -936,7 +936,7 @@ def multi_query_events(question, ddl, engine, history, plan, session_id, llm, *,
             }
             try:
                 columns, rows = _execute_sql(sql, engine)
-            except PermissionError:
+            except (PermissionError, SourceUnavailableError):
                 raise
             except Exception as exc:
                 original = exc.orig if isinstance(exc, StatementError) else None
@@ -1148,7 +1148,7 @@ def run_pipeline(
             columns, rows = _execute_sql(sql, engine)
             last_error = ""
             break
-        except PermissionError:
+        except (PermissionError, SourceUnavailableError):
             raise
         except Exception as exc:
             last_error = str(exc)

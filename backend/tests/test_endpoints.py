@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import sqlite3
 import struct
 import threading
@@ -1175,6 +1176,159 @@ def test_confirm_keeps_the_source_that_is_not_an_older_upload(client, replaces):
     assert client.post("/api/upload/confirm", json=body).status_code == 200
     ids = [source["id"] for source in client.get("/api/datasource").json()["sources"]]
     assert source_id in ids and "sqlite_default" in ids
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("extension", ["csv", "xlsx", "db"])
+def test_removing_an_upload_forgets_it_and_its_temporary_copy(client, monkeypatch, tmp_path, simple_sqlite_bytes, extension, active):
+    from app import data_loader, main
+
+    monkeypatch.setattr(main, "_active_source", {"id": "sqlite_default", "type": "sqlite"})
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(tmp_path))
+    original = tmp_path / f"original.{extension}"
+    if extension == "csv":
+        original.write_bytes(b"a,b\n1,2\n")
+    elif extension == "xlsx":
+        pd.DataFrame({"a": [1]}).to_excel(original, index=False)
+    else:
+        original.write_bytes(simple_sqlite_bytes)
+    uploaded = client.post("/api/upload", files={"file": (original.name, original.read_bytes())})
+    source_id = uploaded.json()["session_id"]
+    assert client.post("/api/upload/confirm", json={"source_id": source_id}).status_code == 200
+    # Reading the schema writes the temporary copy of a CSV or Excel file.
+    assert client.get("/api/schema").status_code == 200
+    copy = tmp_path / f"datagentra_{source_id}.db"
+    assert copy.exists()
+    if not active:
+        client.put("/api/datasource", json={"source_id": "sqlite_default"})
+
+    assert client.delete(f"/api/upload/{source_id}").status_code == 200
+
+    listed = client.get("/api/datasource").json()
+    assert source_id not in [source["id"] for source in listed["sources"]]
+    assert listed["active"] == {"id": "sqlite_default", "type": "sqlite"}
+    assert not copy.exists()
+    assert original.exists()
+    assert client.delete(f"/api/upload/{source_id}").status_code == 404
+
+
+@pytest.mark.parametrize("source_id", ["unknown", "sqlite_default", "postgres_1234abcd"])
+def test_removing_something_that_is_not_an_upload_changes_nothing(client, monkeypatch, source_id):
+    from app import database, main
+
+    connection = {"type": "postgres", "name": "produccion", "engine": MagicMock()}
+    monkeypatch.setattr(database, "_external_connections", {"postgres_1234abcd": connection})
+    active = {"id": source_id, "type": "postgres"}
+    monkeypatch.setattr(main, "_active_source", dict(active))
+
+    assert client.delete(f"/api/upload/{source_id}").status_code == 404
+    assert main._active_source == active
+    assert "postgres_1234abcd" in database._external_connections
+
+
+def test_an_upload_whose_copy_is_in_use_stays_and_says_so(client, monkeypatch):
+    from app import data_loader
+
+    uploaded = client.post("/api/upload", files={"file": ("ventas.csv", b"a,b\n1,2\n")})
+    source_id = uploaded.json()["session_id"]
+
+    def locked(*args, **kwargs):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(data_loader.Path, "unlink", locked)
+    response = client.delete(f"/api/upload/{source_id}")
+
+    assert response.status_code == 409
+    assert "try again" in response.json()["detail"]
+    assert data_loader.get_session(source_id) is not None
+
+
+def test_a_query_that_waited_for_a_removed_upload_does_not_write_its_copy_again(monkeypatch, tmp_path):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(tmp_path))
+    source_id = data_loader.load_csv(b"a,b\n1,2\n", "ventas.csv")["session_id"]
+
+    class RemovedWhileWaiting:
+        def __enter__(self):
+            data_loader.delete_session(source_id)
+
+        def __exit__(self, *args):
+            return None
+
+    data_loader.get_session(source_id)["persist_lock"] = RemovedWhileWaiting()
+
+    with pytest.raises(data_loader.ValidationError, match="not found"):
+        data_loader.persist_csv_session(source_id)
+    assert not list(tmp_path.glob("datagentra_*"))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="lists open files through /proc")
+def test_querying_an_upload_leaves_its_copy_closed(monkeypatch, tmp_path):
+    from app import data_loader
+
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(tmp_path))
+    source_id = data_loader.load_csv(b"a,b\n1,2\n", "ventas.csv")["session_id"]
+    engine = data_loader.get_engine_for_session(source_id)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT a FROM ventas")).scalar() == 1
+
+    # Windows cannot delete a file that a pooled connection keeps open.
+    open_files = [os.path.realpath(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd")]
+    assert str(tmp_path / f"datagentra_{source_id}.db") not in open_files
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+@pytest.mark.parametrize("path", ["/api/ask", "/api/ask/stream"])
+@pytest.mark.parametrize("extension", ["csv", "db"])
+def test_a_question_whose_upload_is_removed_says_so_and_leaves_no_copy(
+    client, ask_model, monkeypatch, tmp_path, simple_sqlite_bytes, extension, path, multiple,
+):
+    from app import conversations, data_loader
+
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(tmp_path))
+    content = b"a,b\n1,2\n" if extension == "csv" else simple_sqlite_bytes
+    source_id = client.post("/api/upload", files={"file": (f"ventas.{extension}", content)}).json()["session_id"]
+
+    def answer(prompt):
+        if "planning brain" in prompt:
+            return json.dumps({"intent": "listing", "needs_multiple_queries": multiple, "first_query_title": "All"})
+        # The source is removed while the model writes the query.
+        assert data_loader.remove_upload(source_id)
+        return "SELECT 1"
+
+    ask_model.invoke.side_effect = answer
+    response = client.post(path, json={"question": "List", "session_id": source_id})
+
+    if path == "/api/ask":
+        assert response.status_code == 404
+        error = response.json()
+    else:
+        error = json.loads(response.text.splitlines()[-1])
+        assert error["code"] == "source_unavailable"
+    assert "no longer available" in error["detail"]
+    assert ask_model.invoke.call_count == 2  # the model is not asked to fix a query that is not wrong
+    assert not list(tmp_path.glob("datagentra_*"))
+    assert conversations.list_conversations() == []
+
+
+@pytest.mark.parametrize("read", ["get_schema_ddl", "get_schema_info"])
+def test_reading_the_schema_of_an_upload_removed_meanwhile_leaves_no_copy(monkeypatch, tmp_path, read):
+    from app import data_loader, database
+    from app.agent import SourceUnavailableError
+
+    # The path goes into a URI, where these characters mean something else.
+    folder = tmp_path / "temp #1 %20"
+    folder.mkdir()
+    monkeypatch.setattr(data_loader, "gettempdir", lambda: str(folder))
+    source_id = data_loader.load_csv(b"a,b\n1,2\n", "ventas.csv")["session_id"]
+    engine = data_loader.get_engine_for_session(source_id)
+    assert "ventas" in getattr(database, read)(engine)
+    assert data_loader.remove_upload(source_id)
+
+    with pytest.raises(SourceUnavailableError):
+        getattr(database, read)(engine)
+    assert not list(folder.iterdir())
 
 
 def test_upload_asks_when_a_reading_has_an_infinite_number(client):

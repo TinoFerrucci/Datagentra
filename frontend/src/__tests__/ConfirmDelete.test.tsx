@@ -22,9 +22,16 @@ const { slots, cursor, elements, effects, hook } = vi.hoisted(() => ({
     dataSources: [
       { id: 'pg', type: 'postgres', name: 'produccion', active: false },
       { id: 'my', type: 'mysql', name: 'tienda', active: false },
+      { id: 'csv', type: 'csv', name: 'ventas.csv', active: false },
+      { id: 'xlsx', type: 'xlsx', name: 'costes.xlsx', active: false },
+      { id: 'db', type: 'sqlite', name: 'stock.db', active: false },
+      { id: 'sqlite_default', type: 'sqlite', name: 'E-commerce (default)', active: true },
     ],
     deleteConversation: vi.fn(),
     deleteDatabaseConnection: vi.fn(),
+    deleteUpload: vi.fn(),
+    removeError: null as { id: string; message: string } | null,
+    dismissRemoveError: vi.fn(),
   },
 }))
 
@@ -124,6 +131,7 @@ function click(label: string, nth = 0) {
 
 beforeEach(() => {
   slots.length = 0
+  hook.removeError = null
   vi.clearAllMocks()
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
   vi.stubGlobal('window', {
@@ -148,19 +156,23 @@ it.each([
   ['conversation', 'Delete conversation', 1, hook.deleteConversation, 'c2', 'Clientes'],
   ['PostgreSQL connection', 'Remove data source', 0, hook.deleteDatabaseConnection, 'pg', 'produccion'],
   ['MySQL connection', 'Remove data source', 1, hook.deleteDatabaseConnection, 'my', 'tienda'],
+  ['uploaded CSV', 'Remove data source', 2, hook.deleteUpload, 'csv', 'ventas.csv'],
+  ['uploaded Excel file', 'Remove data source', 3, hook.deleteUpload, 'xlsx', 'costes.xlsx'],
+  ['uploaded SQLite file', 'Remove data source', 4, hook.deleteUpload, 'db', 'stock.db'],
 ])('deletes a %s only after confirming', (_, trash, nth, remove, id, name) => {
+  const trashes = all(trash).length
   const asking = click(trash, nth)
   // The row still says what is about to be deleted.
   expect(asking).toContain(`>${name}</p>`)
   expect(asking).toContain('Delete?')
   expect(remove).not.toHaveBeenCalled()
-  expect(all(trash)).toHaveLength(1)
+  expect(all(trash)).toHaveLength(trashes - 1)
   // A repeated Enter must land on Cancel.
   expect(all('Cancel delete')[0].autoFocus).toBe(true)
   expect(all('Confirm delete')[0].autoFocus).toBeUndefined()
 
   expect(click('Cancel delete')).not.toContain('Delete?')
-  expect(all(trash)).toHaveLength(2)
+  expect(all(trash)).toHaveLength(trashes)
   expect(remove).not.toHaveBeenCalled()
 
   click(trash, nth)
@@ -177,6 +189,34 @@ it.each([
   expect(listeners.size).toBe(0)
   expect(remove).toHaveBeenCalledOnce()
   expect(remove).toHaveBeenCalledWith(id)
+})
+
+it('has no trash icon for the E-commerce database, and keeps Replace apart from it', () => {
+  expect(all('Remove data source')).toHaveLength(5)
+  expect(all('Replace ventas.csv with a new CSV')).toHaveLength(1)
+  // The two share one box, so neither lies over the other.
+  expect(render()).toMatch(/aria-label="Replace ventas\.csv with a new CSV"[^>]*>(?:(?!<\/button>).)*<\/button><button id="trash-csv"/)
+})
+
+it('says in the sidebar which upload could not be removed, and why', () => {
+  expect(render()).not.toContain('role="alert"')
+
+  hook.removeError = { id: 'csv', message: 'The file is in use.' }
+  expect(render()).toMatch(/role="alert"[^>]*><span[^>]*>Could not remove ventas\.csv\. The file is in use\.</)
+  // The row stays, with its trash icon to try again.
+  expect(all('Remove data source')).toHaveLength(5)
+  click('Dismiss error')
+  expect(hook.dismissRemoveError).toHaveBeenCalledOnce()
+
+  // Nothing to say once it is no longer in the list.
+  hook.removeError = { id: 'gone', message: 'The file is in use.' }
+  expect(render()).not.toContain('role="alert"')
+})
+
+it('keeps room for a conversation in a very short window, and scrolls the rest of the sidebar', () => {
+  const html = render()
+  expect(html).toContain('class="flex flex-col flex-1 min-h-0 overflow-y-auto"')
+  expect(html).toContain('class="flex-1 min-h-16 overflow-y-auto px-2 pb-2 space-y-0.5"')
 })
 
 it('asks in only one row at a time', () => {

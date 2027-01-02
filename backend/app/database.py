@@ -34,9 +34,9 @@ def _make_engine(url: str | URL, **kwargs) -> Engine:
     return create_engine(url, connect_args=connect_args, **kwargs)
 
 
-def _make_readonly_engine(url: str | URL) -> Engine:
+def _make_readonly_engine(url: str | URL, **kwargs) -> Engine:
     """Create an engine that rejects any write statement at the application layer."""
-    engine = _make_engine(url)
+    engine = _make_engine(url, **kwargs)
 
     FORBIDDEN = frozenset(
         ["insert", "update", "delete", "drop", "create", "alter", "truncate", "grant", "revoke"]
